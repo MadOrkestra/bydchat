@@ -105,8 +105,14 @@ RUN if [ -f /root/export-rs.sh ]; then cp /root/export-rs.sh /usr/local/bin/expo
 # ---------------------------------------------------------------------------
 # 5. Unprivileged user whose uid/gid match the host
 # ---------------------------------------------------------------------------
-RUN groupadd --gid "${USER_GID}" "${USER_NAME}" 2>/dev/null || true \
-    && useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USER_NAME}" 2>/dev/null || true
+# The host gid often already exists in Debian (macOS: 20 = dialout), so reuse
+# it instead of failing; and never swallow useradd errors — a missing user
+# breaks `USER dev` at container start with "no matching entries in passwd".
+RUN if ! getent group "${USER_GID}" >/dev/null 2>&1; then \
+        groupadd --gid "${USER_GID}" "${USER_NAME}"; \
+    fi \
+    && useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USER_NAME}" \
+    && id "${USER_NAME}"
 
 RUN chmod -R a+rX /opt/rustup /opt/cargo /opt/uv
 
