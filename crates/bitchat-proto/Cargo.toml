@@ -7,7 +7,10 @@ publish = false
 description = "bitchat wire format: frame header, padding, TLVs. no_std, host-tested against upstream vectors."
 
 [dependencies]
-# Deliberately none: this crate is pure, so every claim about it is checkable on the host.
+# One dependency, and only because peer IDs are defined as SHA-256 of a public key: the
+# vector cannot be satisfied without it. `default-features = false` keeps it `no_std` and
+# drops the `asm`/SIMD paths, which never matter for 32-byte inputs on an ESP32.
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 # Host tests only. The conformance gate needs to read upstream's golden vectors; nothing

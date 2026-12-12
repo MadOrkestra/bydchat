@@ -17,7 +17,11 @@
 
 #![no_std]
 
+pub mod fragment;
 pub mod frame;
 pub mod padding;
+pub mod peer_id;
+pub mod tlv;
 
 pub use frame::{Error, Flags, Frame, decode, encode};
+pub use peer_id::{PeerId, fingerprint, peer_id};
