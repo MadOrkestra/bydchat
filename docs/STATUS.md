@@ -146,8 +146,11 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
    §2–§4b, which is the phase that turns "a Sunton-style CYD" into a pin map.
    Free DRAM is deliberately *not* in this probe: it needs an allocator and belongs
    with the BLE heap at P3 (`research/08` §3).
-3. **Phase P1 — Display** — written and verified off-target, **awaiting one hardware
-   run**. `crates/cyd-board` holds the confirmed pin map, a chunked display driver
+3. **Phase P1 — Display** — **passed on board C 2026-12-12**: the six colour bars came
+   out in the right order and the 5×7 font is readable, so BGR/MADCTL and the glyph
+   pipeline are right and `Config::inverted = false` (INVOFF) is the correct default.
+   The panel model stays unidentified (no ID register read) but nothing needs it yet.
+   `crates/cyd-board` holds the confirmed pin map, a chunked display driver
    (no framebuffer: 153.6 KB does not fit in DRAM), a 5×7 font written as legible
    ASCII rows and compiled to column bitmaps, and host tests for clipping, pixel byte
    order and glyph bits (10 tests, run with `./dev.sh test`). `firmware/src/bin/p1.rs`
@@ -158,14 +161,16 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
    ELF_REL=/target/xtensa-esp32-none-elf/release/p1 ./flash-host.sh
    ```
 
-   Acceptance: colours correct (bar order RED GREEN BLUE CYAN MAGENTA YELLOW, no BGR
-   swap), full-screen fill, no smearing on the counter. A wrong INVOFF choice shows up
-   here as inverted colours — flip `Config::inverted` if so.
-4. **Then a BLE dual-role spike** (decision 0a) before P1 UI work gets deep: one board
+   Acceptance met for colours and text. Not separately reported: full-screen fill
+   coverage at the edges and counter smearing — both cosmetic, both re-checkable in P2.
+4. **Phase P2 — Touch** — next. XPT2046 driver in `crates/cyd-board`: poll PENIRQ (36),
+   clock X/Y (`0xD0`/`0x90`), discard the first conversion, median of N (the probe saw
+   values hitting the rails), map raw counts to 240×320 with the swap/invert constants
+   measured by a four-corner tap, and a demo that draws a dot under the finger.
+5. **Then a BLE dual-role spike** (decision 0a) before P1 UI work gets deep: one board
    advertises *and* scans while connecting to another; log both links and the MTU.
    Everything architectural downstream depends on the answer.
-5. Then P2 (touch: XPT2046 driver, four-corner calibration), P6 (chat between boards
-   A/B/C) — see `05` §3 and the phase deltas in `08` §7.
+6. Then P6 (chat between boards A/B/C) — see `05` §3 and the phase deltas in `08` §7.
 
 ## 6. Traps already paid for (do not rediscover)
 

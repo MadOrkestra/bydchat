@@ -74,7 +74,8 @@ Discriminators, cheapest first:
 | Field | Value | How confirmed |
 |---|---|---|
 | Panel size / resolution | 2.8" 240×320 — **a 240×320 fill lands on the whole panel** (probe magenta fill, owner-confirmed 2026-12-12); a 1-px border test still owes exact edges | probe + owner |
-| Controller | **responds to a generic ILI9341/ST7789 init** (SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, DISPON + 0x2A/0x2B/0x2C fill) — the exact model is still open: **UNVERIFIED**, the probe's INVON/INVOFF attempts are how to tell | probe attempt 1/2, owner saw a solid fill |
+| Controller | **works with the generic init and INVOFF**: SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, INVOFF, DISPON + 0x2A/0x2B/0x2C. Images are correct at that setting, so `Config::inverted = false` is the right default. The **model itself is still unidentified** (ILI9341 vs ST7789) — no ID register has been read and some ST7789 modules also look right with INVOFF | probe + P1 demo, owner-confirmed 2026-12-12 |
+| Colour bars / text | **passed**: six bars in the expected order (RED GREEN BLUE CYAN MAGENTA YELLOW) and the 5×7 font is readable — no BGR swap, glyph plumbing works | P1 demo, owner 2026-12-12 |
 | Bus | **SPI, 4-wire** (SCLK + MOSI + CS + DC, software reset — no RST line needed) | probe drove it and the panel drew |
 | Colour order | **RGB with MADCTL = 0x48** (MX | BGR): red, green and blue came out correct on the INVON=off pass, so no channel swap is needed | probe primaries, owner-confirmed 2026-12-12 |
 | Backlight control | **GPIO-driven, active high** — the panel lights when the probe drives it and goes dark when released, so it is not hardwired. Which pin (21 or 27) is still **inferred 21**, not observed: the sweep reported "lights up and goes off correctly" without pin-level detail. One targeted observation settles it | probe steps 0–2, owner 2026-12-12 |
@@ -192,7 +193,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **pending run** — v1 looped forever, so "which pass am I looking at" and "was it lit before?" were unanswerable | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | 2026-12-12 | P0.5 | probe v2 steps 0–2 (backlight baseline, then 21, then 27) | **panel is GPIO-backlight-controlled**: it lights when driven and goes dark when released, so firmware must drive it | pin-level attribution (21 vs 27) not reported; §2 records 21 as inferred |
 | 2026-12-12 | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, a 10 s touch window, then PENIRQ polling | **passed**: X/Y track the finger (spread 2719 / 2753 counts) and PENIRQ moves (low 208, high 392 samples) | owner-run, probe steps 6–8; raw samples hit the rails, see §3 |
-| 2026-12-12 | P1 | `cyd-board` driver + `p1` demo: full-screen fills, 6 colour bars, border, 5×7 text, live counter | **pending run** — written, image-verified (96 KB) | `ELF_REL=/target/xtensa-esp32-none-elf/release/p1 ./flash-host.sh` |
+| 2026-12-12 | P1 | `cyd-board` driver + `p1` demo: full-screen fills, 6 colour bars, border, 5×7 text, live counter | **passed**: bars in the correct order, font readable | owner-run; acceptance of `05` §3 P1. Smearing on the counter not reported — see the note in `firmware/README.md` about animated regions |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |
 | | P3 | BLE advertise + connect | | |
