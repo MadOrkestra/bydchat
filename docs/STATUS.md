@@ -30,7 +30,7 @@ target**, A and B are interop peers. Plan of record:
 | `AGENTS.md` | standing rules for agents (layers, codec, sources, secrets, commits) |
 | `docs/` | `README.md` index, `STATUS.md` (this file), `bringup-log.md` (§1 identity, §2 display, §3 touch, §4a candidates, §4b **confirmed pin map**, §6 sequence log), `research/01`–`08` |
 | `crates/cyd-board` | board support: confirmed pin map, `geom` (host-tested), `font` (5×7, const-fn compiled), `display` (chunked, no framebuffer — 153.6 KB does not fit), `touch` (host-tested rail filter, median, calibration), `xpt2046` (hardware feature) |
-| `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `selftest`. 64 host tests including the upstream conformance gate; see its README |
+| `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing`, `selftest`. 70 host tests including the upstream conformance gate; see its README |
 | `firmware/src/main.rs` | P0 skeleton: boot banner + 500 ms tick, GPIO4 heartbeat |
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
 | `firmware/src/bin/p1.rs` | P1 acceptance: fills, six colour bars, border, text, counter |
@@ -115,7 +115,7 @@ target**, A and B are interop peers. Plan of record:
    ./dev.sh monitor
    ```
 
-   Expected: nine `P4 PASS` lines, then `P4 summary: 9/9 passed` and
+   Expected: ten `P4 PASS` lines, then `P4 summary: 10/10 passed` and
    `P4 RESULT: OK`. Anything else names the case and the first differing byte.
 3. **P3 BLE dual-role spike (decision 0a)** — the top architectural risk, and the thing
    every later phase depends on. Needs `esp-radio` with `ble` for `esp32`; write it as
@@ -184,3 +184,11 @@ target**, A and B are interop peers. Plan of record:
   were read.
 - The repo has commits on `main` (private `MadOrkestra/bitchat-cyd`). Every push needs
   explicit owner authorization; `fetch` + fast-forward check + secret scan first.
+- **Pushing `.github/workflows/ci.yml` is blocked by the token's scope**: GitHub refused it
+  with *"refusing to allow a Personal Access Token to create or update workflow
+  `.github/workflows/ci.yml` without `workflow` scope"*. The rest of the work went up
+  (`b8c76a2..ed5a177`), and the two commits that touch that file stay **local only** until
+  the token gains the scope (`gh auth refresh -s workflow` on the host, then
+  `./dev.sh` push) or the workflow file is dropped. Do not `push --force` around it: the
+  local commits are simply ahead, and a plain `git push origin main` will go through once
+  the scope is there.

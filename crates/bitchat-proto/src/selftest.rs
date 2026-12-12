@@ -93,6 +93,35 @@ const INNER_PEER_STATE: &str =
 /// `noisePayload.legacyPrivateFileAliasHex`.
 const INNER_ALIAS: &str = "09deadbeef";
 
+/// `wirePayloadInterop.cases[0]`: a frame as it arrived, and the bytes its author signed.
+const FOREIGN_WIRE_FRAME: &str = "0102050000019ad20f2800060103112233445566778800fc01fc0003ff746865\
+206d657368206973207570206e65617220746865206e6f72746820676174653b\
+2072656c61792072756e6e696e6720616c6c206576656e696e672e2074686520\
+6d657368206973207570206e65617220746865206e6f72746820676174653b20\
+72656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d\
+657368206973207570206e65617220746865206e6f72746820676174653b2072\
+656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d65\
+7368206973207570206e65617220746865206e6f72746820676174653b207265\
+6c61792072756e6e696e6720616c6c206576656e696e672e20ec11a4867cf7ac\
+ff2923ae3c9edc2c20c83fe2ed3573df5617fab414004a8890677284569070a8\
+61411c07f46a03e9bcbc5115cf73569bb19683a6b74822bf08";
+const FOREIGN_SIGNING_PREIMAGE: &str = "0102000000019ad20f2800040103112233445566778800fc01fc0003ff746865\
+206d657368206973207570206e65617220746865206e6f72746820676174653b\
+2072656c61792072756e6e696e6720616c6c206576656e696e672e2074686520\
+6d657368206973207570206e65617220746865206e6f72746820676174653b20\
+72656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d\
+657368206973207570206e65617220746865206e6f72746820676174653b2072\
+656c61792072756e6e696e6720616c6c206576656e696e672e20746865206d65\
+7368206973207570206e65617220746865206e6f72746820676174653b207265\
+6c61792072756e6e696e6720616c6c206576656e696e672e20e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7\
+e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7";
+
 pub const CASES: &[Case] = &[
     Case {
         name: "frame_v1_public_round_trip",
@@ -129,6 +158,10 @@ pub const CASES: &[Case] = &[
     Case {
         name: "capabilities_minimal_le",
         check: capabilities_minimal_le,
+    },
+    Case {
+        name: "signing_preimage_foreign_frame",
+        check: signing_preimage_foreign_frame,
     },
 ];
 
@@ -448,4 +481,27 @@ fn capabilities_minimal_le() -> Result<(), Failure> {
     same(&bytes[..len], &[0x00, 0x01])?;
     let len = crate::tlv::encode_capabilities(0, &mut bytes);
     same(&bytes[..len], &[0x00])
+}
+
+/// The one case that exercises a `u64` timestamp, the flag mask, the signing-bucket padding
+/// and "payload as received" together — and the one whose bug would surface as an
+/// unexplained "signature invalid" from a real peer rather than as a failed test.
+fn signing_preimage_foreign_frame() -> Result<(), Failure> {
+    let mut buf = [0u8; 512];
+    let mut out = [0u8; crate::signing::MAX_PREIMAGE_LEN];
+    let mut want = [0u8; crate::signing::MAX_PREIMAGE_LEN];
+
+    let wire_len = hex_decode(FOREIGN_WIRE_FRAME, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let want_len = hex_decode(FOREIGN_SIGNING_PREIMAGE, &mut want).ok_or(Failure::new(0, 0, 0))?;
+
+    let frame = crate::decode(&buf[..wire_len]).map_err(|_| Failure::new(0, 0xF7, 0))?;
+    if !frame.is_compressed() {
+        return Err(Failure::new(11, frame.flags, 0x04));
+    }
+    if frame.timestamp != 1_764_460_800_000 {
+        return Err(Failure::new(3, frame.timestamp as u8, 0));
+    }
+    let written =
+        crate::signing::preimage(&frame, &mut out).map_err(|_| Failure::new(0, 0xF7, 0))?;
+    same(&out[..written], &want[..want_len])
 }

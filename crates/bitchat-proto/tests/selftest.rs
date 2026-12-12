@@ -20,5 +20,5 @@ fn every_board_selftest_case_passes_on_the_host() {
         "board self-test failures on host: {failures:?}"
     );
     assert_eq!(passed, total, "passed/total");
-    assert_eq!(total, 9, "the board prints this count; keep them in step");
+    assert_eq!(total, 10, "the board prints this count; keep them in step");
 }

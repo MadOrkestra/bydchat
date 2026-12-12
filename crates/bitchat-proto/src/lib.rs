@@ -32,6 +32,7 @@ pub mod peer_state;
 pub mod private_message;
 #[cfg(feature = "selftest")]
 pub mod selftest;
+pub mod signing;
 pub mod tlv;
 
 pub use frame::{Error, Flags, Frame, decode, encode};

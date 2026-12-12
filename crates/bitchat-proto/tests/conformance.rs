@@ -507,3 +507,99 @@ fn prerelease_private_file_alias_is_never_emitted() {
         "wire kind preserved"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Signing preimages, from `wirePayloadInterop`.
+//
+// This is the vector that ties the header, the padding *and* the payload rules together:
+// it is a foreign (deflate-stored-block) frame as it arrived, the same frame after a relay
+// decremented the TTL and set RSR, and the exact bytes the author signed. Getting this
+// wrong does not fail locally — it fails against a real peer, silently, as "signature
+// invalid".
+// ---------------------------------------------------------------------------
+
+#[test]
+fn signing_preimage_matches_the_foreign_frame_vector() {
+    let vectors = vectors();
+    let case = &vectors["wirePayloadInterop"]["cases"][0];
+    let name = case["name"].as_str().unwrap_or("<unnamed>");
+
+    let preimage_expected = hex_to_bytes(case["signingPreimageHex"].as_str().expect("preimage"));
+    let first_payload_byte = 22; // header(14) + sender(8)
+
+    for key in ["wireFrameHex", "relayedWireFrameHex"] {
+        let wire = hex_to_bytes(case[key].as_str().unwrap_or_else(|| panic!("{key}")));
+        let frame =
+            bitchat_proto::decode(&wire).unwrap_or_else(|e| panic!("{name}: decode: {e:?}"));
+
+        let mut out = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+        let n = bitchat_proto::signing::preimage(&frame, &mut out)
+            .unwrap_or_else(|e| panic!("{name}: preimage: {e:?}"));
+
+        assert_eq!(
+            &out[..n],
+            &preimage_expected[..],
+            "{name}: preimage from {key} differs from what the author signed"
+        );
+
+        // The payload inside the preimage must be the compressed bytes as received, not
+        // something re-encoded: the vector's payload is 259 bytes and the whole preimage is
+        // 281 bytes before padding.
+        assert_eq!(frame.payload.len(), 259, "{name}: payload length");
+        assert!(
+            frame.is_compressed(),
+            "{name}: the vector frame sets the compressed flag"
+        );
+        assert_eq!(
+            &out[first_payload_byte..first_payload_byte + 4],
+            &[0x00, 0xfc, 0x01, 0xfc]
+        );
+        assert_eq!(n, 512, "{name}: the preimage lands on a signing bucket");
+    }
+
+    // TTL and RSR are excluded from the signature, which is why one preimage covers both
+    // the as-sent frame (ttl 5) and the relayed one (ttl 4, RSR set).
+    let wire = hex_to_bytes(case["wireFrameHex"].as_str().expect("wireFrameHex"));
+    let relayed = hex_to_bytes(
+        case["relayedWireFrameHex"]
+            .as_str()
+            .expect("relayedWireFrameHex"),
+    );
+    assert_eq!(wire[2], case["ttl"].as_u64().unwrap() as u8, "as-sent TTL");
+    assert_eq!(
+        relayed[2],
+        case["relayTTL"].as_u64().unwrap() as u8,
+        "relayed TTL"
+    );
+}
+
+#[test]
+fn wire_padded_preimage_is_the_legacy_form() {
+    // When the signing bucket and the wire bucket differ, a verifier must accept both
+    // padded forms; this checks that our two functions really do produce two different
+    // byte strings for such a frame, and the same one otherwise.
+    let vectors = vectors();
+    let case = &vectors["wirePayloadInterop"]["cases"][0];
+    let wire = hex_to_bytes(case["wireFrameHex"].as_str().expect("wireFrameHex"));
+    let frame = bitchat_proto::decode(&wire).expect("decode");
+
+    let mut canonical = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let mut legacy = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n_canonical = bitchat_proto::signing::preimage(&frame, &mut canonical).expect("preimage");
+    let n_legacy =
+        bitchat_proto::signing::wire_padded_preimage(&frame, &mut legacy).expect("wire preimage");
+
+    // 281 unsigned bytes: the wire stride pads to 512, and the signing rule also lands on
+    // 512, so here the two forms coincide — which is exactly why the legacy form is hard
+    // to notice until a peer with a frame in the 241...256-byte window shows up.
+    assert_eq!(n_canonical, 512);
+    assert_eq!(n_legacy, 512);
+    assert_eq!(canonical[..n_canonical], legacy[..n_legacy]);
+
+    let mut second = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let (first_len, second_len) =
+        bitchat_proto::signing::verification_preimages(&frame, &mut canonical, &mut second)
+            .expect("preimages");
+    assert_eq!(first_len, 512);
+    assert_eq!(second_len, None, "one preimage when the buckets agree");
+}

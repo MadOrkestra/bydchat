@@ -18,8 +18,10 @@ upstream's golden vectors — see `tests/conformance.rs`.
 | `private_message` | `0x00` message id (1-byte length), `0x01` content (1 byte, ≤255) or `0x02` extended content (2 bytes, ≤16 000); unknown tags and duplicates rejected as upstream does |
 | `file` | `0x01` name / `0x02` size (u32 BE) / `0x03` mime (2-byte lengths) plus `0x04` content with a **4-byte** length, legacy 2-byte content length and 8-byte size accepted, repeated content TLVs concatenated via `chunks()` |
 | `peer_state` | `version(1)` + capabilities + 32-byte signing key, with duplicate, length and non-canonical-capabilities rejection |
+| `signing` | the Ed25519 preimage: TTL zeroed, signature and RSR flag removed, payload exactly as received, padded to the *signing* bucket — plus the legacy wire-padded form a verifier must also accept |
+| `selftest` | ten vector cases in one function, behind the `selftest` feature, run by `firmware/src/bin/p4.rs` on the board and by `tests/selftest.rs` on the host |
 
-Conformance gate (`cargo +stable test -p bitchat-proto --target <host>`), 64 tests:
+Conformance gate (`cargo +stable test -p bitchat-proto --target <host> --features selftest`), 70 tests:
 
 - all three frames in `binaryProtocol.frames` decode, agree with their stated fields, and
   re-encode byte-identically — v1 public message, v1 directed+signed, and v2
@@ -39,7 +41,12 @@ Conformance gate (`cargo +stable test -p bitchat-proto --target <host>`), 64 tes
   then decoded by the codec its type byte selects (private message, file, peer state) and
   re-encoded to the same bytes — the check that the two tables cannot drift apart;
 - `legacyPrivateFileAliasHex` (`09…`) canonicalises to a private file while keeping its
-  wire byte.
+  wire byte;
+- `wirePayloadInterop.cases[0]`: the signing preimage of the as-arrived frame **and** of the
+  relayed frame (TTL decremented, RSR set) both equal upstream's `signingPreimageHex`
+  byte for byte — the one vector that ties header, flags, padding and "payload as received"
+  together;
+- the ten `selftest` cases pass, which is the same code `p4` prints on the board.
 
 ## Dependency decision
 
@@ -56,6 +63,11 @@ parser on the target (`serde_json` is a dev-dependency only).
   content TLV alone reads 4. A generic "TLV parser" with one width silently mis-parses
   two of those, which is why `tlv` is typed as 1-byte and the rest are explicit.
 - The private-file alias `0x09` must be decoded and never emitted (upstream #1434).
+- **An impossible pad means no padding.** When the signing bucket would need more than 255
+  pad bytes, upstream's `padInPlace` silently returns the data unpadded; a 252-byte unsigned
+  frame therefore signs at 252 bytes while its wire form is padded to 256. Reproducing the
+  refusal is required for signature compatibility, so `signing::pad_in_place` does the same
+  and `padding::pad` (which errors) is only used where the 256 stride guarantees it fits.
 
 ## What is next
 
