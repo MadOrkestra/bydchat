@@ -129,8 +129,9 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
    magenta fill on a generic ILI9341/ST7789 init), which confirmed SCLK 14 / MOSI 13 /
    CS 15 / DC 2 and, by inference, BL 21 active-high (bringup log §4b). Still open:
    colour order/controller model (RED/GREEN/BLUE fills and the INVON attempt answer
-   it), and touch — I²C is silent on 16/17 and 22/23, so the next probe iteration
-   tests the XPT2046 path on its own SPI. The command stays:
+   it), and touch — I²C is silent on 16/17 and 22/23, so the same binary now finishes
+   P0.5 with steps 6–8: XPT2046 presence on SPI3 (25/32/39/33/36), a 10 s touch window
+   that reports X/Y spread, and PENIRQ polling. The command stays:
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh

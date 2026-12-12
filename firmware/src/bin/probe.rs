@@ -22,7 +22,7 @@
 #![no_std]
 #![no_main]
 
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::main;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
@@ -131,6 +131,38 @@ fn init_panel(spi: &mut Spi<'_, esp_hal::Blocking>, dc: &mut Output<'_>, inverte
     hold(10);
     cmd(spi, dc, 0x29); // display on
     hold(50);
+}
+
+/// XPT2046 is an SPI ADC, not a register device: you clock a control byte and read
+/// back two bytes whose top 12 bits are the sample. No chip means the MISO line
+/// floats, which shows up as a constant 0x000 or 0xFFF instead of plausible,
+/// slightly noisy values.
+fn xpt_read(spi: &mut Spi<'_, esp_hal::Blocking>, cs: &mut Output<'_>, cmd: u8) -> u16 {
+    let mut buf = [cmd, 0x00, 0x00];
+    cs.set_low();
+    let _ = spi.transfer(&mut buf);
+    cs.set_high();
+    (((buf[1] as u16) << 8 | buf[2] as u16) >> 3) & 0x0FFF
+}
+
+/// Read one axis `samples` times and return (min, max, last) so a caller can tell
+/// "quiet ADC" from "no chip" without trusting a single reading.
+fn xpt_axis(
+    spi: &mut Spi<'_, esp_hal::Blocking>,
+    cs: &mut Output<'_>,
+    cmd: u8,
+    samples: u32,
+    gap_ms: u32,
+) -> (u16, u16, u16) {
+    let (mut min, mut max, mut last) = (0x0FFFu16, 0u16, 0u16);
+    for _ in 0..samples {
+        let v = xpt_read(spi, cs, cmd);
+        min = min.min(v);
+        max = max.max(v);
+        last = v;
+        hold(gap_ms);
+    }
+    (min, max, last)
 }
 
 #[main]
@@ -257,6 +289,111 @@ fn main() -> ! {
         hold(secs * 1000);
     }
     cs.set_high();
+
+    // --- step=6: XPT2046 presence test on its own SPI -------------------------
+    // Candidate B puts resistive touch on VSPI: SCLK 25, MOSI 32, MISO 39, CS 33,
+    // PENIRQ 36. It gets its own bus (SPI3), which is what the CYD does too, so the
+    // LCD keeps its pins.
+    plog!(
+        t0,
+        "step=6 XPT2046 presence test: spi3 sclk=25 mosi=32 miso=39 cs=33 irq=36"
+    );
+    let mut t_cs = Output::new(p.GPIO33, Level::High, OutputConfig::default());
+    let t_irq = Input::new(p.GPIO36, InputConfig::default().with_pull(Pull::Up));
+    let mut t_spi = match Spi::new(
+        p.SPI3,
+        SpiConfig::default().with_frequency(Rate::from_khz(1000)),
+    ) {
+        Ok(spi) => spi
+            .with_sck(p.GPIO25)
+            .with_mosi(p.GPIO32)
+            .with_miso(p.GPIO39),
+        Err(e) => {
+            plog!(t0, "step=6 touch spi init failed: {e:?}");
+            loop {
+                hold(1000);
+            }
+        }
+    };
+
+    // Baseline without touching: an XPT2046 at rest still returns plausible values,
+    // whereas a missing chip returns a constant 0x000 or 0xFFF.
+    let (xmin, xmax, xlast) = xpt_axis(&mut t_spi, &mut t_cs, 0xD0, 4, 200);
+    let (ymin, ymax, ylast) = xpt_axis(&mut t_spi, &mut t_cs, 0x90, 4, 200);
+    plog!(
+        t0,
+        "step=6 idle x={xlast} (min {xmin} max {xmax}) y={ylast} (min {ymin} max {ymax}) irq={}",
+        if t_irq.is_high() { "high" } else { "low" }
+    );
+    if xlast == 0 && ylast == 0 {
+        plog!(
+            t0,
+            "step=6 verdict=no-response: reads are 0x000, MISO is idle at this wiring"
+        );
+    } else if xlast == 0x0FFF && ylast == 0x0FFF {
+        plog!(
+            t0,
+            "step=6 verdict=no-response: reads are 0xFFF, MISO floating high"
+        );
+    } else {
+        plog!(
+            t0,
+            "step=6 verdict=plausible ADC values - pins look right, touch test follows"
+        );
+    }
+
+    // --- step=7: touch it ----------------------------------------------------
+    plog!(
+        t0,
+        "step=7 TOUCH THE PANEL NOW (move a finger or the stylus) for the next 10 s"
+    );
+    let (xmin_t, xmax_t, _) = xpt_axis(&mut t_spi, &mut t_cs, 0xD0, 20, 500);
+    let (ymin_t, ymax_t, _) = xpt_axis(&mut t_spi, &mut t_cs, 0x90, 20, 500);
+    let xspread = xmax_t.saturating_sub(xmin_t);
+    let yspread = ymax_t.saturating_sub(ymin_t);
+    plog!(
+        t0,
+        "step=7 while touched: xmin={xmin_t} xmax={xmax_t} spread={xspread}; ymin={ymin_t} ymax={ymax_t} spread={yspread}"
+    );
+    if xspread > 150 || yspread > 150 {
+        plog!(
+            t0,
+            "step=7 verdict=XPT2046 present: values track the finger (spread {xspread}/{yspread})"
+        );
+    } else {
+        plog!(
+            t0,
+            "step=7 verdict=no movement: either nothing touched, or this is not the touch bus"
+        );
+    }
+
+    // --- step=8: PENIRQ line -------------------------------------------------
+    // Open-drain, low while pressed. Polling instead of interrupts keeps the probe
+    // dependency-free; what matters here is whether the line moves at all.
+    plog!(
+        t0,
+        "step=8 polling PENIRQ GPIO36 with pull-up for 6 s - touch and release it"
+    );
+    let (mut lows, mut highs) = (0u32, 0u32);
+    for _ in 0..600 {
+        if t_irq.is_low() {
+            lows += 1;
+        } else {
+            highs += 1;
+        }
+        hold(10);
+    }
+    plog!(
+        t0,
+        "step=8 PENIRQ samples: low={lows} high={highs} -> {}",
+        if lows > 0 && highs > 0 {
+            "line moves with touch, wiring plausible"
+        } else if lows == 600 {
+            "stuck low: either held down or not the IRQ pin"
+        } else {
+            "never low: no touch seen on this pin"
+        }
+    );
 
     // --- resting state --------------------------------------------------------
     plog!(

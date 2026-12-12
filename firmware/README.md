@@ -68,7 +68,14 @@ than memory. Run it once and read the steps off:
 5. `step=4` — same init with INVON=on, white then black first: do white and black
    swap? That is how the controller type is decided (ILI9341-like wants INVOFF,
    ST7789-IPS wants INVON).
-6. `step=5` — rests holding magenta so the panel can be inspected at leisure.
+6. `step=6` — XPT2046 presence test on its own bus (SPI3: SCLK 25, MOSI 32, MISO 39,
+   CS 33, PENIRQ 36): idle readings, then a verdict. Constant `0x000`/`0xFFF` means no
+   chip at that wiring; plausible, slightly noisy values mean the pins are right.
+7. `step=7` — a 10 s window that prints `TOUCH THE PANEL NOW` then reports the spread
+   of X and Y samples: a spread above 150 counts means the values track the finger.
+8. `step=8` — polls PENIRQ (pull-up) for 6 s and reports whether the line moves when
+   you touch and release.
+9. `step=5` — rests holding magenta so the panel can be inspected at leisure.
 
 Paste the log into the bring-up log; that is the deliverable, not the binary. (An
 earlier looping version alternated passes forever, which made "which pass is on

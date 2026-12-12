@@ -188,7 +188,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
 | 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **pending run** — v1 looped forever, so "which pass am I looking at" and "was it lit before?" were unanswerable | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | 2026-12-12 | P0.5 | probe v2 steps 0–2 (backlight baseline, then 21, then 27) | **panel is GPIO-backlight-controlled**: it lights when driven and goes dark when released, so firmware must drive it | pin-level attribution (21 vs 27) not reported; §2 records 21 as inferred |
-| | P0.5 | XPT2046 on its own SPI (25/32/39/33/36) — touch presence test | **pending**: next probe iteration | candidate B's resistive path |
+| | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, then a 10 s touch window, then PENIRQ polling | **pending run** — probe steps 6–8 | same binary: `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |
