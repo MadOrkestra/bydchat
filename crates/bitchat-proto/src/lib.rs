@@ -1,0 +1,23 @@
+//! bitchat wire format.
+//!
+//! `#![no_std]` and dependency-free on purpose: every claim this crate makes is about
+//! bytes, so it is proven on the host against upstream's golden vectors
+//! (`tests/conformance.rs`, `tests/data/wire-format-test-vectors.json`, taken from
+//! `permissionlesstech/bitchat` `docs/`).
+//!
+//! Two rules from `AGENTS.md` shape the code:
+//!
+//! 1. **Never trust a length from the wire.** `payload_len`, route hop counts and
+//!    signature presence are all validated against the bytes actually received before
+//!    anything is sliced. A frame that claims more than it carries is an error, not a
+//!    panic and not a read past the buffer.
+//! 2. **Unknown is data, not a failure.** Message types this port does not implement yet
+//!    decode fine; callers count and ignore them. Only structurally impossible frames are
+//!    rejected.
+
+#![no_std]
+
+pub mod frame;
+pub mod padding;
+
+pub use frame::{Error, Flags, Frame, decode, encode};

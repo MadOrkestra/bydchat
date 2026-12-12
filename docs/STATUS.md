@@ -163,7 +163,11 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
    Acceptance met for colours and text. Not separately reported: full-screen fill
    coverage at the edges and counter smearing — both cosmetic, both re-checkable in P2.
-4. **Phase P2 — Touch** — written and verified off-target, **awaiting one hardware run**.
+4. **Phase P2 — Touch** — **partly passed on board C 2026-12-12**: all four corner taps
+   registered, so the driver, the rail filter and the tap detection work. The
+   *calibration*-dependent half is still unrecorded: rerun `p2` and paste the
+   `P2 calibration: …`, `P2 check …` and `P2 tolerance: …` lines, which is what fills
+   bringup-log §3 and lets a real `Touch` default be hard-coded. Written details:
    `crates/cyd-board`: `touch` (host-tested: rail rejection, median of 5, calibration
    derived from corner taps including swap/invert detection, clamping) and `xpt2046`
    (discards the first conversion after CS, then medians 5 samples per axis).
@@ -177,10 +181,19 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
    Acceptance: worst corner error under ~25 px and dots tracking the finger. The
    printed `P2 calibration: …` line is what finally fills bringup-log §3's coordinate
    transform row. Multi-touch is not a question here — the XPT2046 is single-point.
-5. **Then a BLE dual-role spike** (decision 0a) before P1 UI work gets deep: one board
+5. **Phase P4 — Codec** — started while the board is idle (no hardware needed).
+   `crates/bitchat-proto` (no_std, no dependencies) now has the **frame** layer (v1 and v2
+   headers, sender/recipient, route hops, signature, unknown flag bits preserved) and
+   **padding** (256-byte wire stride, plus the legacy `len + 16` signing rule), with the
+   upstream conformance gate passing: all three `binaryProtocol.frames` vectors decode,
+   agree with their stated fields, and re-encode byte-identically. 15 host tests.
+   Still to do in P4: TLV announce sections, peer-ID derivation (`SHA-256(key)[0..8]`,
+   needs a SHA-256 decision), fragmentation, and the compressed-payload flag path. See
+   `crates/bitchat-proto/README.md`.
+6. **Then a BLE dual-role spike** (decision 0a) before P1 UI work gets deep: one board
    advertises *and* scans while connecting to another; log both links and the MTU.
    Everything architectural downstream depends on the answer.
-6. Then P6 (chat between boards A/B/C) — see `05` §3 and the phase deltas in `08` §7.
+7. Then P6 (chat between boards A/B/C) — see `05` §3 and the phase deltas in `08` §7.
 
 ## 6. Traps already paid for (do not rediscover)
 

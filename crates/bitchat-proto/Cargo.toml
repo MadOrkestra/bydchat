@@ -1,0 +1,15 @@
+[package]
+name = "bitchat-proto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "bitchat wire format: frame header, padding, TLVs. no_std, host-tested against upstream vectors."
+
+[dependencies]
+# Deliberately none: this crate is pure, so every claim about it is checkable on the host.
+
+[dev-dependencies]
+# Host tests only. The conformance gate needs to read upstream's golden vectors; nothing
+# in this crate pulls an allocator or a JSON parser onto the target.
+serde_json = "1"
