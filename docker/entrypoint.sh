@@ -162,15 +162,37 @@ fi
 command -v espflash >/dev/null 2>&1 && log "espflash: $(espflash --version 2>/dev/null | head -n1)"
 command -v gh >/dev/null 2>&1 && log "gh: $(gh --version | head -n1)"
 
+# Cargo writes into the bind-mounted build dir; one left root-owned by an earlier
+# container fails every build with "failed to create directory .../release".
+CARGO_TARGET="${CARGO_TARGET_DIR:-/work/target}"
+if [ -d "$CARGO_TARGET" ]; then
+    if [ ! -w "$CARGO_TARGET" ]; then
+        owner_uid="$(stat -c '%u' "$CARGO_TARGET" 2>/dev/null || echo '?')"
+        log "WARNING: $CARGO_TARGET is not writable by uid $(id -u) (owner uid $owner_uid) - cargo builds will fail"
+        log "         on the host run: sudo chown -R \"\$(id -u):\$(id -g)\" ${CARGO_TARGET#/work/}"
+    fi
+else
+    mkdir -p "$CARGO_TARGET" 2>/dev/null || log "WARNING: cannot create $CARGO_TARGET"
+fi
+
 PORT="${ESPFLASH_PORT:-/dev/ttyACM0}"
+# Only complain about a missing board when the command actually needs one: the
+# macOS/Linux-without-passthrough workflow builds in the container and flashes
+# on the host (flash-host.sh), so a build-only run has no device by design.
+NEEDS_SERIAL=0
+case "${1:-}" in
+    *espflash*|*monitor*) NEEDS_SERIAL=1 ;;
+esac
 if [ -e "$PORT" ]; then
     if [ -r "$PORT" ] && [ -w "$PORT" ]; then
         log "serial: $PORT is readable and writable; flashing should work"
     else
         log "serial: $PORT exists but is not readable/writable by uid $(id -u) - add --group-add <dialout gid>"
     fi
+elif [ "$NEEDS_SERIAL" = "1" ]; then
+    log "serial: $PORT not present - flashing needs the device passed with --device"
 else
-    log "serial: $PORT not present - no board attached, or the device was not passed with --device"
+    log "serial: no board on $PORT (fine for a build; flash-host.sh flashes from the host)"
 fi
 
 # --- 6. run ------------------------------------------------------------------

@@ -149,6 +149,11 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
   Hit on 2026-12-12; `docker/entrypoint.sh` §4 now orders `PATH` and asserts
   `cargo +esp --version` at startup, and `dev.sh build` no longer passes `+esp` at all
   (it relies on `rust-toolchain.toml`).
+- **A `/work/target` left root-owned by an earlier root container makes every build
+  fail** with `error: failed to create directory '/work/target/release'`, because the
+  container builds as your uid. Hit on 2026-12-12. `./dev.sh build|flash|test` now
+  checks it up front and prints the fix (`sudo chown -R "$(id -u):$(id -g)" target`),
+  and the container's startup report warns when `CARGO_TARGET_DIR` is unwritable.
 - All three boards enumerate as `/dev/cu.usbserial-21440` (identical CH340 serial
   strings), so a port name cannot select a board: flash and monitor one at a time.
 

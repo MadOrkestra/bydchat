@@ -101,6 +101,29 @@ if [ $# -gt 0 ]; then shift; fi
 
 run_in() { compose run --rm dev "$@"; }
 
+# The build directory is bind-mounted from the host and cargo writes into it as
+# *your* uid. One left behind by a root container is unwritable, and cargo then
+# fails three layers down with
+#   error: failed to create directory `/work/target/release`
+# Create it here, owned by you, and fail early with the fix if a previous root
+# run owns it.
+prepare_build_dir() {
+    local dir="$ROOT/target" owner
+    if [ ! -e "$dir" ]; then
+        mkdir -p "$dir"
+        return
+    fi
+    if [ ! -d "$dir" ]; then
+        die "$dir exists but is not a directory"
+    fi
+    if [ ! -w "$dir" ]; then
+        owner="$(stat -c '%u' "$dir" 2>/dev/null || stat -f '%u' "$dir" 2>/dev/null || echo '?')"
+        die "$dir is owned by uid $owner, but the container builds as your uid $(id -u) and cannot write there.
+     keep the cache:  sudo chown -R \"$(id -u):$(id -g)\" \"$dir\"
+     drop the cache:  sudo rm -rf \"$dir\""
+    fi
+}
+
 case "$cmd" in
     agent|vibe)
         say "starting Vibe inside the dev container (VIBE_HOME=/work/.vb/.vibe)"
@@ -110,6 +133,7 @@ case "$cmd" in
         run_in bash "$@"
         ;;
     build)
+        prepare_build_dir
         # No `+esp`: rust-toolchain.toml pins `channel = "esp"`, so a plain `cargo`
         # resolves it through the rustup shim. That also keeps working on an image
         # built before the PATH fix in docker/entrypoint.sh: a toolchain cargo
@@ -119,6 +143,7 @@ case "$cmd" in
         run_in cargo build --release "$@"
         ;;
     flash)
+        prepare_build_dir
         elf="${1:-target/xtensa-esp32-none-elf/release/bitchat-cyd}"
         if [ $# -gt 0 ]; then shift; fi
         # target/ is a named volume, so the ELF is not on the host: let espflash
@@ -133,6 +158,7 @@ case "$cmd" in
         run_in espflash monitor --port "$ESPFLASH_PORT" "$@"
         ;;
     test)
+        prepare_build_dir
         # No host crates exist yet (only the `no_std` firmware). When crates/ lands this
         # needs the host target and to exclude the firmware, e.g.
         #   cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"
