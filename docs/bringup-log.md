@@ -73,11 +73,11 @@ Discriminators, cheapest first:
 
 | Field | Value | How confirmed |
 |---|---|---|
-| Panel size / resolution | 2.8" 240×320 (as reported; confirm with a 1-px border test) | drawn test pattern |
-| Controller | _to fill_ (ST7789 / ILI9341 / ST7796 / other) | §10 probe result (init sequence that produces correct colours) |
-| Bus | _to fill_ (SPI 4-wire / 3-wire / RGB / QSPI) | visual + pin tracing |
-| Colour order | _to fill_ (RGB vs BGR, inverted or not) | test pattern |
-| Backlight control | _to fill_ (always-on / GPIO n / PWM) | |
+| Panel size / resolution | 2.8" 240×320 — **a 240×320 fill lands on the whole panel** (probe magenta fill, owner-confirmed 2026-12-12); a 1-px border test still owes exact edges | probe + owner |
+| Controller | **responds to a generic ILI9341/ST7789 init** (SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, DISPON + 0x2A/0x2B/0x2C fill) — the exact model is still open: **UNVERIFIED**, the probe's INVON/INVOFF attempts are how to tell | probe attempt 1/2, owner saw a solid fill |
+| Bus | **SPI, 4-wire** (SCLK + MOSI + CS + DC, software reset — no RST line needed) | probe drove it and the panel drew |
+| Colour order | _to fill_ (RGB vs BGR, inverted or not) — magenta is BGR-invariant, so the primaries decide | probe RED/GREEN/BLUE fills |
+| Backlight control | **GPIO21, active high** (inferred: the panel was visible with only 21 driven high; 27 was low at that point) — confirm against "was it already glowing before the sweep" | probe backlight sweep |
 | Pin map | see §4 | one row per signal, verified by test |
 
 ## 3. Touch
@@ -149,13 +149,13 @@ test passes, and delete nothing from 4a (it stays as provenance).
 
 | Signal | GPIO | Verified by |
 |---|---|---|
-| LCD SCLK | | |
-| LCD MOSI | | |
-| LCD MISO | | |
-| LCD CS | | |
-| LCD DC | | |
-| LCD RST | | |
-| LCD BL | | |
+| LCD SCLK | **14** | probe filled the panel magenta, owner-confirmed 2026-12-12 |
+| LCD MOSI | **13** | same |
+| LCD MISO | (not used yet — 12 assumed from candidate B, unverified) | |
+| LCD CS | **15** | same; held low across the whole init + fill |
+| LCD DC | **2** | same; command/data framing worked, so DC is right |
+| LCD RST | **none used** — software reset (0x01) was enough | probe never touched a reset line |
+| LCD BL | **21**, active high (inferred from visibility, see §2) | probe backlight sweep |
 | Touch SDA / MOSI | | |
 | Touch SCL / CLK | | |
 | Touch RST | | |
@@ -185,7 +185,8 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0 | build + `espflash save-image` of `firmware/` (container, **no board**) | 85 KB app, image accepted for `xtensa-esp32-none-elf` / 4 MB | `firmware/README.md`, commit `cfbae2e` |
 | 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0 |
 | 2026-12-12 | P0 | GPIO4 heartbeat visibility | **passed**: the LED blinks at 1 Hz — first electrically confirmed pin (§4b) | owner-observed during the P0 run |
-| | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | probe written and image-verified; **run pending** | `firmware/src/bin/probe.rs`; flash with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
+| 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
+| | P0.5 | XPT2046 on its own SPI (25/32/39/33/36) — touch presence test | **pending**: next probe iteration | candidate B's resistive path |
 | | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |

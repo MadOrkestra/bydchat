@@ -125,8 +125,12 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
 1. ~~**Phase P0 on hardware**~~ — **done 2026-12-12**: flashed on board C, tick
    confirmed in the monitor (bringup log §6). The toolchain loop is proven.
-2. **Phase P0.5 — Probe** — written, compiled and image-verified; **needs one host run**
-   on board C:
+2. **Phase P0.5 — Probe** — **run on board C 2026-12-12**: the display works (solid
+   magenta fill on a generic ILI9341/ST7789 init), which confirmed SCLK 14 / MOSI 13 /
+   CS 15 / DC 2 and, by inference, BL 21 active-high (bringup log §4b). Still open:
+   colour order/controller model (RED/GREEN/BLUE fills and the INVON attempt answer
+   it), and touch — I²C is silent on 16/17 and 22/23, so the next probe iteration
+   tests the XPT2046 path on its own SPI. The command stays:
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
