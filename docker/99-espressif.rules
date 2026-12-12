@@ -1,0 +1,21 @@
+# Espressif USB devices, so a non-root user (and a container with --group-add)
+# can talk to the board.
+#
+# Install on the host:
+#   sudo cp docker/99-espressif.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# 303a is Espressif's USB vendor ID: the ESP32-S3's native USB-Serial-JTAG and
+# the USB-JTAG interface of the on-board debugger both use it.
+
+# Serial/JTAG interface (CDC-ACM)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", MODE="0660", GROUP="dialout", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="303a", MODE="0660", GROUP="dialout", TAG+="uaccess"
+
+# Bulk endpoints used by espflash/probe-rs for the USB-JTAG interface
+SUBSYSTEM=="usb_device", ATTRS{idVendor}=="303a", MODE="0660", GROUP="dialout", TAG+="uaccess"
+
+# Common USB-UART bridges on older CYD revisions (CH340, CP210x, FTDI).
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", MODE="0660", GROUP="dialout", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", MODE="0660", GROUP="dialout", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", MODE="0660", GROUP="dialout", TAG+="uaccess"

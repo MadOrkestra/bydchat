@@ -1,0 +1,28 @@
+
+# vb sandbox state (API key, gh token, git identity, vibe data)
+.vb/
+
+# local research scratch: cloned upstream repos, fetched sources, agent temp dirs
+.research/
+
+# secrets — never commit (tokens are injected as env vars; .env files are masked in compose)
+.env
+.env.*
+*.env
+!.env.example
+secrets.env
+
+# build artifacts (Rust targets, espflash output, local toolchains)
+target/
+.embuild/
+build/
+sdkconfig
+sdkconfig.old
+*.bin
+*.elf
+*.map
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store

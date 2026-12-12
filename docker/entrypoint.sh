@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Entrypoint for the bitchat-cyd development container.
+#
+# Responsibilities, in order:
+#   1. make sure the mounted workspace (and Vibe's state dir) exist and are writable
+#   2. wire git to the GH_TOKEN environment variable (no token on disk)
+#   3. load the Xtensa toolchain environment (espup's export-rs.sh)
+#   4. print a short capability report, so a broken device/permission is obvious
+#   5. exec the requested command
+set -euo pipefail
+
+log() { printf '[entrypoint] %s\n' "$*" >&2; }
+
+WORKDIR="${WORKDIR:-/work}"
+VIBE_HOME="${VIBE_HOME:-$WORKDIR/.vb/.vibe}"
+
+# --- 1. workspace + Vibe state ------------------------------------------------
+if [ -d "$WORKDIR" ]; then
+    mkdir -p "$VIBE_HOME" 2>/dev/null || log "WARNING: cannot create $VIBE_HOME (check the bind mount's uid)"
+else
+    log "WARNING: $WORKDIR does not exist; did you mount the workspace?"
+fi
+
+# Git refuses to operate on a repo owned by another uid; the workspace is
+# intentionally host-owned, so trust it explicitly.
+git config --global --add safe.directory "${WORKDIR}" 2>/dev/null || true
+git config --global init.defaultBranch main 2>/dev/null || true
+git config --global --get user.email >/dev/null 2>&1 || \
+    git config --global user.email "${GIT_AUTHOR_EMAIL:-dev@localhost}" 2>/dev/null || true
+git config --global --get user.name >/dev/null 2>&1 || \
+    git config --global user.name "${GIT_AUTHOR_NAME:-developer}" 2>/dev/null || true
+
+# --- 2. credentials: environment first, then the persisted store -------------
+# Credentials live in a dedicated volume (HOME/.secrets), NOT in the repository: a
+# repo .env file is masked with /dev/null by compose, and a token passed on the
+# first run is captured here so later runs need no environment at all.
+SECRETS_DIR="${SECRETS_DIR:-$HOME/.secrets}"
+SECRETS_FILE="$SECRETS_DIR/env"
+SECRET_KEYS="MISTRAL_API_KEY GH_TOKEN GITHUB_TOKEN GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL"
+
+mkdir -p "$SECRETS_DIR" 2>/dev/null && chmod 700 "$SECRETS_DIR" 2>/dev/null || true
+[ -f "$SECRETS_FILE" ] || { umask 077; : >> "$SECRETS_FILE"; }
+chmod 600 "$SECRETS_FILE" 2>/dev/null || true
+
+# Load stored values, but never override a variable the caller exported.
+loaded=""
+set -f
+while IFS='=' read -r key value; do
+    case "$key" in ""|\#*) continue ;; esac
+    case " $SECRET_KEYS " in
+        *" $key "*) ;;
+        *) continue ;;
+    esac
+    if [ -z "$(printenv "$key" 2>/dev/null || true)" ] && [ -n "$value" ]; then
+        export "$key=$value"
+        loaded="$loaded $key"
+    fi
+done < "$SECRETS_FILE"
+
+# Capture anything new (or rotated) that the caller provided.
+stored=""
+for key in $SECRET_KEYS; do
+    value="$(printenv "$key" 2>/dev/null || true)"
+    [ -n "$value" ] || continue
+    case "$value" in
+        *'
+'*) log "WARNING: $key contains a newline; not persisted (export it each run)"; continue ;;
+    esac
+    if grep -q "^${key}=" "$SECRETS_FILE" 2>/dev/null; then
+        if [ "$(grep "^${key}=" "$SECRETS_FILE" | head -n1 | cut -d= -f2-)" != "$value" ]; then
+            tmp="$(mktemp)"
+            grep -v "^${key}=" "$SECRETS_FILE" > "$tmp" || true
+            printf '%s=%s\n' "$key" "$value" >> "$tmp"
+            mv "$tmp" "$SECRETS_FILE"
+            stored="$stored ${key}(updated)"
+        fi
+    else
+        printf '%s=%s\n' "$key" "$value" >> "$SECRETS_FILE"
+        stored="$stored $key"
+    fi
+done
+set +f
+
+[ -n "$loaded" ] && log "credentials: loaded from $SECRETS_DIR (${loaded# })"
+[ -n "$stored" ] && log "credentials: persisted to $SECRETS_DIR (${stored# }), 0600, outside the repo"
+if [ -z "$loaded$stored" ] && [ ! -s "$SECRETS_FILE" ]; then
+    log "credentials: none yet - export MISTRAL_API_KEY / GH_TOKEN once and they will be kept"
+fi
+
+# --- 3. git credentials: read from the environment at call time ---------------
+if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+    git config --global credential."https://github.com".helper /usr/local/bin/git-credential-gh.sh
+    log "git: GitHub HTTPS credentials come from the environment (no token written to disk)"
+else
+    log "git: no GH_TOKEN/GITHUB_TOKEN in the environment; pushes over HTTPS will fail"
+fi
+if [ -n "${GIT_AUTHOR_NAME:-}${GIT_AUTHOR_EMAIL:-}" ]; then
+    [ -n "${GIT_AUTHOR_NAME:-}" ]  && git config --global user.name "$GIT_AUTHOR_NAME"
+    [ -n "${GIT_AUTHOR_EMAIL:-}" ] && git config --global user.email "$GIT_AUTHOR_EMAIL"
+fi
+
+# --- 4. Xtensa toolchain environment -----------------------------------------
+# espup installs the toolchain under RUSTUP_HOME and bundles an esp-clang. Rather
+# than sourcing espup's script (written for the build-time $HOME), point at the
+# locations directly, which works for whatever uid runs the container.
+ESP_TOOLCHAIN_DIR="${RUSTUP_HOME:-/opt/rustup}/toolchains/esp"
+if [ -d "$ESP_TOOLCHAIN_DIR" ]; then
+    export PATH="${ESP_TOOLCHAIN_DIR}/bin:${PATH}"
+    esp_clang="$(ls -d "${ESP_TOOLCHAIN_DIR}"/xtensa-esp32-elf-clang/esp-*/esp-clang 2>/dev/null | head -n1 || true)"
+    if [ -n "$esp_clang" ]; then
+        export LIBCLANG_PATH="${esp_clang}/lib"
+        export PATH="${esp_clang}/bin:${PATH}"
+        export CC_xtensa_esp32s3_none_elf="${esp_clang}/bin/clang"
+        export AR_xtensa_esp32s3_none_elf="${esp_clang}/bin/llvm-ar"
+    fi
+elif [ -f /usr/local/bin/export-rs.sh ]; then
+    # shellcheck disable=SC1091
+    . /usr/local/bin/export-rs.sh
+fi
+export PATH="${PATH}:${HOME}/.cargo/bin:/opt/cargo/bin"
+
+# --- 5. capability report ----------------------------------------------------
+if command -v rustc >/dev/null 2>&1; then
+    log "rustc: $(rustc --version)"
+fi
+if rustup toolchain list 2>/dev/null | grep -q '^esp'; then
+    log "xtensa: esp toolchain present (build the firmware with 'cargo +esp ...')"
+else
+    log "WARNING: no esp toolchain found; firmware builds will fail"
+fi
+command -v espflash >/dev/null 2>&1 && log "espflash: $(espflash --version 2>/dev/null | head -n1)"
+command -v gh >/dev/null 2>&1 && log "gh: $(gh --version | head -n1)"
+
+PORT="${ESPFLASH_PORT:-/dev/ttyACM0}"
+if [ -e "$PORT" ]; then
+    if [ -r "$PORT" ] && [ -w "$PORT" ]; then
+        log "serial: $PORT is readable and writable; flashing should work"
+    else
+        log "serial: $PORT exists but is not readable/writable by uid $(id -u) - add --group-add <dialout gid>"
+    fi
+else
+    log "serial: $PORT not present - no board attached, or the device was not passed with --device"
+fi
+
+# --- 6. run ------------------------------------------------------------------
+exec "$@"
