@@ -1,5 +1,9 @@
 # Rust on the ESP32-S3: SPI TFT + touch, BLE dual role, small GUI
 
+> **Note (2026-12-12): the board on the desk is a classic ESP32, not an S3.** The stack
+> verdict below still holds for @@no_std@@ esp-hal, but PSRAM, BLE 5 and USB-JTAG
+> assumptions do not — see @@08-classic-esp32-retarget.md@@ and @@docs/bringup-log.md@@ §1.
+
 Status as of **2026-12-12** (UTC). Versions were read from crates.io / upstream repos on that date. Unconfirmed claims are marked **UNVERIFIED** with the reason.
 
 Target: ESP32-S3 only — Xtensa LX7 dual-core @240 MHz, 512 KB SRAM, optional in-package octal PSRAM [S48].

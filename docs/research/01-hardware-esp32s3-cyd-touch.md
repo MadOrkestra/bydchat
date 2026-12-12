@@ -1,5 +1,11 @@
 # Hardware platform: "ESP32-S3 CYD with touchscreen"
 
+> **Note (2026-12-12, after §10 was run): the board on the desk is a *classic* ESP32,
+> not an S3** — see @@docs/bringup-log.md@@ §1 and @@08-classic-esp32-retarget.md@@.
+> This document is kept as written: its CYD-family analysis and the classic-CYD pin
+> table are exactly what is needed now; only the S3-specific sections are dormant.
+
+
 Research note for the new open-source project: what "CYD" actually covers, which of those boards are ESP32-S3 (very few are), exact pin maps for the S3 boards that carry a touch panel, and what that implies for a BLE-heavy application.
 
 **The canonical CYD is a classic ESP32 (ESP32-WROOM-32), not an ESP32-S3.** Everything below separates those cases explicitly. Unconfirmed items are marked UNVERIFIED and re-listed in §9.

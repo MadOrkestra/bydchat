@@ -9,12 +9,18 @@ wire format, in which order, and what we deliberately leave out.
 
 ### 1.1 Hardware: the board on the desk, identified before it is coded
 
-An ESP32-S3 CYD variant is already on hand (owner-confirmed 2026-12-12:
-Sunton `ESP32-2432S028`-style board, S3 module, 2.8" 240×320 panel), so there is
-nothing to buy. The
-remaining work is **identification**, because the same "ESP32-S3 CYD" label covers
-at least three panels (ST7789 / ILI9341 / ST7796) and four touch controllers
-(XPT2046, FT6x36, CST820/CST816S, CST328/GT911), wired to different pins.
+**Resolved on hardware, 2026-12-12: classic ESP32 CYDs, no S3 — and this is the
+only target the project develops for** (owner, same day). The
+owner-confirmed "Sunton `ESP32-2432S028`-style board with an S3 module" was wrong;
+`espflash board-info` on both boards reports **`esp32` revision v3.1, 4 MB flash, no
+PSRAM, USB-serial bridge**. The project therefore targets the classic ESP32 (owner
+decision, same day), and `08-classic-esp32-retarget.md` carries the consequences: no
+PSRAM framebuffers (stripes only), BLE 4.2 with dual role as the top risk, UART0 logs,
+4 MB flash. The S3 material below is kept as provenance only; it is not maintained.
+
+What remains is **identification** of the panel and touch controller, because the
+classic CYD label still covers ILI9341 vs ST7789 and XPT2046 vs an I²C capacitive
+controller, wired to different pins.
 
 Procedure: `01-hardware-esp32s3-cyd-touch.md` §10 (eleven steps, no soldering,
 about an hour), results recorded in `docs/bringup-log.md`. Expected shape of an S3
@@ -114,6 +120,23 @@ font, and predictable memory. Revisit a toolkit after BLE and protocol are solid
 └──────────────────────────────────────────────────────────────┘
 ```
 
+Build decisions that constrain code (recorded so they are not relitigated):
+
+- **Target is `xtensa-esp32-none-elf`, not `xtensa-esp32s3-none-elf`**: the board on
+  the desk reports `esp32` rev v3.1 (4 MB flash, no PSRAM, bridge-chip USB, logs over
+  UART0 at 115200). Everything S3-specific in this document — PSRAM framebuffers,
+  BLE 5, USB-Serial-JTAG, the large memory budget — is hypothesis until an S3 board
+  exists (see `docs/STATUS.md` §4 decision 0).
+- **Linker is `rust-lld`**, not the `xtensa-esp32-elf-gcc` driver the
+  `esp-generate` scaffold assumes. rust-lld ships inside the esp toolchain (MabezDev
+  LLVM fork) and links both Xtensa targets, so Xtensa binutils is not needed;
+  gcc-driver flags (`-nostartfiles`, which lld rejects) must stay out of `rustflags`.
+  Verified 2026-12-12: the P0 skeleton links and `espflash save-image` accepts the ELF.
+- **`esp-println` needs `default-features = false`**: exactly one backend (`auto` |
+  `jtag-serial` | `uart` | `no-op`) may be enabled; its build script panics otherwise.
+- **`esp_hal::delay` is behind esp-hal's `unstable` feature** in 1.3.0, so P0
+  busy-waits on `Instant` rather than taking `unstable` this early.
+
 Rules that keep this debuggable:
 
 - `bitchat-proto` and `bitchat-noise` are `#![no_std]` but `cargo test`-able on
@@ -124,7 +147,7 @@ Rules that keep this debuggable:
 - The UI never touches packets; it consumes `PeerEvent`/`MessageEvent` and emits
   `Command` values.
 
-### 2.1 Memory budget (S3: 512 KB SRAM, 8 MB PSRAM on R8 parts)
+### 2.1 Memory budget (classic ESP32: ~320 KB usable DRAM, **no PSRAM**)
 
 | Item | Budget | Note |
 |---|---|---|
@@ -132,9 +155,9 @@ Rules that keep this debuggable:
 | Noise sessions | 4 × ~400 B | one per link, plus 1 spare for a handshake in flight |
 | Peer table | 16 × (8 + 32 + 32 + 32 + counters) ≈ 2 KB | nick, peer id, noise key, sign key |
 | Dedupe LRU | 256 × 32 B ≈ 8 KB | upstream uses 1000 entries/5 min on iOS; we start smaller |
-| Display buffers | 2 × 240×40 RGB565 = 38 KB | partial-stripe drawing; full frame is 153.6 KB |
+| Display buffers | 2 × 240×40 RGB565 = 38 KB | partial-stripe drawing; full frame is 153.6 KB and **cannot** be buffered on this part (`08` §3) |
 | Touch/UI state | < 4 KB | |
-| PSRAM | framebuffer spares, fonts, history log | never for packet buffers used by SPI/DMA paths |
+| PSRAM | ~~framebuffer spares, fonts, history log~~ | **does not exist on this board**: fonts go in flash, history is a capped RAM ring |
 
 Full-frame 320×240 RGB565 over 40 MHz SPI is ~31 ms before overhead, ~28 fps
 (`02` §5.1). Stripe updates of a chat list change far less than that.
@@ -172,6 +195,9 @@ Interop is the whole point, so test it early and cheaply:
 2. **Golden vectors per PR.** Any change to the codec runs the upstream vectors
    plus our own captured frames.
 3. **Two boards minimum** in CI-adjacent manual runs: A↔B direct, A↔C↔B relay.
+   **Status 2026-12-12: two boards exist** — both classic ESP32 CYD (see
+   `docs/bringup-log.md` §1), so the direct-link case is testable as soon as P3 lands;
+   the three-node relay case needs a third board or a stock phone in monitor mode.
 4. **A stock peer is the judge**, not our own firmware: if iOS does not render our
    message, we are wrong, whatever our logs say.
 

@@ -24,6 +24,7 @@ rewritten at the end of each session.
 | [`research/05-port-architecture-and-roadmap.md`](research/05-port-architecture-and-roadmap.md) | The synthesis: hardware choice, wire-format decision, stack choice, architecture, memory budget, 9-phase roadmap, risk register, open questions |
 | [`research/06-dev-environment-docker-rust.md`](research/06-dev-environment-docker-rust.md) | Containerised toolchain: images, caches, udev, USB passthrough, failure modes, and the one-command flow (`./dev.sh`) |
 | [`research/07-sources-and-verification.md`](research/07-sources-and-verification.md) | How the sources were checked, what failed, and what is still unverified |
+| [`research/08-classic-esp32-retarget.md`](research/08-classic-esp32-retarget.md) | **The board is a classic ESP32, not an S3**: what that retires, the no-PSRAM memory budget, BLE 4.2 dual-role risk, toolchain deltas, phase-by-phase changes |
 | [`bringup-log.md`](bringup-log.md) | The board on the desk: identity, verified pin map, power/RF measurements, bring-up sequence. **The only authority for pin numbers.** |
 
 ## Read in this order
@@ -31,9 +32,11 @@ rewritten at the end of each session.
 1. `05` — the plan (15 minutes, no hardware needed).
 2. `01` §10 + `bringup-log.md` — identify the board you already have before
    writing any pin constant.
-3. `03` + `04` — the protocol, and the trap of the existing ESP32 port.
-4. `02` — the stack, and which crate will hurt first.
-5. `06` — how to build and flash without polluting the host.
+3. `08` — the retarget forced by `board-info`: read before believing any S3 number
+   in `01`, `02` or `05`.
+4. `03` + `04` — the protocol, and the trap of the existing ESP32 port.
+5. `02` — the stack, and which crate will hurt first.
+6. `06` — how to build and flash without polluting the host.
 
 ## Conventions used in these documents
 
@@ -46,9 +49,11 @@ rewritten at the end of each session.
   the last few months.
 - No emoji, no marketing prose: these are engineering documents.
 
-## Where the code will live
+## Where the code lives
 
-The repository is one project: `firmware/` (binary crate), `crates/`
-(`bitchat-proto`, `bitchat-noise`, `cyd-board`), `docs/` (this tree plus the
-bring-up log), `docker/` (the dev image). See `research/05` §2 and the root
+The repository is one project: `firmware/` (binary crate, so far only the P0
+skeleton — see its `README.md`), `crates/` (`bitchat-proto`, `bitchat-noise`,
+`cyd-board`, added with P4/P5), `docs/` (this tree plus the bring-up log),
+`docker/` (the dev image). Workspace root `Cargo.toml`, `.cargo/config.toml` and
+`rust-toolchain.toml` pin the ESP32-S3 target. See `research/05` §2 and the root
 `README.md`.

@@ -13,36 +13,61 @@ in `Notes` with the URL, and move them to the confirmed table only after a test.
 
 | Field | Value | How confirmed |
 |---|---|---|
+| Chip / revision | **ESP32 (classic), revision v3.1** — both boards on the desk; 40 MHz crystal, dual core 240 MHz, WiFi + BT, BLE 4.2, no security features | `./flash-host.sh board` → `espflash board-info`, 2026-12-12 |
+| Board A MAC | `ec:64:c9:90:f9:28` | same, 2026-12-12 |
+| Board B MAC | `00:70:07:81:4b:ec` | same, 2026-12-12 |
+| Board C MAC | `6c:c8:40:5c:54:fc` — **the touch unit**, owner reports a working touch panel | same, 2026-12-12 |
 | Silkscreen / model number | _to fill_ | photo of the back of the PCB |
 | Magnetic/where bought, order date | _to fill_ | |
 | PCB colour / size (mm) | _to fill_ | ruler |
-| MCU module marking | _to fill_ (expect `ESP32-S3-WROOM-1-N16R8` or `-N4`, `-N8R2`, `-N16R8`) | silkscreen on the can |
-| Flash size | _to fill_ | `espflash board-info`, `esptool.py flash_id` |
-| PSRAM present? size, OPI or QSPI | _to fill_ | boot log line, or `espflash board-info` |
-| USB: native USB-Serial-JTAG or bridge chip | _to fill_ (bridge marking: `CH340C`, `CP2102`, `CH343`) | `lsusb -v` VID/PID |
+| MCU module marking | _to fill_ (expect `ESP32-WROOM-32`/`-32U`/`-32E` on a classic CYD) | silkscreen on the can |
+| Flash size | **4 MB** | `espflash board-info` lists no PSRAM line (a `N8R2`/`N16R8` part would) |
+| PSRAM present? size, OPI or QSPI | **none reported** — treat as no PSRAM until tested | `espflash board-info`, 2026-12-12 |
+| USB: native USB-Serial-JTAG or bridge chip | **bridge chip** — port enumerates as `/dev/cu.usbserial-21440` (CH34x/CP210x class; marking not read yet) | macOS port name + `espflash` connecting through it |
 | USB connector type | _to fill_ (USB-C / micro-USB) | |
 | Buttons | _to fill_ (BOOT on GPIO0? RESET?) | press + `espflash board-info` |
 | Battery header / charger | _to fill_ | |
-| Speaker / mic / codec | _to fill_ (e.g. ES8311, PAM8302) | |
+| Speaker / mic / codec | _to fill_ (e.g. PAM8302 + DAC on GPIO26) | |
+
+**Three boards, all classic ESP32.** Boards A, B and C report the identical chip,
+flash and feature line; only the MAC differs, so they are distinct units of the same
+model. **Board C is the touch unit** and is therefore the development board for P0.5
+onwards; the other two are the second and third mesh nodes (A↔B direct, A↔B↔C relay —
+the interop plan in `05` §4 asks for exactly that).
+
+`board-info` cannot say *which* touch controller board C has: a threaded panel is
+visible and the owner confirms touch works, but resistive XPT2046 (SPI) vs capacitive
+FT6x36/CST8xx (I²C) is decided by the P0.5 probe — press-test and bus scan. Practical trap that follows: both enumerate as `/dev/cu.usbserial-21440` (CH340
+clones share a USB serial string), so the port name cannot select a board. Flash and
+monitor **one board at a time**, or confirm the MAC with `board-info` after plugging.
+That rules out "two boards, two ports, flash both at once".
+
+**This is not an ESP32-S3.** `board-info` reports `esp32`, 4 MB flash, no PSRAM,
+and the serial port is a bridge chip rather than the S3's native USB-Serial-JTAG.
+Every S3 assumption in `research/01`, `research/02` and the P0 plan (`05` §3) has to
+be re-read against that; the firmware target is `xtensa-esp32-none-elf`, logs go out
+of UART0 at 115200, and there is no PSRAM budget.
 
 ## 1b. Known: board family
 
 Confirmed from the owner, 2026-12-12: **Sunton `ESP32-2432S028`-style board with an
-ESP32-S3 module, 2.8" 240×320 panel.** That narrows the candidates to two wiring
-families; both are listed in §4 and neither is confirmed yet.
+ESP32-S3 module, 2.8" 240×320 panel.** Superseded the same day by `board-info`
+(§1): the board on the desk is a **classic ESP32 at revision v3.1**, 4 MB flash, no
+PSRAM, behind a USB-serial bridge — i.e. the plain `ESP32-2432S028` CYD, not an S3
+re-spin. Two candidate wiring families were listed in §4 before that; candidate A
+was an S3 map, so only candidate B (classic CYD numbering) is still live, and it is
+still unconfirmed electrically.
 
-Run the probe (roadmap P0.5): `espflash board-info` for flash/PSRAM, `lsusb` for the
-USB bridge, then the two candidate pin maps in §4 — the display either initialises
-or it does not, and that plus an I²C scan settles it in one session.
+Run the probe (roadmap P0.5): I²C scan for the touch controller, then the candidate
+B pin map — the display either initialises or it does not.
 
 Discriminators, cheapest first:
 
 | Question | If yes | If no |
 |---|---|---|
-| Is the touch panel glass (fingernail taps work)? | capacitive, I²C — candidate A | resistive, XPT2046 on SPI — candidate B |
-| Does `lsusb` show VID `303a`? | native USB-Serial-JTAG (S3) | bridge chip; still an S3, just a different reset path |
-| Does `espflash board-info` report PSRAM? | `N16R8`-class octal PSRAM, GPIO33–37 unavailable | smaller part; check the module marking |
-| Do GPIO 10/46/12/11/13 drive the panel? | candidate A (LCDWiki/Freenove-derived) | try candidate B (classic CYD numbering) |
+| Is the touch panel glass (fingernail taps work)? | capacitive, I²C — FT6x36/CST8xx/GT911 | resistive, XPT2046 on SPI — the common 2432S028R |
+| Does the panel flex when pressed? | resistive film | capacitive glass |
+| Do GPIO 14/13/12/15/2/21 drive the panel? | candidate B (classic CYD numbering) | trace the ribbon, or sweep pins in the P0.5 probe |
 
 ## 2. Display
 
@@ -70,9 +95,9 @@ Discriminators, cheapest first:
 
 ### 4a. Candidates to try (vendor documents, NOT verified on this board)
 
-**Candidate A — LCDWiki ES3C28P / Freenove FNK0104B wiring** (the only S3 2.8"
-map published by two independent vendors that agree pin-for-pin): ILI9341 on SPI,
-FT6336 capacitive touch on I²C.
+**Candidate A — LCDWiki ES3C28P / Freenove FNK0104B wiring.** **Ruled out for this
+board (2026-12-12):** it is an ESP32-S3 map and the board reports `esp32` rev v3.1
+(§1). Kept as provenance only — it is the map to use *if* an S3 CYD ever arrives.
 
 | Signal | GPIO |
 |---|---|
@@ -155,7 +180,9 @@ test passes, and delete nothing from 4a (it stays as provenance).
 
 | Date | Phase (roadmap P0…P8) | What was tested | Result | Notes / commit |
 |---|---|---|---|---|
-| | P0 | serial log over USB-Serial-JTAG | | |
+| 2026-12-12 | P0 | `espflash board-info` on all three boards (`./flash-host.sh board`) | `esp32` rev v3.1, 4 MB flash, **no PSRAM**, bridge-chip port; MACs A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`, C `6c:c8:40:5c:54:fc` | §1 filled; S3 assumptions retired (`08`); board C is the touch unit |
+| 2026-12-12 | P0 | build + `espflash save-image` of `firmware/` (container, **no board**) | 85 KB app, image accepted for `xtensa-esp32-none-elf` / 4 MB | `firmware/README.md`; flash still pending |
+| | P0 | serial log over UART0 (115200, through the bridge) | | |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |
 | | P3 | BLE advertise + connect | | |

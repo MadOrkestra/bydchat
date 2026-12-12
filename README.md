@@ -5,12 +5,22 @@ A from-scratch Rust implementation of [bitchat](https://github.com/permissionles
 touchscreen**: a pocket terminal that finds nearby bitchat users, shows the mesh,
 and chats without internet, accounts or phones.
 
-**Status: research complete, no firmware yet.** Current state and next actions:
-[`docs/STATUS.md`](docs/STATUS.md). The repository currently holds the
-research and design work (`docs/`), the development container (`docker/`,
-`compose.yaml`, `dev.sh`), and nothing else. Read
+**Status: research complete, phase P0 skeleton written and built (not yet flashed).**
+Current state and next actions: [`docs/STATUS.md`](docs/STATUS.md). The repository
+holds the research and design work (`docs/`), the development container (`docker/`,
+`compose.yaml`, `dev.sh`, `flash-host.sh` for hosts where USB passthrough is
+unavailable), and the first firmware crate (`firmware/` — boot banner plus heartbeat,
+whose only job is to prove the flash loop on real hardware; see
+[`firmware/README.md`](firmware/README.md)). Read
 [`docs/research/05-port-architecture-and-roadmap.md`](docs/research/05-port-architecture-and-roadmap.md)
-for the plan, then phase P0 of its roadmap is the first code to write.
+for the plan; P0.5, the board probe, is the next artifact.
+
+**The board on the desk is a classic ESP32, not an ESP32-S3.** `espflash board-info`
+(2026-12-12) reports `esp32` revision v3.1, 4 MB flash, no PSRAM, behind a USB-serial
+bridge. The research below was written against an S3 CYD, so PSRAM framebuffers, BLE 5
+and USB-JTAG are hypotheses rather than facts: [`docs/bringup-log.md`](docs/bringup-log.md)
+§1 and [`docs/STATUS.md`](docs/STATUS.md) §4 carry the consequence and the open
+decision.
 
 ---
 
@@ -33,19 +43,24 @@ Full line-level analysis and the list of what is still worth copying:
 
 ## Target hardware: the board on hand
 
-An **ESP32-S3 CYD variant** is already on the desk, so there is nothing to buy.
-What remains is identifying it: the same "ESP32-S3 CYD" label ships with at least
-three panels (ST7789 / ILI9341 / ST7796) and four touch controllers (XPT2046,
-FT6x36, CST820/816S, CST328/GT911) on different pins.
+**Three classic-ESP32 CYDs ("Cheap Yellow Display"), measured 2026-12-12:**
+`espflash board-info` reports `esp32` revision v3.1, 4 MB flash, **no PSRAM**, BLE 4.2,
+USB-serial bridge on all three. **Board C is the touch unit and the only development target** — no
+S3 variant, no chip-selection feature. A and B are mesh peers for interop testing
+(A↔B direct, A↔B↔C relay) and run the same firmware. The S3 premise the research was
+written against is retired: [`docs/research/08-classic-esp32-retarget.md`](docs/research/08-classic-esp32-retarget.md).
+
+What remains is identifying the **panel and touch controller**, because the CYD label
+still covers ILI9341 vs ST7789 and XPT2046 (resistive, SPI) vs an I²C capacitive part,
+on different pins.
 
 - Procedure: [`docs/research/01-hardware-esp32s3-cyd-touch.md`](docs/research/01-hardware-esp32s3-cyd-touch.md) §10 — eleven steps, no soldering, ~an hour (silkscreen, `espflash board-info`, `lsusb`, panel init per candidate, I²C scan for the touch chip).
 - Results go in [`docs/bringup-log.md`](docs/bringup-log.md) — the only authority for pin numbers in this repository.
 
-What is known before identification: 240×320 RGB565 is 153.6 KB per full frame
-(stripe-buffered rendering, see `docs/research/05` §2.1), and GPIO33–37 are
-unavailable on octal-PSRAM (`N16R8`) parts. If the board turns out to be the
-classic-ESP32 CYD (4 MB flash, no PSRAM, BLE 4.2) rather than an S3, the project
-still runs but loses the GUI headroom.
+What is known without identification: 240×320 RGB565 is 153.6 KB per full frame,
+which this part **cannot** buffer — the UI draws in stripes out of ~320 KB of DRAM
+(see `docs/research/08` §3). Fonts live in flash, message history is a capped RAM
+ring, and the BLE controller competes for the same DRAM.
 
 ## Stack (as designed, none of it written yet)
 
