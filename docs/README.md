@@ -51,9 +51,10 @@ rewritten at the end of each session.
 
 ## Where the code lives
 
-The repository is one project: `firmware/` (binary crate, so far only the P0
-skeleton — see its `README.md`), `crates/` (`bitchat-proto`, `bitchat-noise`,
-`cyd-board`, added with P4/P5), `docs/` (this tree plus the bring-up log),
-`docker/` (the dev image). Workspace root `Cargo.toml`, `.cargo/config.toml` and
+The repository is one project: `firmware/` (binary crate: P0 skeleton, the P0.5
+`probe`, and the P1 `p1` display demo — see its `README.md`), `crates/cyd-board`
+(pin map, display driver, eventually touch; the pure parts are host-tested),
+`crates/bitchat-proto` and `crates/bitchat-noise` (added with P4/P5), `docs/` (this
+tree plus the bring-up log), `docker/` (the dev image). Workspace root `Cargo.toml`, `.cargo/config.toml` and
 `rust-toolchain.toml` pin the ESP32-S3 target. See `research/05` §2 and the root
 `README.md`.

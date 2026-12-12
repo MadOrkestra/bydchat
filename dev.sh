@@ -142,12 +142,13 @@ case "$cmd" in
         run_in espflash monitor --port "$ESPFLASH_PORT" "$@"
         ;;
     test)
-        # No host crates exist yet (only the `no_std` firmware). When crates/ lands this
-        # needs the host target and to exclude the firmware, e.g.
-        #   cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"
-        # otherwise .cargo/config.toml's xtensa target + build-std applies.
-        say "host unit tests (stable toolchain)"
-        run_in cargo test "$@"
+        # Host tests cover the crates that do not need esp-hal (`cyd-board` without its
+        # `hardware` feature: geometry, font, pixel packing). .cargo/config.toml pins the
+        # Xtensa target for the workspace, so the host triple has to be passed explicitly.
+        say "host unit tests (stable toolchain, crates without hardware)"
+        host_target="$(run_in rustc +stable -vV | sed -n 's/^host: //p')"
+        [ -n "$host_target" ] || die "could not determine the host target triple inside the container"
+        run_in cargo +stable test -p cyd-board --target "$host_target" "$@"
         ;;
     secrets)
         # Show which credentials are persisted. Key names only, never values.

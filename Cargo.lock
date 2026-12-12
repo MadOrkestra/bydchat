@@ -24,6 +24,7 @@ dependencies = [
 name = "bitchat-cyd"
 version = "0.1.0"
 dependencies = [
+ "cyd-board",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-println",
@@ -128,6 +129,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
+]
+
+[[package]]
+name = "cyd-board"
+version = "0.1.0"
+dependencies = [
+ "esp-hal",
 ]
 
 [[package]]

@@ -27,3 +27,6 @@ esp-println = { version = "0.18.0", default-features = false, features = [
     "uart",
     "esp32",
 ] }
+# Board support: pin map, display driver, touch decode. The hardware feature pulls in
+# esp-hal; without it the crate's pure parts build and test on the host.
+cyd-board = { path = "../crates/cyd-board", features = ["hardware"] }

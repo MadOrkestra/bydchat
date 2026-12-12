@@ -84,6 +84,24 @@ screen" and "was it lit before the sweep" impossible to answer — hence one-sho
 Free DRAM is deliberately not measured here — it needs an allocator and belongs with
 the BLE heap at P3 (`docs/research/08` §3).
 
+## The P1 display demo (`src/bin/p1.rs`)
+
+Acceptance test for `crates/cyd-board`: does the driver draw what it should?
+
+```sh
+ELF_REL=/target/xtensa-esp32-none-elf/release/p1 ./flash-host.sh
+```
+
+It prints a marker per step and paints, in order: full-screen WHITE, RED, GREEN, BLUE,
+BLACK (1.2 s each), then six vertical bars (RED GREEN BLUE CYAN MAGENTA YELLOW) with a
+2-px white border, then text `P1 OK` / `CYD 240X320`, then a `TICK` counter that
+increments once a second in place.
+
+Read it as: wrong colours on the fills or swapped bars = BGR/MADCTL, not a broken
+driver; inverted image = flip `Config::inverted` (ST7789 wants INVON, ILI9341 does
+not); smearing around the counter = the panel is being written while it scans out
+(there is no framebuffer to double-buffer, so keep animated regions small).
+
 ## Build, flash, monitor
 
 Build in the dev container, flash from the host (Docker on macOS cannot pass the USB
