@@ -76,7 +76,7 @@ RUN uv tool install --python ${PIN_UV_PYTHON} mistral-vibe && vibe --version
 # invalidate these layers; the binaries land in /opt/cargo/bin, on everyone's PATH.
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo \
-    PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin
+    PATH=/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable \
@@ -109,16 +109,18 @@ RUN if [ -f /root/export-rs.sh ]; then cp /root/export-rs.sh /usr/local/bin/expo
 # The host gid often already exists in Debian (macOS: 20 = dialout), so reuse
 # it instead of failing; and never swallow useradd errors — a missing user
 # breaks `USER dev` at container start with "no matching entries in passwd".
+# useradd/groupadd live in /usr/sbin, which the PATH set above does not
+# include — call them by absolute path.
 RUN if ! getent group "${USER_GID}" >/dev/null 2>&1; then \
-        groupadd --gid "${USER_GID}" "${USER_NAME}"; \
+        /usr/sbin/groupadd --gid "${USER_GID}" "${USER_NAME}"; \
     fi \
-    && useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USER_NAME}" \
+    && /usr/sbin/useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USER_NAME}" \
     && id "${USER_NAME}"
 
 RUN chmod -R a+rX /opt/rustup /opt/cargo /opt/uv
 
 ENV CARGO_HOME=/home/${USER_NAME}/.cargo \
-    PATH=/home/${USER_NAME}/.cargo/bin:/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin \
+    PATH=/home/${USER_NAME}/.cargo/bin:/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
     RUST_BACKTRACE=1 \
     CARGO_TARGET_DIR=/work/target \
     ESPFLASH_PORT=/dev/ttyACM0 \
