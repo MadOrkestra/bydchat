@@ -110,8 +110,13 @@ case "$cmd" in
         run_in bash "$@"
         ;;
     build)
-        say "cargo +esp build --release"
-        run_in cargo +esp build --release "$@"
+        # No `+esp`: rust-toolchain.toml pins `channel = "esp"`, so a plain `cargo`
+        # resolves it through the rustup shim. That also keeps working on an image
+        # built before the PATH fix in docker/entrypoint.sh: a toolchain cargo
+        # ignores `+toolchain` but still builds for the target pinned in
+        # .cargo/config.toml.
+        say "cargo build --release (channel 'esp' via rust-toolchain.toml)"
+        run_in cargo build --release "$@"
         ;;
     flash)
         elf="${1:-target/xtensa-esp32-none-elf/release/bitchat-cyd}"
@@ -128,6 +133,10 @@ case "$cmd" in
         run_in espflash monitor --port "$ESPFLASH_PORT" "$@"
         ;;
     test)
+        # No host crates exist yet (only the `no_std` firmware). When crates/ lands this
+        # needs the host target and to exclude the firmware, e.g.
+        #   cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"
+        # otherwise .cargo/config.toml's xtensa target + build-std applies.
         say "host unit tests (stable toolchain)"
         run_in cargo test "$@"
         ;;

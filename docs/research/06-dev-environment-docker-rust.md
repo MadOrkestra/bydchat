@@ -329,8 +329,9 @@ CI cannot flash; keep the flash path human or self-hosted-runner only.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| `error: no such command: '+esp'` (help: "invoke `cargo` through `rustup`") | something put a *real* `cargo` ahead of rustup's shim on `PATH` — the esp toolchain dir ships its own `cargo`/`rustc`, which ignore `+toolchain` and `rust-toolchain.toml` | keep `/opt/cargo/bin` (shims) first; `docker/entrypoint.sh` §4 does this and now *verifies* it (`cargo +esp --version`) at startup. Hit for real on 2026-12-12. |
 | `error: toolchain 'esp' is not installed` | `export-rs.sh` not sourced in the non-interactive shell | `bash -lc 'source /root/export-rs.sh && …'` |
-| `can't find crate for core` / E0463 | built for host target instead of `xtensa-esp32s3-none-elf` | add `--target`, or set it in `.cargo/config.toml` |
+| `can't find crate for core` / E0463 | built for host target instead of `xtensa-esp32-none-elf` | add `--target`, or set it in `.cargo/config.toml` |
 | `Failed to connect to the target` / timeout | board in a weird state, wrong port, USB hub | hold BOOT while resetting, try another cable (data-capable!) |
 | `Permission denied: /dev/ttyACM0` | container lacks the device or the group | `--device`, `--group-add dialout`, udev rule |
 | Flashes but nothing on serial | USB-Serial-JTAG vs UART console mismatch | set the log output to the USB-Serial-JTAG (`esp-println` feature) |

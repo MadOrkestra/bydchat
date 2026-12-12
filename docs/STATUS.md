@@ -143,6 +143,14 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
   so the panel must not drive them during boot.
 - `brltty` and `ModemManager` grab USB-serial ports on desktop Linux; if `espflash`
   sees no port, that is the usual culprit.
+- **`cargo +esp` needs rustup's shim first on `PATH`.** The esp toolchain ships a real
+  `cargo` that ignores `+toolchain` and `rust-toolchain.toml`; with it ahead of
+  `/opt/cargo/bin` every firmware build dies with `error: no such command: '+esp'`.
+  Hit on 2026-12-12; `docker/entrypoint.sh` §4 now orders `PATH` and asserts
+  `cargo +esp --version` at startup, and `dev.sh build` no longer passes `+esp` at all
+  (it relies on `rust-toolchain.toml`).
+- All three boards enumerate as `/dev/cu.usbserial-21440` (identical CH340 serial
+  strings), so a port name cannot select a board: flash and monitor one at a time.
 
 ## 7. Environment notes
 

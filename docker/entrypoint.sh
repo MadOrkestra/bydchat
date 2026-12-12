@@ -103,13 +103,33 @@ fi
 # espup installs the toolchain under RUSTUP_HOME and bundles an esp-clang. Rather
 # than sourcing espup's script (written for the build-time $HOME), point at the
 # locations directly, which works for whatever uid runs the container.
+#
+# PATH ORDER MATTERS. The esp toolchain ships its own real `cargo`/`rustc`
+# binaries, which ignore both `+toolchain` and rust-toolchain.toml's `channel`.
+# If that directory precedes rustup's shims, `cargo +esp build` dies with
+#     error: no such command: `+esp`
+# (observed 2026-12-12). So: rustup shims first, toolchain dirs after them.
 ESP_TOOLCHAIN_DIR="${RUSTUP_HOME:-/opt/rustup}/toolchains/esp"
+
+SHIM_DIR=""
+for candidate in "${HOME}/.cargo/bin" /opt/cargo/bin; do
+    if [ -x "${candidate}/rustup" ] || [ -x "${candidate}/cargo" ]; then
+        SHIM_DIR="$candidate"
+        break
+    fi
+done
+
+TOOLCHAIN_PATH=""
 if [ -d "$ESP_TOOLCHAIN_DIR" ]; then
-    export PATH="${ESP_TOOLCHAIN_DIR}/bin:${PATH}"
     esp_clang="$(ls -d "${ESP_TOOLCHAIN_DIR}"/xtensa-esp32-elf-clang/esp-*/esp-clang 2>/dev/null | head -n1 || true)"
+    TOOLCHAIN_PATH="${ESP_TOOLCHAIN_DIR}/bin"
     if [ -n "$esp_clang" ]; then
         export LIBCLANG_PATH="${esp_clang}/lib"
-        export PATH="${esp_clang}/bin:${PATH}"
+        TOOLCHAIN_PATH="${esp_clang}/bin:${TOOLCHAIN_PATH}"
+        # The board is a classic ESP32; the s3 pair is kept so an S3 build in this
+        # same image still finds a compiler.
+        export CC_xtensa_esp32_none_elf="${esp_clang}/bin/clang"
+        export AR_xtensa_esp32_none_elf="${esp_clang}/bin/llvm-ar"
         export CC_xtensa_esp32s3_none_elf="${esp_clang}/bin/clang"
         export AR_xtensa_esp32s3_none_elf="${esp_clang}/bin/llvm-ar"
     fi
@@ -117,14 +137,25 @@ elif [ -f /usr/local/bin/export-rs.sh ]; then
     # shellcheck disable=SC1091
     . /usr/local/bin/export-rs.sh
 fi
-export PATH="${PATH}:${HOME}/.cargo/bin:/opt/cargo/bin"
+
+if [ -n "$SHIM_DIR" ] && [ -n "$TOOLCHAIN_PATH" ]; then
+    export PATH="${SHIM_DIR}:${TOOLCHAIN_PATH}:${PATH}"
+elif [ -n "$SHIM_DIR" ]; then
+    export PATH="${SHIM_DIR}:${PATH}"
+elif [ -n "$TOOLCHAIN_PATH" ]; then
+    export PATH="${TOOLCHAIN_PATH}:${PATH}"
+fi
 
 # --- 5. capability report ----------------------------------------------------
 if command -v rustc >/dev/null 2>&1; then
     log "rustc: $(rustc --version)"
 fi
-if rustup toolchain list 2>/dev/null | grep -q '^esp'; then
-    log "xtensa: esp toolchain present (build the firmware with 'cargo +esp ...')"
+# Check the invocation that actually builds the firmware, not merely that the
+# toolchain exists: this is the failure mode that PATH order above prevents.
+if command -v cargo >/dev/null 2>&1 && cargo +esp --version >/dev/null 2>&1; then
+    log "xtensa: $(cargo +esp --version 2>/dev/null | head -n1) via 'cargo +esp'"
+elif rustup toolchain list 2>/dev/null | grep -q '^esp'; then
+    log "WARNING: esp toolchain installed but 'cargo +esp' fails - a non-rustup cargo shadows the shims (cargo: $(command -v cargo))"
 else
     log "WARNING: no esp toolchain found; firmware builds will fail"
 fi
