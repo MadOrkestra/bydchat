@@ -30,6 +30,8 @@ pub mod padding;
 pub mod peer_id;
 pub mod peer_state;
 pub mod private_message;
+#[cfg(feature = "selftest")]
+pub mod selftest;
 pub mod tlv;
 
 pub use frame::{Error, Flags, Frame, decode, encode};

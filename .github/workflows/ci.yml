@@ -1,0 +1,109 @@
+# Continuous integration.
+#
+# Two jobs, because they need different toolchains:
+#
+#   host     — the pure crates (`bitchat-proto`, `cyd-board` without `hardware`) test and
+#              lint on the runner's native target. This is the job that must be green:
+#              it carries the upstream conformance gate and the same self-test cases the
+#              board runs.
+#   firmware — the ESP32 bins build and lint for `xtensa-esp32-none-elf` with Espressif's
+#              Rust fork, installed by `espup`. Slower (it downloads a ~1 GB toolchain) and
+#              it cannot flash anything: `flash-host.sh` on a desk with a board is the only
+#              place a binary meets hardware.
+#
+# NOTE: this workflow has never run on GitHub — it was written from commands that pass
+# locally in the dev container (`cargo +esp build/clippy`, `cargo +stable test`). If the
+# first run fails, it is the *workflow* that needs fixing, not the code; check the `espup`
+# step first, since that tool's flags change between releases.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same reason as in the dev container: keep build output off the checkout, so the path
+  # the cache action saves is the path cargo actually writes to.
+  CARGO_TARGET_DIR: /tmp/target
+
+jobs:
+  host:
+    name: host tests and lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The workspace pins `xtensa-esp32-none-elf` in `.cargo/config.toml`; every
+          # command below passes `--target` explicitly to override it.
+          workspaces: ". -> /tmp/target"
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      # `bitchat-proto` must be `no_std`; the closest a runner can get to proving that is
+      # to build it without std's conveniences for a bare-metal target and lint it there.
+      - name: clippy (wire format)
+        run: >
+          cargo clippy -p bitchat-proto --all-targets
+          --target "$(rustc -vV | sed -n 's/^host: //p')"
+          --features selftest -- -D warnings
+
+      - name: clippy (board support, host-buildable parts)
+        run: >
+          cargo clippy -p cyd-board
+          --target "$(rustc -vV | sed -n 's/^host: //p')"
+          -- -D warnings
+
+      # The conformance gate plus the board self-test cases: the same vectors `p4` replays
+      # on the ESP32, so a typo in them fails here rather than only when a board is next
+      # attached.
+      - name: host tests
+        run: |
+          host_target="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test -p bitchat-proto --target "$host_target" --features selftest
+          cargo test -p cyd-board --target "$host_target"
+
+  firmware:
+    name: esp32 firmware build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> /tmp/target"
+
+      # The Xtensa fork (`channel = "esp"` in rust-toolchain.toml) plus `build-std`'s core
+      # sources. No `--targets` flag on purpose: espup's flags change between releases, and
+      # its default install already covers every Xtensa chip — the workspace then pins
+      # `xtensa-esp32-none-elf` in `.cargo/config.toml`.
+      - name: install the esp toolchain
+        run: |
+          cargo install espup --locked
+          espup install
+          # espup writes the environment variables (LIBCLANG_PATH and the gcc toolchain
+          # paths) to a sourced script; sourcing it is how the docs say to use it.
+          . "$HOME/export-esp.sh"
+
+      - name: cargo build
+        run: |
+          . "$HOME/export-esp.sh"
+          cargo +esp build --release
+          # All four bins are part of the acceptance story; name them so a missing one
+          # fails loudly instead of being silently skipped.
+          ls -l /tmp/target/xtensa-esp32-none-elf/release/{bitchat-cyd,probe,p1,p2,p4}
+
+      - name: cargo clippy
+        run: |
+          . "$HOME/export-esp.sh"
+          cargo +esp clippy --release -- -D warnings

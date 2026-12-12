@@ -149,6 +149,11 @@ case "$cmd" in
         host_target="$(run_in rustc +stable -vV | sed -n 's/^host: //p')"
         [ -n "$host_target" ] || die "could not determine the host target triple inside the container"
         run_in cargo +stable test -p cyd-board --target "$host_target" "$@"
+        # The wire-format crate carries the conformance gate *and* the board self-test:
+        # `selftest` is enabled so the cases `p4` runs on target also run here, which is
+        # what keeps the two from drifting apart.
+        run_in cargo +stable test -p bitchat-proto --target "$host_target" \
+            --features selftest "$@"
         ;;
     secrets)
         # Show which credentials are persisted. Key names only, never values.

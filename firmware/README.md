@@ -1,4 +1,4 @@
-# firmware/ — Phase P0 skeleton
+# firmware/ — ESP32 CYD firmware, phase by phase
 
 A deliberately boring binary whose only job is to prove the **build → flash →
 monitor** loop works on the real board. It is not bitchat yet: no display, no
@@ -124,6 +124,43 @@ Three passes, all announced on the panel and on the serial log:
 
 Nobody should have to guess x from y here: if the axes come out transposed or mirrored,
 the corner pass detects it and the printed line says so.
+
+## The P4 codec self-test (`src/bin/p4.rs`)
+
+Answers a different question from the host tests: does the **board** turn the same
+vectors into the same bytes? The host is `std` on a 64-bit little-endian CPU; the board is
+`no_std` on 32-bit Xtensa. `u64` timestamps, big-endian `u16` fragment fields, shifts,
+`usize` width and alignment are exactly what a host run cannot prove on the target's
+behalf.
+
+```sh
+ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh
+./dev.sh monitor
+```
+
+The cases are not written here: they live in `bitchat-proto`'s `selftest` module, gated
+behind its `selftest` feature, and `crates/bitchat-proto/tests/selftest.rs` runs the very
+same function on the host. So a typo in a vector constant fails `./dev.sh test` rather
+than only failing when somebody next attaches a board.
+
+Expected output — nine cases, then a verdict:
+
+```
+P4 PASS frame_v1_public_round_trip
+P4 PASS announce_full_round_trip
+P4 PASS peer_id_sha256
+P4 PASS fragment_split_and_reassemble
+P4 PASS private_message_round_trip
+P4 PASS file_packet_round_trip
+P4 PASS peer_state_round_trip
+P4 PASS inner_envelope_and_alias
+P4 PASS capabilities_minimal_le
+P4 summary: 9/9 passed
+P4 RESULT: OK - board codec matches upstream vectors
+```
+
+A failure names the case and the first differing byte (`got 0x… want 0x…`), which is
+usually enough to tell an endianness bug from a wrong constant without a debugger.
 
 ## Build, flash, monitor
 

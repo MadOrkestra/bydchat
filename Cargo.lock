@@ -24,6 +24,7 @@ dependencies = [
 name = "bitchat-cyd"
 version = "0.1.0"
 dependencies = [
+ "bitchat-proto",
  "cyd-board",
  "esp-bootloader-esp-idf",
  "esp-hal",

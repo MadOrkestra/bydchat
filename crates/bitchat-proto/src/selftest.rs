@@ -1,0 +1,451 @@
+//! The board self-test: a vector subset replayed in one function so the *same* code can
+//! run in a host test and on the ESP32.
+//!
+//! Why this exists rather than "the host tests are enough": the host is `std` on a 64-bit
+//! little-endian CPU, the board is `no_std` on a 32-bit Xtensa. `u64` arithmetic, shifts,
+//! big-endian `u16` fields and `usize` width are exactly what a host test cannot prove on
+//! the target's behalf. Keeping the cases here (gated behind the `selftest` feature, which
+//! only pulls in about 2 KB of constants) means the bytes checked on the board are the
+//! bytes checked on the host — a typo in one place fails both, not just the one somebody
+//! remembered to run.
+//!
+//! The vectors are copied from `tests/data/wire-format-test-vectors.json`; `tests/selftest.rs`
+//! keeps them honest by running every case on the host.
+
+/// What went wrong: the first differing byte, and what each side had there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Failure {
+    pub offset: usize,
+    pub got: u8,
+    pub want: u8,
+}
+
+impl Failure {
+    const fn new(offset: usize, got: u8, want: u8) -> Self {
+        Self { offset, got, want }
+    }
+}
+
+/// One case: a name and the check itself.
+pub struct Case {
+    pub name: &'static str,
+    pub check: fn() -> Result<(), Failure>,
+}
+
+/// Run every case, calling `report` once per case with its name and outcome.
+///
+/// Returns `(passed, total)`. No allocation: the caller decides how to print, which keeps
+/// this usable from `no_std` firmware and from a host test alike.
+pub fn run(mut report: impl FnMut(&'static str, Result<(), Failure>)) -> (u32, u32) {
+    let mut passed = 0;
+    for case in CASES {
+        let outcome = (case.check)();
+        if outcome.is_ok() {
+            passed += 1;
+        }
+        report(case.name, outcome);
+    }
+    (passed, CASES.len() as u32)
+}
+
+// --- Vendored vector subset -------------------------------------------------
+
+/// `binaryProtocol.frames[0]` — v1 public message, `"hello mesh"`, ttl 7.
+const FRAME_V1_PUBLIC: &str = "0102070000019ad20f280000000a112233445566778868656c6c6f206d657368";
+
+/// `announcementPacket.cases[1]` — full announce with neighbours, capabilities, geohash.
+const ANNOUNCE_FULL: &str = "0105616c6963650220a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b\
+6b7b8b9babbbcbdbebf03202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e06\
+9881db120410aa01020304050607bb010203040506070502800306057534707275";
+const ANNOUNCE_NOISE_KEY: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+const ANNOUNCE_SIGNING_KEY: &str =
+    "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+
+/// `peerID.publicKeyHex` and `peerID.shortPeerID`.
+const NOISE_PUBLIC_KEY: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+const NOISE_PEER_ID: &str = "00e988677eecf94c";
+
+/// `fragmentation`: the whole inner frame, its ID, and the first fragment's header.
+const FRAGMENT_INNER_FRAME: &str = "0102050000019ad20f28000000801122334455667788\
+6b43fc37730dbd2bc289426b306a1059fe6f3fcfbf56cc201cc698a223103fc1\
+a7683b420627a0e47bbf6367ab84830f3ea8769cc9f7e6b0327e775665ca3f0b7ffa9c5dbe2bd2d5\
+36dcdb9ea8190f69b6394261ed26d4bd30f4b37dcca5ae307fb5429a2f47343b0e59\
+d65b3870036c0926dfff3997079771e260c59e7bdca6";
+const FRAGMENT_ID: &str = "0102030405060708";
+const FRAGMENT_FIRST_HEADER: &str = "01020304050607080000000302";
+
+/// `privateMessagePacket.encodedHex` — message ID plus `"hello from bitchat"`.
+const PRIVATE_MESSAGE: &str =
+    "000c6d73672d7665632d30303031011268656c6c6f2066726f6d2062697463686174";
+
+/// `filePacket.encodedHex` — `photo.jpg`, `image/jpeg`, 16 bytes of JPEG header.
+const FILE_PACKET: &str = "01000970686f746f2e6a70670200040000001003000a696d6167652f6a706567\
+0400000010ffd8ffe000104a464946000101000001";
+
+/// `authenticatedPeerStatePacket.encodedHex` — capabilities 896 and a 32-byte key.
+const PEER_STATE: &str =
+    "010102800302202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+
+/// `noisePayload.cases[4]` (authenticated peer state) — the envelope case.
+const INNER_PEER_STATE: &str =
+    "21010102800302202152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+
+/// `noisePayload.legacyPrivateFileAliasHex`.
+const INNER_ALIAS: &str = "09deadbeef";
+
+pub const CASES: &[Case] = &[
+    Case {
+        name: "frame_v1_public_round_trip",
+        check: frame_v1_public_round_trip,
+    },
+    Case {
+        name: "announce_full_round_trip",
+        check: announce_full_round_trip,
+    },
+    Case {
+        name: "peer_id_sha256",
+        check: peer_id_sha256,
+    },
+    Case {
+        name: "fragment_split_and_reassemble",
+        check: fragment_split_and_reassemble,
+    },
+    Case {
+        name: "private_message_round_trip",
+        check: private_message_round_trip,
+    },
+    Case {
+        name: "file_packet_round_trip",
+        check: file_packet_round_trip,
+    },
+    Case {
+        name: "peer_state_round_trip",
+        check: peer_state_round_trip,
+    },
+    Case {
+        name: "inner_envelope_and_alias",
+        check: inner_envelope_and_alias,
+    },
+    Case {
+        name: "capabilities_minimal_le",
+        check: capabilities_minimal_le,
+    },
+];
+
+// --- Helpers ----------------------------------------------------------------
+
+/// Decode `hex` into `out`; returns the number of bytes written.
+fn hex_decode(hex: &str, out: &mut [u8]) -> Option<usize> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut written = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_digit(bytes[i])?;
+        let lo = hex_digit(bytes[i + 1])?;
+        if written >= out.len() {
+            return None;
+        }
+        out[written] = (hi << 4) | lo;
+        written += 1;
+        i += 2;
+    }
+    Some(written)
+}
+
+const fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Compare byte slices, reporting the first difference instead of a bare `false`.
+fn same(got: &[u8], want: &[u8]) -> Result<(), Failure> {
+    for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+        if a != b {
+            return Err(Failure::new(i, *a, *b));
+        }
+    }
+    if got.len() != want.len() {
+        let at = if got.len() < want.len() {
+            got.len()
+        } else {
+            want.len()
+        };
+        let got_byte = if at < got.len() { got[at] } else { 0 };
+        let want_byte = if at < want.len() { want[at] } else { 0 };
+        return Err(Failure::new(at, got_byte, want_byte));
+    }
+    Ok(())
+}
+
+/// Decode a hex string into a fixed 32-byte key.
+fn key32(hex: &str) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    let n = hex_decode(hex, &mut key)?;
+    (n == 32).then_some(key)
+}
+
+// --- Cases ------------------------------------------------------------------
+
+fn frame_v1_public_round_trip() -> Result<(), Failure> {
+    let mut buf = [0u8; 128];
+    let mut out = [0u8; 128];
+    let n = hex_decode(FRAME_V1_PUBLIC, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let frame = crate::decode(&buf[..n]).map_err(|_| Failure::new(0, 0xFF, 0))?;
+    if frame.version != 1 {
+        return Err(Failure::new(0, frame.version, 1));
+    }
+    if frame.kind != 0x02 {
+        return Err(Failure::new(1, frame.kind, 0x02));
+    }
+    if frame.ttl != 7 {
+        return Err(Failure::new(2, frame.ttl, 7));
+    }
+    if frame.timestamp != 1_764_460_800_000 {
+        return Err(Failure::new(3, frame.timestamp as u8, 0));
+    }
+    if frame.sender != [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88] {
+        return Err(Failure::new(14, frame.sender[0], 0x11));
+    }
+    if frame.payload != b"hello mesh" {
+        return Err(Failure::new(
+            22,
+            frame.payload.first().copied().unwrap_or(0),
+            b'h',
+        ));
+    }
+    let written = crate::encode(&frame, &mut out).map_err(|_| Failure::new(0, 0xFE, 0))?;
+    same(&out[..written], &buf[..n])
+}
+
+fn announce_full_round_trip() -> Result<(), Failure> {
+    let mut buf = [0u8; 160];
+    let mut out = [0u8; 160];
+    let n = hex_decode(ANNOUNCE_FULL, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let noise_key = key32(ANNOUNCE_NOISE_KEY).ok_or(Failure::new(0, 0, 0))?;
+    let signing_key = key32(ANNOUNCE_SIGNING_KEY).ok_or(Failure::new(0, 0, 0))?;
+    let neighbors = [
+        0xaa, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xbb, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x07,
+    ];
+
+    let announce = crate::tlv::Announce {
+        nickname: Some(&b"alice"[..]),
+        noise_key: Some(&noise_key),
+        signing_key: Some(&signing_key),
+        direct_neighbors: Some(&neighbors),
+        capabilities: Some(896),
+        bridge_geohash: Some(&b"u4pru"[..]),
+    };
+    let written = announce
+        .encode(&mut out)
+        .map_err(|_| Failure::new(0, 0xFD, 0))?;
+    same(&out[..written], &buf[..n])?;
+
+    let parsed = crate::tlv::Announce::parse(&buf[..n]).map_err(|_| Failure::new(0, 0xFC, 0))?;
+    if parsed.capabilities != Some(896) {
+        return Err(Failure::new(
+            0,
+            parsed.capabilities.unwrap_or(0) as u8,
+            0x80,
+        ));
+    }
+    if parsed.bridge_geohash != Some(&b"u4pru"[..]) {
+        return Err(Failure::new(0, 0xFB, 0));
+    }
+    Ok(())
+}
+
+fn peer_id_sha256() -> Result<(), Failure> {
+    let key = key32(NOISE_PUBLIC_KEY).ok_or(Failure::new(0, 0, 0))?;
+    let mut want = [0u8; 8];
+    let n = hex_decode(NOISE_PEER_ID, &mut want).ok_or(Failure::new(0, 0, 0))?;
+    same(&crate::peer_id::peer_id(&key), &want[..n])
+}
+
+fn fragment_split_and_reassemble() -> Result<(), Failure> {
+    let mut buf = [0u8; 160];
+    let mut out = [0u8; 16];
+    let n = hex_decode(FRAGMENT_INNER_FRAME, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let mut id = [0u8; 8];
+    hex_decode(FRAGMENT_ID, &mut id).ok_or(Failure::new(0, 0, 0))?;
+    let want_header = hex_decode(FRAGMENT_FIRST_HEADER, &mut out).ok_or(Failure::new(0, 0, 0))?;
+
+    let mut pieces = [[0u8; crate::fragment::FRAGMENT_HEADER_LEN + 64]; 3];
+    let mut lens = [0usize; 3];
+    let total = crate::fragment::split(&buf[..n], 64, |index, total, chunk| {
+        let written =
+            crate::fragment::write(&mut pieces[index as usize], &id, index, total, 2, chunk)?;
+        lens[index as usize] = written;
+        Ok(())
+    })
+    .map_err(|_| Failure::new(0, 0, 0))?;
+
+    if total != 3 {
+        return Err(Failure::new(0, total as u8, 3));
+    }
+    if lens.contains(&0) {
+        return Err(Failure::new(1, 0, 1));
+    }
+    same(&pieces[0][..want_header], &out[..want_header])?;
+
+    // Reassembling in index order has to give the original frame back, byte for byte.
+    let mut rebuilt = [0u8; 160];
+    let mut offset = 0;
+    for i in 0..3 {
+        let parsed =
+            crate::fragment::parse(&pieces[i][..lens[i]]).map_err(|_| Failure::new(i, 0, 0))?;
+        if parsed.index as usize != i {
+            return Err(Failure::new(i, parsed.index as u8, i as u8));
+        }
+        if parsed.total != 3 {
+            return Err(Failure::new(i, parsed.total as u8, 3));
+        }
+        rebuilt[offset..offset + parsed.chunk.len()].copy_from_slice(parsed.chunk);
+        offset += parsed.chunk.len();
+    }
+    same(&rebuilt[..offset], &buf[..n])
+}
+
+fn private_message_round_trip() -> Result<(), Failure> {
+    let mut buf = [0u8; 128];
+    let mut out = [0u8; 128];
+    let n = hex_decode(PRIVATE_MESSAGE, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let message = crate::private_message::PrivateMessage::parse(&buf[..n])
+        .map_err(|_| Failure::new(0, 0xFB, 0))?;
+    if message.message_id != b"msg-vec-0001" {
+        return Err(Failure::new(
+            2,
+            message.message_id.first().copied().unwrap_or(0),
+            b'm',
+        ));
+    }
+    if message.content != b"hello from bitchat" {
+        return Err(Failure::new(
+            16,
+            message.content.first().copied().unwrap_or(0),
+            b'h',
+        ));
+    }
+    let written = message
+        .encode(&mut out)
+        .map_err(|_| Failure::new(0, 0xFB, 0))?;
+    same(&out[..written], &buf[..n])
+}
+
+fn file_packet_round_trip() -> Result<(), Failure> {
+    let mut buf = [0u8; 128];
+    let mut out = [0u8; 128];
+    let n = hex_decode(FILE_PACKET, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let packet = crate::file::FilePacket::parse(&buf[..n]).map_err(|_| Failure::new(0, 0xFA, 0))?;
+    if packet.file_name != Some(&b"photo.jpg"[..]) {
+        return Err(Failure::new(
+            3,
+            packet.file_name.map_or(0, |name| name[0]),
+            b'p',
+        ));
+    }
+    if packet.mime_type != Some(&b"image/jpeg"[..]) {
+        return Err(Failure::new(0, 0xFA, 0));
+    }
+    if packet.file_size != Some(16) {
+        return Err(Failure::new(1, packet.file_size.unwrap_or(0) as u8, 16));
+    }
+    if packet.content_len != 16 {
+        return Err(Failure::new(2, packet.content_len as u8, 16));
+    }
+
+    let mut content = [0u8; 32];
+    let mut offset = 0;
+    for chunk in crate::file::FilePacket::chunks(&buf[..n]) {
+        content[offset..offset + chunk.len()].copy_from_slice(chunk);
+        offset += chunk.len();
+    }
+    if offset != 16 {
+        return Err(Failure::new(3, offset as u8, 16));
+    }
+    let written = packet
+        .encode(&content[..offset], &mut out)
+        .map_err(|_| Failure::new(0, 0xFA, 0))?;
+    same(&out[..written], &buf[..n])
+}
+
+fn peer_state_round_trip() -> Result<(), Failure> {
+    let mut buf = [0u8; 64];
+    let mut out = [0u8; 64];
+    let n = hex_decode(PEER_STATE, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let state =
+        crate::peer_state::PeerState::parse(&buf[..n]).map_err(|_| Failure::new(0, 0xF9, 0))?;
+    if state.capabilities != 896 {
+        return Err(Failure::new(0, state.capabilities as u8, 0x80));
+    }
+    if state.signing_key.len() != 32 {
+        return Err(Failure::new(0, state.signing_key.len() as u8, 32));
+    }
+    let written = state
+        .encode(&mut out)
+        .map_err(|_| Failure::new(0, 0xF9, 0))?;
+    same(&out[..written], &buf[..n])
+}
+
+fn inner_envelope_and_alias() -> Result<(), Failure> {
+    let mut buf = [0u8; 64];
+    let mut out = [0u8; 64];
+    let n = hex_decode(INNER_PEER_STATE, &mut buf).ok_or(Failure::new(0, 0, 0))?;
+    let parsed = crate::inner::Inner::parse(&buf[..n]).map_err(|_| Failure::new(0, 0, 0))?;
+    if parsed.kind != crate::inner::TYPE_AUTHENTICATED_PEER_STATE {
+        return Err(Failure::new(
+            0,
+            parsed.kind,
+            crate::inner::TYPE_AUTHENTICATED_PEER_STATE,
+        ));
+    }
+    let written = parsed
+        .encode(&mut out)
+        .map_err(|_| Failure::new(0, 0xF8, 0))?;
+    same(&out[..written], &buf[..n])?;
+
+    // The prerelease file alias must be recognised as a private file but re-emitted with
+    // the byte it arrived with, or a relay would silently rewrite other peers' packets.
+    let mut alias = [0u8; 8];
+    let alias_len = hex_decode(INNER_ALIAS, &mut alias).ok_or(Failure::new(0, 0, 0))?;
+    let parsed =
+        crate::inner::Inner::parse(&alias[..alias_len]).map_err(|_| Failure::new(0, 0, 0))?;
+    if parsed.kind != crate::inner::TYPE_PRIVATE_FILE {
+        return Err(Failure::new(
+            0,
+            parsed.kind,
+            crate::inner::TYPE_PRIVATE_FILE,
+        ));
+    }
+    if parsed.wire_kind != crate::inner::TYPE_PRERELEASE_PRIVATE_FILE {
+        return Err(Failure::new(
+            0,
+            parsed.wire_kind,
+            crate::inner::TYPE_PRERELEASE_PRIVATE_FILE,
+        ));
+    }
+    let written = parsed
+        .encode(&mut out)
+        .map_err(|_| Failure::new(0, 0xF8, 0))?;
+    same(&out[..written], &alias[..alias_len])
+}
+
+fn capabilities_minimal_le() -> Result<(), Failure> {
+    let mut bytes = [0u8; 8];
+    let len = crate::tlv::encode_capabilities(896, &mut bytes);
+    same(&bytes[..len], &[0x80, 0x03])?;
+    if crate::tlv::decode_capabilities(&bytes[..len]) != 896 {
+        return Err(Failure::new(0, len as u8, 2));
+    }
+    let len = crate::tlv::encode_capabilities(256, &mut bytes);
+    same(&bytes[..len], &[0x00, 0x01])?;
+    let len = crate::tlv::encode_capabilities(0, &mut bytes);
+    same(&bytes[..len], &[0x00])
+}

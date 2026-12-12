@@ -6,6 +6,11 @@ rust-version = "1.100"
 publish = false
 description = "bitchat wire format: frame header, padding, TLVs. no_std, host-tested against upstream vectors."
 
+[features]
+# Replays a vector subset in one place so the firmware and the host run identical code.
+# Costs about 2 KB of constants; off by default.
+selftest = []
+
 [dependencies]
 # One dependency, and only because peer IDs are defined as SHA-256 of a public key: the
 # vector cannot be satisfied without it. `default-features = false` keeps it `no_std` and

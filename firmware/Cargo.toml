@@ -30,3 +30,6 @@ esp-println = { version = "0.18.0", default-features = false, features = [
 # Board support: pin map, display driver, touch decode. The hardware feature pulls in
 # esp-hal; without it the crate's pure parts build and test on the host.
 cyd-board = { path = "../crates/cyd-board", features = ["hardware"] }
+# The wire format itself. `no_std`, so it links; p4 uses it to replay upstream's vectors
+# on the board (host tests in that crate are the authority, target runs are the check).
+bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest"] }

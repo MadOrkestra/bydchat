@@ -212,6 +212,33 @@ cleartext [S11] — exactly the exposure the whitepaper admits [S9 §3].
 universally supported form), `0x02` extended content (2-B len, ≤ 16,000 B, only for Nostr media
 markers so old clients never silently drop long text) [S31].
 
+**Which length width, exactly** (read from `TLVCoding.swift` + the call sites, 2026-12-12) [S29]:
+the width is a property of the *codec* (and, for files, of the tag), not of "TLV" in general. A
+generic parser with one fixed width silently mis-parses the rest:
+
+| Codec | Tag | Width |
+|---|---|---|
+| announce | all | 1 byte |
+| private message | 0x00 message id, 0x01 content | 1 byte |
+| private message | 0x02 extended content | 2 bytes |
+| file (`BitchatFilePacket`) | 0x01 name, 0x02 size, 0x03 mime | 2 bytes |
+| file | 0x04 content | **4 bytes** (canonical; a legacy 2-byte length is accepted on read) |
+| file | 0x02 size value | u32 BE, 4 bytes (8-byte legacy accepted on read) |
+| authenticated peer state | all, after a version byte | 1 byte |
+| request sync, courier envelope, board post | all | 2 bytes |
+
+**File packet** (`BitchatFilePacket.swift`) [S61]: `0x01` name (2-B len), `0x02` size (2-B len,
+u32 BE value), `0x03` mime (2-B len), `0x04` content (4-B len). Repeated `0x04` TLVs *concatenate*
+on decode, which is how a streamed file arrives; the ceiling is 1 MiB
+(`FileTransferLimits.maxPayloadBytes` [S62]). Unknown tags are skipped on read but must never be emitted:
+Android clients reject packets carrying tags they do not know.
+
+**Fragment chunk size is platform-, not protocol-, defined**: the 13-byte header
+(`id(8) index(u16 BE) total(u16 BE) original_type(1)`) is fixed, but the chunk is 469 B on Android,
+469/500 B on iOS (482 B under a tight link limit), and `PacketPayloadLimits` [S62] caps a whole fragment
+payload at 1,280 B. Never assume a chunk size when parsing; only pick one when sending.
+An `index >= total` or `total == 0` fragment is a malformed set, not something to allocate for.
+
 **Noise payload types** — first byte after decryption (`NoisePayloadType`) [S33]:
 
 | Byte | Payload | Byte | Payload |
@@ -442,6 +469,8 @@ and Android tests [S11].
 58. S58 — https://github.com/jooray/MeshCore-BitChat
 59. S59 — .../bitchat/Services/BLE/BLEService%2BLinkEventsAndReception.swift#L323-L348
 60. S60 — .../docs/privacy-assessment.md
+61. S61 — .../bitchat/Protocols/BitchatFilePacket.swift (read 2026-12-12)
+62. S62 — .../localPackages/BitFoundation/Sources/BitFoundation/PacketPayloadLimits.swift ; .../FileTransferLimits.swift (read 2026-12-12)
 
 Relative source paths in S13–S60 are under
 `https://github.com/permissionlesstech/bitchat/blob/669d5ea1fa0ca559850b9450a91368a99fb406e9/`
