@@ -76,7 +76,7 @@ Discriminators, cheapest first:
 | Panel size / resolution | 2.8" 240×320 — **a 240×320 fill lands on the whole panel** (probe magenta fill, owner-confirmed 2026-12-12); a 1-px border test still owes exact edges | probe + owner |
 | Controller | **responds to a generic ILI9341/ST7789 init** (SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, DISPON + 0x2A/0x2B/0x2C fill) — the exact model is still open: **UNVERIFIED**, the probe's INVON/INVOFF attempts are how to tell | probe attempt 1/2, owner saw a solid fill |
 | Bus | **SPI, 4-wire** (SCLK + MOSI + CS + DC, software reset — no RST line needed) | probe drove it and the panel drew |
-| Colour order | _to fill_ (RGB vs BGR, inverted or not) — magenta is BGR-invariant, so the primaries decide | probe RED/GREEN/BLUE fills |
+| Colour order | **RGB with MADCTL = 0x48** (MX | BGR): red, green and blue came out correct on the INVON=off pass, so no channel swap is needed | probe primaries, owner-confirmed 2026-12-12 |
 | Backlight control | **GPIO21, active high** (inferred: the panel was visible with only 21 driven high; 27 was low at that point) — confirm against "was it already glowing before the sweep" | probe backlight sweep |
 | Pin map | see §4 | one row per signal, verified by test |
 
@@ -186,6 +186,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0 |
 | 2026-12-12 | P0 | GPIO4 heartbeat visibility | **passed**: the LED blinks at 1 Hz — first electrically confirmed pin (§4b) | owner-observed during the P0 run |
 | 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
+| 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **pending run** — v1 looped forever, so "which pass am I looking at" and "was it lit before?" were unanswerable | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | | P0.5 | XPT2046 on its own SPI (25/32/39/33/36) — touch presence test | **pending**: next probe iteration | candidate B's resistive path |
 | | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |

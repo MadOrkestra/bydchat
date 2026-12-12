@@ -53,18 +53,26 @@ CYD" into a pin map, and it is deleted once `docs/bringup-log.md` §2–§4b are
 ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
 ```
 
-It prints one `PROBE …` line per step and expects you to watch the panel:
+It is a **one-shot scripted sequence**, not a loop, and every step prints
+`PROBE t=<ms> step=N …` so the panel and the log are correlated by timestamp rather
+than memory. Run it once and read the steps off:
 
-1. I²C scan on two pin pairs (16/17 and 22/23) — a hit means a capacitive controller
-   with an address; silence points at the resistive XPT2046 on SPI;
-2. backlight candidates GPIO21, then GPIO27, high for 3 s each — which one lights the
-   panel;
-3. generic ILI9341/ST7789 init on SCLK 14 / MOSI 13 / CS 15 / DC 2, filling magenta
-   then red, green, blue, white for 3–5 s each, with INVON alternating per attempt.
+1. `step=0` — both backlight candidates low for 5 s: is the panel dark? If it still
+   glows, the backlight is hardwired.
+2. `step=1` / `step=2` — GPIO21 then GPIO27 high, 5 s each, with dark gaps between:
+   which one lights the panel.
+3. I²C scan on 16/17 and 22/23 — a hit is a capacitive controller with an address;
+   silence points at the resistive XPT2046 on SPI.
+4. `step=3` — generic init with INVON=off, filling white, red, green, blue, black
+   (4 s each): are the primaries correct, is the fill full-screen, is it clean?
+5. `step=4` — same init with INVON=on, white then black first: do white and black
+   swap? That is how the controller type is decided (ILI9341-like wants INVOFF,
+   ST7789-IPS wants INVON).
+6. `step=5` — rests holding magenta so the panel can be inspected at leisure.
 
-How to read it: garbled or offset image = wrong pins or too fast a clock; correct
-shapes but wrong colours = BGR/INV setting; blank = wrong controller or no backlight.
-Paste the log into the bring-up log; that is the deliverable, not the binary.
+Paste the log into the bring-up log; that is the deliverable, not the binary. (An
+earlier looping version alternated passes forever, which made "which pass is on
+screen" and "was it lit before the sweep" impossible to answer — hence one-shot.)
 
 Free DRAM is deliberately not measured here — it needs an allocator and belongs with
 the BLE heap at P3 (`docs/research/08` §3).

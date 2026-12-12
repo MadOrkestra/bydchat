@@ -1,23 +1,23 @@
 //! Phase P0.5 throwaway probe: turn "a Sunton-style CYD" into a pin map.
 //!
-//! It flashes, prints a report over UART0 at 115200, and asks the human to look at
-//! the panel. Nothing here is bitchat and nothing here ships: the roadmap deletes it
-//! once `docs/bringup-log.md` §2–§4b are filled in.
+//! It is a **one-shot scripted sequence**, not a loop: every step prints
+//! `PROBE t=<ms> step=N …`, names what it just did, and holds long enough to look at.
+//! Run it once, read the steps off the serial log, report them. Nothing here is
+//! bitchat and nothing ships: the roadmap deletes it once `docs/bringup-log.md`
+//! §2–§4b are filled in.
 //!
-//! What it answers, in order:
-//!   1. is anything on I²C (a capacitive touch controller) and at which address;
-//!   2. does lighting the backlight candidates 21 then 27 change the panel;
-//!   3. does a generic ILI9341/ST7789 init on the classic-CYD SPI pins draw a fill
-//!      (and is it inverted, i.e. ST7789 rather than ILI9341);
-//!   4. do the RGB primaries come out in the right order (BGR swap).
+//! Why one-shot: an earlier looping version alternated inversion passes forever and
+//! the human could not tell which pass was on screen. Steps are now fixed, timed and
+//! monotonic in time.
 //!
-//! Every result is printed as a single `PROBE` line so the serial log can be pasted
-//! into the bring-up log verbatim. The library-free busy-wait is deliberate:
-//! `esp_hal::delay` is behind esp-hal's `unstable` feature, which this phase does not
-//! want to enable.
+//! Answers, in order: backlight pin (dark gaps between candidates), colour order
+//! (primaries), controller model (INVON flips white/black — unmistakable), and, when
+//! added, touch.
 //!
-//! Not measured here: free DRAM. That needs an allocator and belongs with the BLE
-//! heap at P3 (see docs/research/08 §3).
+//! Library-free busy-wait on purpose: `esp_hal::delay` is behind esp-hal's
+//! `unstable` feature, which this phase does not want to enable. Free DRAM is
+//! deliberately not measured: it needs an allocator and belongs with the BLE heap at
+//! P3 (docs/research/08 §3).
 
 #![no_std]
 #![no_main]
@@ -36,7 +36,18 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
-fn delay_ms(ms: u32) {
+/// Timestamped line: the human correlates the panel with the log by time, not memory.
+macro_rules! plog {
+    ($t0:expr, $($arg:tt)*) => {
+        esp_println::println!(
+            "PROBE t={}ms {}",
+            $t0.elapsed().as_millis(),
+            format_args!($($arg)*)
+        )
+    };
+}
+
+fn hold(ms: u32) {
     let start = Instant::now();
     let want = Duration::from_millis(ms as u64);
     while start.elapsed() < want {}
@@ -45,21 +56,24 @@ fn delay_ms(ms: u32) {
 const PANEL_W: u16 = 240;
 const PANEL_H: u16 = 320;
 
-/// Scan one I²C pin pair and print every address that acknowledges.
-///
-/// A device answers only if it ACKs both the address and the register byte, so this
-/// is a real presence test, not a bus-clearance test.
-fn scan(sda: u8, scl: u8, i2c: &mut I2c<'_, esp_hal::Blocking>) {
+const WHITE: u16 = 0xFFFF;
+const BLACK: u16 = 0x0000;
+const RED: u16 = 0xF800;
+const GREEN: u16 = 0x07E0;
+const BLUE: u16 = 0x001F;
+const MAGENTA: u16 = 0xF81F;
+
+fn scan(sda: u8, scl: u8, i2c: &mut I2c<'_, esp_hal::Blocking>, t0: Instant) {
     let mut found = 0;
     for addr in 0x08u8..=0x77 {
         let mut scratch = [0u8; 1];
         if i2c.write_read(addr, &[0x00], &mut scratch).is_ok() {
-            esp_println::println!("PROBE i2c sda={sda} scl={scl} addr=0x{addr:02x} ACK");
+            plog!(t0, "i2c sda={sda} scl={scl} addr=0x{addr:02x} ACK");
             found += 1;
         }
     }
     if found == 0 {
-        esp_println::println!("PROBE i2c sda={sda} scl={scl} result=no-devices");
+        plog!(t0, "i2c sda={sda} scl={scl} result=no-devices");
     }
 }
 
@@ -73,10 +87,8 @@ fn data(spi: &mut Spi<'_, esp_hal::Blocking>, dc: &mut Output<'_>, bytes: &[u8])
     let _ = spi.write(bytes);
 }
 
-/// Fill the whole panel with one RGB565 colour.
-///
-/// Chunked on the stack: 60 pixels × 2 bytes = 120 B, small enough that this probe
-/// never needs a framebuffer (there is no PSRAM to put one in).
+/// Fill the whole panel with one RGB565 colour, 120 B at a time (no framebuffer:
+/// there is no PSRAM to hold 153,600 B).
 fn fill(spi: &mut Spi<'_, esp_hal::Blocking>, dc: &mut Output<'_>, rgb565: u16) {
     let [hi, lo] = rgb565.to_be_bytes();
     let mut chunk = [0u8; 120];
@@ -86,11 +98,11 @@ fn fill(spi: &mut Spi<'_, esp_hal::Blocking>, dc: &mut Output<'_>, rgb565: u16) 
     }
 
     let (x1, y1) = (PANEL_W - 1, PANEL_H - 1);
-    cmd(spi, dc, 0x2A); // column address set: x0 = 0, x1 = W-1
+    cmd(spi, dc, 0x2A);
     data(spi, dc, &[0, 0, (x1 >> 8) as u8, x1 as u8]);
-    cmd(spi, dc, 0x2B); // row address set: y0 = 0, y1 = H-1
+    cmd(spi, dc, 0x2B);
     data(spi, dc, &[0, 0, (y1 >> 8) as u8, y1 as u8]);
-    cmd(spi, dc, 0x2C); // memory write
+    cmd(spi, dc, 0x2C);
 
     let total = PANEL_W as u32 * PANEL_H as u32 * 2;
     let mut written = 0;
@@ -101,41 +113,65 @@ fn fill(spi: &mut Spi<'_, esp_hal::Blocking>, dc: &mut Output<'_>, rgb565: u16) 
     }
 }
 
-/// Generic init that both ILI9341 and ST7789 accept. `inverted` picks INVON (typical
-/// for an IPS ST7789) or INVOFF (typical for an ILI9341).
+/// Generic init accepted by both ILI9341 and ST7789. `inverted` selects INVON
+/// (ST7789-IPS style) or INVOFF (ILI9341 style) — the two are told apart by whether
+/// white and black swap.
 fn init_panel(spi: &mut Spi<'_, esp_hal::Blocking>, dc: &mut Output<'_>, inverted: bool) {
-    delay_ms(20);
+    hold(20);
     cmd(spi, dc, 0x01); // software reset
-    delay_ms(150);
+    hold(150);
     cmd(spi, dc, 0x11); // sleep out
-    delay_ms(150);
-
-    cmd(spi, dc, 0x3A); // pixel format
-    data(spi, dc, &[0x55]); // 16 bit/px
-    delay_ms(10);
-
+    hold(150);
+    cmd(spi, dc, 0x3A); // pixel format: 16 bit/px
+    data(spi, dc, &[0x55]);
+    hold(10);
     cmd(spi, dc, 0x36); // MADCTL: MX | BGR
     data(spi, dc, &[0x48]);
-
-    cmd(spi, dc, if inverted { 0x21 } else { 0x20 }); // INVON / INVOFF
-    delay_ms(10);
-
+    cmd(spi, dc, if inverted { 0x21 } else { 0x20 });
+    hold(10);
     cmd(spi, dc, 0x29); // display on
-    delay_ms(50);
+    hold(50);
 }
 
 #[main]
 fn main() -> ! {
     let p = esp_hal::init(esp_hal::Config::default());
+    let t0 = Instant::now();
 
     esp_println::println!();
-    esp_println::println!("PROBE start: classic-CYD pin candidates, board C");
-    esp_println::println!("PROBE note: watch the panel; every change is announced below");
+    esp_println::println!("PROBE start: one-shot script, classic-CYD pin candidates, board C");
+    esp_println::println!(
+        "PROBE report: read the step lines off this log and say what the panel did"
+    );
 
-    // --- 1. I²C scan, before any pin is claimed by the LCD ---------------------
-    // Two pin pairs, chosen not to collide with the classic-CYD SPI/backlight pins. A hit means
-    // a capacitive controller (FT6x36 0x38, CST8xx 0x15, GT911 0x5d/0x14); silence
-    // points at the resistive XPT2046 on SPI, which this phase then assumes.
+    // --- step 0: dark baseline ------------------------------------------------
+    // Both backlight candidates low. If the panel still glows now, the backlight is
+    // hardwired and no firmware needs to drive it.
+    let mut bl21 = Output::new(p.GPIO21, Level::Low, OutputConfig::default());
+    let mut bl27 = Output::new(p.GPIO27, Level::Low, OutputConfig::default());
+    plog!(
+        t0,
+        "step=0 both backlight candidates LOW for 5 s - is the panel DARK?"
+    );
+    hold(5000);
+
+    // --- step 1: GPIO21 as backlight ------------------------------------------
+    bl21.set_high();
+    plog!(t0, "step=1 GPIO21 HIGH for 5 s - did the panel light up?");
+    hold(5000);
+    bl21.set_low();
+    plog!(t0, "step=1 end GPIO21 LOW - should be dark again");
+    hold(3000);
+
+    // --- step 2: GPIO27 as backlight ------------------------------------------
+    bl27.set_high();
+    plog!(t0, "step=2 GPIO27 HIGH for 5 s - did the panel light up?");
+    hold(5000);
+    bl27.set_low();
+    plog!(t0, "step=2 end GPIO27 LOW");
+    hold(2000);
+
+    // --- I²C scan, before the SPI pins are claimed ----------------------------
     {
         let mut i2c = match I2c::new(
             p.I2C0,
@@ -143,96 +179,99 @@ fn main() -> ! {
         ) {
             Ok(bus) => bus,
             Err(e) => {
-                esp_println::println!("PROBE i2c init failed: {e:?}");
+                plog!(t0, "i2c init failed: {e:?}");
                 loop {
-                    delay_ms(1000);
+                    hold(1000);
                 }
             }
         };
-        // Pins picked to avoid every pin the LCD and backlight sections claim, so a
-        // scan cannot make a later pin unavailable.
         i2c = i2c.with_sda(p.GPIO16).with_scl(p.GPIO17);
-        scan(16, 17, &mut i2c);
-        // Second pair: candidate A's touch bus minus the LCD conflict.
-        let i2c2 = match I2c::new(
+        scan(16, 17, &mut i2c, t0);
+        let mut i2c2 = match I2c::new(
             p.I2C1,
             I2cConfig::default().with_frequency(Rate::from_khz(100)),
         ) {
             Ok(bus) => bus,
             Err(_) => {
-                esp_println::println!("PROBE i2c1 unavailable");
+                plog!(t0, "i2c1 unavailable");
                 loop {
-                    delay_ms(1000);
+                    hold(1000);
                 }
             }
         };
-        let mut i2c2 = i2c2.with_sda(p.GPIO22).with_scl(p.GPIO23);
-        scan(22, 23, &mut i2c2);
+        i2c2 = i2c2.with_sda(p.GPIO22).with_scl(p.GPIO23);
+        scan(22, 23, &mut i2c2, t0);
     }
 
-    // --- 2. backlight candidates ----------------------------------------------
-    // Held low first so the panel starts dark; any light afterwards is attributable.
-    let mut bl21 = Output::new(p.GPIO21, Level::Low, OutputConfig::default());
-    let mut bl27 = Output::new(p.GPIO27, Level::Low, OutputConfig::default());
-    esp_println::println!("PROBE backlight candidate GPIO21 -> HIGH for 3 s (watch the panel)");
+    // --- from here the panel must be lit to be judged: drive BOTH candidates ---
     bl21.set_high();
-    delay_ms(3000);
-    bl21.set_low();
-    esp_println::println!("PROBE backlight candidate GPIO27 -> HIGH for 3 s");
     bl27.set_high();
-    delay_ms(3000);
-    bl27.set_low();
-    esp_println::println!("PROBE backlight: report which pin lit the panel, or none");
-    // Leave 21 on: it is the documented classic-CYD backlight.
-    bl21.set_high();
 
-    // --- 3. panel on the classic-CYD SPI pins ----------------------------------
     let mut dc = Output::new(p.GPIO2, Level::Low, OutputConfig::default());
     let mut cs = Output::new(p.GPIO15, Level::High, OutputConfig::default());
-    // 10 MHz: slow enough to survive a long jumper or a wrong-but-close pin, fast
-    // enough that a full 240x320 fill takes ~130 ms.
-    let spi_config = SpiConfig::default().with_frequency(Rate::from_mhz(10));
-    let mut spi = match Spi::new(p.SPI2, spi_config) {
+    let mut spi = match Spi::new(
+        p.SPI2,
+        SpiConfig::default().with_frequency(Rate::from_mhz(10)),
+    ) {
         Ok(spi) => spi.with_sck(p.GPIO14).with_mosi(p.GPIO13),
         Err(e) => {
-            esp_println::println!("PROBE spi init failed: {e:?}");
+            plog!(t0, "spi init failed: {e:?}");
             loop {
-                delay_ms(1000);
+                hold(1000);
             }
         }
     };
 
-    let mut attempt = 0u32;
+    // --- step 3: primaries with inversion OFF ---------------------------------
+    plog!(
+        t0,
+        "step=3 init INVON=off, pins sclk=14 mosi=13 cs=15 dc=2; fills follow"
+    );
+    cs.set_low();
+    init_panel(&mut spi, &mut dc, false);
+
+    for (name, colour, secs) in [
+        ("WHITE", WHITE, 4u32),
+        ("RED", RED, 4),
+        ("GREEN", GREEN, 4),
+        ("BLUE", BLUE, 4),
+        ("BLACK", BLACK, 4),
+    ] {
+        fill(&mut spi, &mut dc, colour);
+        plog!(t0, "step=3 filled {name} for {secs} s (INVON=off)");
+        hold(secs * 1000);
+    }
+
+    // --- step 4: same colours with inversion ON -------------------------------
+    // The comparison is the point: if INVON is a no-op, the controller ignores it;
+    // if white and black swap, it is honoured and this tells us which setting looks
+    // right (ILI9341-like wants INVOFF, ST7789-IPS wants INVON).
+    plog!(
+        t0,
+        "step=4 re-init INVON=on - watch WHITE and BLACK specifically"
+    );
+    init_panel(&mut spi, &mut dc, true);
+    for (name, colour, secs) in [("WHITE", WHITE, 4u32), ("BLACK", BLACK, 4), ("RED", RED, 4)] {
+        fill(&mut spi, &mut dc, colour);
+        plog!(t0, "step=4 filled {name} for {secs} s (INVON=on)");
+        hold(secs * 1000);
+    }
+    cs.set_high();
+
+    // --- resting state --------------------------------------------------------
+    plog!(
+        t0,
+        "step=5 done - resting here so the panel can be inspected; RESET to run again"
+    );
+    plog!(
+        t0,
+        "report: step0/1/2 = which pin lit the panel; step3 = primaries correct or swapped; step4 = did WHITE/BLACK swap?"
+    );
+    cs.set_low();
+    init_panel(&mut spi, &mut dc, false);
+    fill(&mut spi, &mut dc, MAGENTA);
+    plog!(t0, "step=5 holding MAGENTA forever");
     loop {
-        attempt += 1;
-        let inverted = attempt.is_multiple_of(2);
-        esp_println::println!(
-            "PROBE panel attempt={attempt} init=generic inverted={inverted} pins sclk=14 mosi=13 cs=15 dc=2"
-        );
-        cs.set_low();
-        init_panel(&mut spi, &mut dc, inverted);
-
-        // Magenta first: if any colour reaches the panel, this one is unmissable.
-        fill(&mut spi, &mut dc, 0xF81F);
-        esp_println::println!("PROBE panel filled MAGENTA for 5 s");
-        delay_ms(5000);
-
-        // Then the primaries, to expose a BGR swap or a stuck channel.
-        for (name, colour) in [
-            ("RED", 0xF800u16),
-            ("GREEN", 0x07E0),
-            ("BLUE", 0x001F),
-            ("WHITE", 0xFFFF),
-        ] {
-            fill(&mut spi, &mut dc, colour);
-            esp_println::println!("PROBE panel filled {name} for 3 s");
-            delay_ms(3000);
-        }
-        cs.set_high();
-
-        esp_println::println!(
-            "PROBE panel attempt={attempt} done: garbled=wrong pins/clock, inverted colours=toggle attempt 2, blank=wrong controller or no backlight"
-        );
-        delay_ms(4000);
+        hold(1000);
     }
 }
