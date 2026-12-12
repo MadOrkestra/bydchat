@@ -21,8 +21,8 @@ and `../compose.yaml`.
 From the repository root:
 
 ```bash
-export MISTRAL_API_KEY=...        # or export GH_TOKEN=$(gh auth token) for git+gh
-./dev.sh
+export GH_TOKEN=...               # a token created for this container, for git+gh
+./dev.sh                          # sign in to Mistral inside Vibe on its first run
 ```
 
 `./dev.sh` builds the image if it is missing, works out your uid/gid and the
@@ -64,14 +64,18 @@ copies any of these it receives into a dedicated volume at `~/.secrets/env`
 
 | Variable | Used for |
 |---|---|
-| `MISTRAL_API_KEY` | the agent |
 | `GH_TOKEN` / `GITHUB_TOKEN` | `gh` and `git push` over HTTPS |
 | `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` | commit identity |
+
+The agent's Mistral key is deliberately **not** forwarded: sign in inside Vibe on
+its first run in the container. Use a GitHub token created for this container
+(a fine-grained PAT or a dedicated bot), never the host's `gh auth token` —
+`./dev.sh` no longer falls back to the host login.
 
 So this is a complete workflow:
 
 ```bash
-export MISTRAL_API_KEY=... GH_TOKEN=$(gh auth token)     # once
+export GH_TOKEN=...                                       # once (container-specific token)
 ./dev.sh                                                  # captured, then used
 docker compose down                                       # spin down
 ./dev.sh                                                  # no env needed: loaded from the volume

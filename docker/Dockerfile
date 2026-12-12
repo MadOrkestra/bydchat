@@ -79,7 +79,7 @@ ENV RUSTUP_HOME=/opt/rustup \
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable \
-         --component rustfmt clippy --no-modify-path \
+         --component rustfmt --component clippy --no-modify-path \
     && rm -f /tmp/rustup-init.sh
 
 RUN cargo install --locked \

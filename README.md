@@ -65,9 +65,8 @@ Rationale, alternatives and the memory budget:
 ## One command to a working toolchain
 
 ```bash
-export MISTRAL_API_KEY=...          # only needed for the agent
-export GH_TOKEN=$(gh auth token)    # only needed for git/gh
-./dev.sh
+export GH_TOKEN=...                 # a token created for this container, for git/gh only
+./dev.sh                            # sign in to Mistral inside Vibe on its first run
 ```
 
 `./dev.sh` builds a Debian-based image (Rust + Xtensa toolchain + espflash + gh +
@@ -79,7 +78,7 @@ Credentials you export once are captured into a persistent volume
 an image rebuild or a reboot you restart with no environment at all:
 
 ```bash
-./dev.sh                  # first run: captures MISTRAL_API_KEY / GH_TOKEN
+./dev.sh                  # first run: captures GH_TOKEN
 docker compose down
 ./dev.sh                  # loaded from the volume; nothing to re-export
 ./dev.sh secrets          # which keys are stored (names only)

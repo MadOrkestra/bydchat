@@ -57,13 +57,22 @@ else
 fi
 
 # --- 4. tokens: environment only --------------------------------------------
-if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
-    GH_TOKEN="$(gh auth token 2>/dev/null || true)"
-    if [ -n "$GH_TOKEN" ]; then export GH_TOKEN; say "gh: token taken from the host's gh login"; fi
+# A host-side .env (gitignored) is sourced if present, so `cp .env.example .env`
+# works as documented. Inside the container that same path is masked with
+# /dev/null (compose.yaml), so this never reaches the image or the agent.
+if [ -f "$ROOT/.env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$ROOT/.env"
+    set +a
 fi
-if [ -z "${MISTRAL_API_KEY:-}" ]; then
-    warn "MISTRAL_API_KEY is not set: the agent will not start, but 'shell'/'build'/'flash' still work"
+# Never fall back to the host's gh login: the container only gets a token you
+# export explicitly (the entrypoint then persists it in the vibe-secrets volume).
+if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
+    warn "GH_TOKEN/GITHUB_TOKEN is not set: git/gh in the container stay unauthenticated until you export a token once (it then persists)"
 fi
+# No MISTRAL_API_KEY check on purpose: the agent key is configured by signing
+# in inside Vibe on its first run in the container, never forwarded from here.
 export GH_TOKEN="${GH_TOKEN:-}" GITHUB_TOKEN="${GITHUB_TOKEN:-}" MISTRAL_API_KEY="${MISTRAL_API_KEY:-}"
 
 # --- 5. compose flags -------------------------------------------------------
@@ -94,9 +103,6 @@ run_in() { compose run --rm dev "$@"; }
 
 case "$cmd" in
     agent|vibe)
-        if [ -z "${MISTRAL_API_KEY:-}" ]; then
-            warn "no MISTRAL_API_KEY in this shell: the agent will use the credentials persisted in the vibe-secrets volume, or ask you to sign in"
-        fi
         say "starting Vibe inside the dev container (VIBE_HOME=/work/.vb/.vibe)"
         run_in vibe "$@"
         ;;
