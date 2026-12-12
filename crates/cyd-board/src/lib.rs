@@ -12,9 +12,12 @@
 pub mod font;
 pub mod geom;
 pub mod pins;
+pub mod touch;
 
 #[cfg(feature = "hardware")]
 pub mod display;
+#[cfg(feature = "hardware")]
+pub mod xpt2046;
 
 /// Panel geometry, measured on hardware (probe fill covers the whole panel).
 pub const PANEL_W: u16 = 240;

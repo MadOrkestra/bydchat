@@ -90,7 +90,7 @@ Discriminators, cheapest first:
 | Address / chip-select | **CS = GPIO33** (no address: it is not an I²C device) | probe step 6 drove it |
 | Bus + pins | **SPI3 (VSPI): SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36** — no reset line used | probe steps 6–8 |
 | Multi-touch | **no** — the XPT2046 scans one axis at a time; single point by design (chip property, not yet exercised) | datasheet behaviour, to be confirmed at P2 |
-| Coordinate transform | _to fill_ (swap XY? invert X/Y?) — needs the four-corner tap at P2 | not yet measured |
+| Coordinate transform | _to fill_ (swap XY? invert X/Y?) — measured by the `p2` demo's four-corner pass, which prints `x_min/x_max/y_min/y_max/swap/invert_x/invert_y` | not yet measured |
 | Raw sample quality | samples reach the rails (**x 0…2719, y 1342…4095** in the touch window), i.e. invalid readings are mixed in with real ones: the P2 driver must settle/discard (dummy clock, discard first conversion, median of N) | probe step 7, 2026-12-12 |
 
 ## 4. Pin map: candidates, then the confirmed table
@@ -195,7 +195,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, a 10 s touch window, then PENIRQ polling | **passed**: X/Y track the finger (spread 2719 / 2753 counts) and PENIRQ moves (low 208, high 392 samples) | owner-run, probe steps 6–8; raw samples hit the rails, see §3 |
 | 2026-12-12 | P1 | `cyd-board` driver + `p1` demo: full-screen fills, 6 colour bars, border, 5×7 text, live counter | **passed**: bars in the correct order, font readable | owner-run; acceptance of `05` §3 P1. Smearing on the counter not reported — see the note in `firmware/README.md` about animated regions |
 | | P1 | display init, solid fills | | |
-| | P2 | touch coordinates | | |
+| | P2 | `p2` demo: four-corner calibration, corner-error check, live dots | **pending run** — written, image-verified (101 KB) | `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
 | | P3 | BLE advertise + connect | | |
 | | P4 | codec vs upstream vectors | | |
 

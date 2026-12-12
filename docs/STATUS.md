@@ -163,10 +163,20 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
    Acceptance met for colours and text. Not separately reported: full-screen fill
    coverage at the edges and counter smearing — both cosmetic, both re-checkable in P2.
-4. **Phase P2 — Touch** — next. XPT2046 driver in `crates/cyd-board`: poll PENIRQ (36),
-   clock X/Y (`0xD0`/`0x90`), discard the first conversion, median of N (the probe saw
-   values hitting the rails), map raw counts to 240×320 with the swap/invert constants
-   measured by a four-corner tap, and a demo that draws a dot under the finger.
+4. **Phase P2 — Touch** — written and verified off-target, **awaiting one hardware run**.
+   `crates/cyd-board`: `touch` (host-tested: rail rejection, median of 5, calibration
+   derived from corner taps including swap/invert detection, clamping) and `xpt2046`
+   (discards the first conversion after CS, then medians 5 samples per axis).
+   `firmware/src/bin/p2.rs` runs the acceptance: four corner taps to measure the wiring,
+   the same four again to print the pixel error, then live dots. Run it with:
+
+   ```sh
+   ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh
+   ```
+
+   Acceptance: worst corner error under ~25 px and dots tracking the finger. The
+   printed `P2 calibration: …` line is what finally fills bringup-log §3's coordinate
+   transform row. Multi-touch is not a question here — the XPT2046 is single-point.
 5. **Then a BLE dual-role spike** (decision 0a) before P1 UI work gets deep: one board
    advertises *and* scans while connecting to another; log both links and the MTU.
    Everything architectural downstream depends on the answer.

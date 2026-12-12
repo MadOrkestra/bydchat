@@ -102,6 +102,29 @@ driver; inverted image = flip `Config::inverted` (ST7789 wants INVON, ILI9341 do
 not); smearing around the counter = the panel is being written while it scans out
 (there is no framebuffer to double-buffer, so keep animated regions small).
 
+## The P2 touch demo (`src/bin/p2.rs`)
+
+Acceptance test for the XPT2046 driver: does a tap land where it should?
+
+```sh
+ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh
+```
+
+Three passes, all announced on the panel and on the serial log:
+
+1. **Calibration** — tap each corner target in the order it appears (top-left, top-right,
+   bottom-left, bottom-right). It prints `P2 <CORNER>: raw=(x, y)` for each and then a
+   single `P2 calibration: x_min=… y_min=… swap=… invert_x=… invert_y=…` line. Swap and
+   inversion are *derived* from where the taps landed, not assumed.
+2. **Tolerance** — the same four corners again; each reports
+   `target=(tx,ty) got=(x,y) dx=… dy=… err=…px`, and the run ends with the worst error.
+   Under ~25 px is a pass; a large but consistent offset means the calibration span is
+   short, a swap/invert error means the corner pass was mis-tapped.
+3. **Live** — draw with a finger and coordinates stream as `P2 live: (x, y)`.
+
+Nobody should have to guess x from y here: if the axes come out transposed or mirrored,
+the corner pass detects it and the printed line says so.
+
 ## Build, flash, monitor
 
 Build in the dev container, flash from the host (Docker on macOS cannot pass the USB
