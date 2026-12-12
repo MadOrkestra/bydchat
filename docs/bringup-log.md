@@ -84,12 +84,13 @@ Discriminators, cheapest first:
 
 | Field | Value | How confirmed |
 |---|---|---|
-| Technology | _to fill_ (**unconfirmed**): the panel responds to finger touch (owner, 2026-12-12), but a finger works on glass *and* on film | fingernail test (glass responds without pressure) and the probe's I²C scan vs XPT2046 |
-| Controller | _to fill_ (XPT2046 / FT6x36 / CST816S / CST820 / CST328 / GT911) | I²C scan + register read, or SPI probe |
-| Address / chip-select | _to fill_ (e.g. 0x38, 0x1A, 0x5D, 0x15) | I²C scan on the touch bus |
-| Bus + pins (SDA/SCL/RST/INT or MOSI/MISO/CLK/CS/IRQ) | _to fill_ | |
-| Multi-touch | _to fill_ (yes/no, max points) | driver test |
-| Coordinate transform | _to fill_ (swap XY? invert X/Y?) | tap four corners, record raw values |
+| Technology | **resistive film** — an XPT2046 answered on SPI, and the absence of any I²C device on 16/17 or 22/23 rules out a capacitive controller there | probe steps 6–8, 2026-12-12 |
+| Controller | **XPT2046** | SPI ADC answers with plausible values, and PENIRQ moves on touch |
+| Address / chip-select | **CS = GPIO33** (no address: it is not an I²C device) | probe step 6 drove it |
+| Bus + pins | **SPI3 (VSPI): SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36** — no reset line used | probe steps 6–8 |
+| Multi-touch | **no** — the XPT2046 scans one axis at a time; single point by design (chip property, not yet exercised) | datasheet behaviour, to be confirmed at P2 |
+| Coordinate transform | _to fill_ (swap XY? invert X/Y?) — needs the four-corner tap at P2 | not yet measured |
+| Raw sample quality | samples reach the rails (**x 0…2719, y 1342…4095** in the touch window), i.e. invalid readings are mixed in with real ones: the P2 driver must settle/discard (dummy clock, discard first conversion, median of N) | probe step 7, 2026-12-12 |
 
 ## 4. Pin map: candidates, then the confirmed table
 
@@ -156,10 +157,12 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | LCD DC | **2** | same; command/data framing worked, so DC is right |
 | LCD RST | **none used** — software reset (0x01) was enough | probe never touched a reset line |
 | LCD BL | **21**, active high (**inferred**, see §2 — confirmation pending) | probe steps 0–2 |
-| Touch SDA / MOSI | | |
-| Touch SCL / CLK | | |
-| Touch RST | | |
-| Touch INT / IRQ | | |
+| Touch SDA / MOSI | **32** | probe step 6, XPT2046 answered |
+| Touch SCL / CLK | **25** | same |
+| Touch MISO | **39** | same (XPT2046 is a full 4-wire SPI device) |
+| Touch CS | **33** | same |
+| Touch RST | **none used** | probe never drove one |
+| Touch INT / IRQ | **36** (PENIRQ, active low, needs pull-up) | probe step 8: low=208, high=392 samples while touching and releasing |
 | SD CS / CLK / MOSI / MISO | | |
 | Discrete LED (one of the RGB LEDs; colour not recorded) | **4** | P0 heartbeat toggled GPIO4 at 1 Hz and the owner saw it blink, 2026-12-12 |
 | RGB LED / WS2812 | | |
@@ -188,7 +191,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
 | 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **pending run** — v1 looped forever, so "which pass am I looking at" and "was it lit before?" were unanswerable | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | 2026-12-12 | P0.5 | probe v2 steps 0–2 (backlight baseline, then 21, then 27) | **panel is GPIO-backlight-controlled**: it lights when driven and goes dark when released, so firmware must drive it | pin-level attribution (21 vs 27) not reported; §2 records 21 as inferred |
-| | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, then a 10 s touch window, then PENIRQ polling | **pending run** — probe steps 6–8 | same binary: `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
+| 2026-12-12 | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, a 10 s touch window, then PENIRQ polling | **passed**: X/Y track the finger (spread 2719 / 2753 counts) and PENIRQ moves (low 208, high 392 samples) | owner-run, probe steps 6–8; raw samples hit the rails, see §3 |
 | | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |

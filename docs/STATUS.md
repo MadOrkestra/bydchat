@@ -125,13 +125,15 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
 1. ~~**Phase P0 on hardware**~~ — **done 2026-12-12**: flashed on board C, tick
    confirmed in the monitor (bringup log §6). The toolchain loop is proven.
-2. **Phase P0.5 — Probe** — **run on board C 2026-12-12**: the display works (solid
-   magenta fill on a generic ILI9341/ST7789 init), which confirmed SCLK 14 / MOSI 13 /
-   CS 15 / DC 2 and, by inference, BL 21 active-high (bringup log §4b). Still open:
-   colour order/controller model (RED/GREEN/BLUE fills and the INVON attempt answer
-   it), and touch — I²C is silent on 16/17 and 22/23, so the same binary now finishes
-   P0.5 with steps 6–8: XPT2046 presence on SPI3 (25/32/39/33/36), a 10 s touch window
-   that reports X/Y spread, and PENIRQ polling. The command stays:
+2. **Phase P0.5 — Probe** — **done on board C 2026-12-12.** Display: solid magenta
+   fill, primaries correct, so SCLK 14 / MOSI 13 / CS 15 / DC 2 and RGB/MADCTL 0x48 are
+   confirmed, BL 21 inferred. Touch: **XPT2046 on SPI3** — SCLK 25, MOSI 32, MISO 39,
+   CS 33, PENIRQ 36 — values track the finger and PENIRQ moves; no I²C device exists on
+   16/17 or 22/23, so it is resistive, not capacitive. Remaining unknowns, both of
+   which the *next* phase measures anyway: the exact panel controller (ILI9341 vs
+   ST7789, decided by whether INVON flips white/black) and the touch coordinate
+   transform (four-corner tap at P2). Raw touch samples hit the rails, so the P2 driver
+   has to settle/discard readings. The command, if it needs re-running:
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
