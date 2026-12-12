@@ -77,7 +77,7 @@ Discriminators, cheapest first:
 | Controller | **responds to a generic ILI9341/ST7789 init** (SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, DISPON + 0x2A/0x2B/0x2C fill) — the exact model is still open: **UNVERIFIED**, the probe's INVON/INVOFF attempts are how to tell | probe attempt 1/2, owner saw a solid fill |
 | Bus | **SPI, 4-wire** (SCLK + MOSI + CS + DC, software reset — no RST line needed) | probe drove it and the panel drew |
 | Colour order | **RGB with MADCTL = 0x48** (MX | BGR): red, green and blue came out correct on the INVON=off pass, so no channel swap is needed | probe primaries, owner-confirmed 2026-12-12 |
-| Backlight control | **GPIO21, active high** (inferred: the panel was visible with only 21 driven high; 27 was low at that point) — confirm against "was it already glowing before the sweep" | probe backlight sweep |
+| Backlight control | **GPIO-driven, active high** — the panel lights when the probe drives it and goes dark when released, so it is not hardwired. Which pin (21 or 27) is still **inferred 21**, not observed: the sweep reported "lights up and goes off correctly" without pin-level detail. One targeted observation settles it | probe steps 0–2, owner 2026-12-12 |
 | Pin map | see §4 | one row per signal, verified by test |
 
 ## 3. Touch
@@ -155,7 +155,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | LCD CS | **15** | same; held low across the whole init + fill |
 | LCD DC | **2** | same; command/data framing worked, so DC is right |
 | LCD RST | **none used** — software reset (0x01) was enough | probe never touched a reset line |
-| LCD BL | **21**, active high (inferred from visibility, see §2) | probe backlight sweep |
+| LCD BL | **21**, active high (**inferred**, see §2 — confirmation pending) | probe steps 0–2 |
 | Touch SDA / MOSI | | |
 | Touch SCL / CLK | | |
 | Touch RST | | |
@@ -187,6 +187,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0 | GPIO4 heartbeat visibility | **passed**: the LED blinks at 1 Hz — first electrically confirmed pin (§4b) | owner-observed during the P0 run |
 | 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
 | 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **pending run** — v1 looped forever, so "which pass am I looking at" and "was it lit before?" were unanswerable | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
+| 2026-12-12 | P0.5 | probe v2 steps 0–2 (backlight baseline, then 21, then 27) | **panel is GPIO-backlight-controlled**: it lights when driven and goes dark when released, so firmware must drive it | pin-level attribution (21 vs 27) not reported; §2 records 21 as inferred |
 | | P0.5 | XPT2046 on its own SPI (25/32/39/33/36) — touch presence test | **pending**: next probe iteration | candidate B's resistive path |
 | | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |
