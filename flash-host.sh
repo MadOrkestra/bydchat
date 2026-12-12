@@ -17,7 +17,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 cd "$SCRIPT_DIR"
 
-ELF_REL="/target/xtensa-esp32-none-elf/release/bitchat-cyd"
+# Override to flash the probe:  ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
+ELF_REL="${ELF_REL:-/target/xtensa-esp32-none-elf/release/bitchat-cyd}"
 ELF_OUT="${ELF_OUT:-$SCRIPT_DIR/bitchat-cyd.elf}"
 
 die() { printf 'flash-host.sh: %s\n' "$*" >&2; exit 1; }

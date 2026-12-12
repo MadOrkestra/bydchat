@@ -55,8 +55,10 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
   `./flash-host.sh` and its tick line appeared on UART0 at 115200 through
   `espflash monitor` — the acceptance test of `05` §3 P0. The build → flash → monitor
   loop is now proven end to end, which is what the whole toolchain question hung on.
-- Not recorded: whether the GPIO4 heartbeat is visible. That is a pin-map question
-  (bringup log §2/§4b), not a P0 one.
+- GPIO4 drives a discrete LED: the heartbeat was seen blinking at 1 Hz, which is the
+  first entry in the confirmed pin map (bringup log §4b).
+- Still unconfirmed: the panel controller, the backlight pin, and whether touch is
+  resistive (XPT2046 on SPI) or capacitive (I²C). The P0.5 probe discriminates.
 
 **Verified in session 2 (2026-12-12), container only, no board:**
 - The P0 skeleton **compiles for `xtensa-esp32-none-elf`** (and, before the board
@@ -123,11 +125,20 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
 1. ~~**Phase P0 on hardware**~~ — **done 2026-12-12**: flashed on board C, tick
    confirmed in the monitor (bringup log §6). The toolchain loop is proven.
-2. **Phase P0.5 — Probe** on board C: throwaway binary that reads the module marking,
-   prints free DRAM (`esp-alloc`), scans I²C `0x08–0x77` for a capacitive controller,
-   tries the classic-CYD panel init (ILI9341 then ST7789), and sweeps the backlight
-   pin. Fill `docs/bringup-log.md` §2–§4b from its output. This is the phase that turns
-   "a Sunton-style CYD" into a pin map.
+2. **Phase P0.5 — Probe** — written, compiled and image-verified; **needs one host run**
+   on board C:
+
+   ```sh
+   ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
+   ```
+
+   It scans I²C on two pin pairs, lights the backlight candidates 21 and 27, then
+   initialises a generic panel on the classic-CYD SPI pins and fills magenta, red,
+   green, blue, white — twice, once with INVON, once without. Every step prints a
+   `PROBE …` line. Paste that log back and it goes into `docs/bringup-log.md`
+   §2–§4b, which is the phase that turns "a Sunton-style CYD" into a pin map.
+   Free DRAM is deliberately *not* in this probe: it needs an allocator and belongs
+   with the BLE heap at P3 (`research/08` §3).
 3. **Then a BLE dual-role spike** (decision 0a) before P1 UI work gets deep: one board
    advertises *and* scans while connecting to another; log both links and the MTU.
    Everything architectural downstream depends on the answer.

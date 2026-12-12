@@ -44,6 +44,31 @@ tick 1
   is why nothing else is driven yet.
 * Panics print a `PANIC: …` line (with file:line) and halt instead of vanishing.
 
+## The P0.5 probe (`src/bin/probe.rs`)
+
+A second, throwaway binary in the same package. It exists to turn "a Sunton-style
+CYD" into a pin map, and it is deleted once `docs/bringup-log.md` §2–§4b are filled.
+
+```sh
+ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
+```
+
+It prints one `PROBE …` line per step and expects you to watch the panel:
+
+1. I²C scan on two pin pairs (16/17 and 22/23) — a hit means a capacitive controller
+   with an address; silence points at the resistive XPT2046 on SPI;
+2. backlight candidates GPIO21, then GPIO27, high for 3 s each — which one lights the
+   panel;
+3. generic ILI9341/ST7789 init on SCLK 14 / MOSI 13 / CS 15 / DC 2, filling magenta
+   then red, green, blue, white for 3–5 s each, with INVON alternating per attempt.
+
+How to read it: garbled or offset image = wrong pins or too fast a clock; correct
+shapes but wrong colours = BGR/INV setting; blank = wrong controller or no backlight.
+Paste the log into the bring-up log; that is the deliverable, not the binary.
+
+Free DRAM is deliberately not measured here — it needs an allocator and belongs with
+the BLE heap at P3 (`docs/research/08` §3).
+
 ## Build, flash, monitor
 
 Build in the dev container, flash from the host (Docker on macOS cannot pass the USB

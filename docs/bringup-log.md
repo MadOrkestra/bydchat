@@ -84,7 +84,7 @@ Discriminators, cheapest first:
 
 | Field | Value | How confirmed |
 |---|---|---|
-| Technology | _to fill_ (capacitive glass / resistive film) | touch the panel; resistive needs pressure |
+| Technology | _to fill_ (**unconfirmed**): the panel responds to finger touch (owner, 2026-12-12), but a finger works on glass *and* on film | fingernail test (glass responds without pressure) and the probe's I²C scan vs XPT2046 |
 | Controller | _to fill_ (XPT2046 / FT6x36 / CST816S / CST820 / CST328 / GT911) | I²C scan + register read, or SPI probe |
 | Address / chip-select | _to fill_ (e.g. 0x38, 0x1A, 0x5D, 0x15) | I²C scan on the touch bus |
 | Bus + pins (SDA/SCL/RST/INT or MOSI/MISO/CLK/CS/IRQ) | _to fill_ | |
@@ -161,6 +161,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | Touch RST | | |
 | Touch INT / IRQ | | |
 | SD CS / CLK / MOSI / MISO | | |
+| Discrete LED (one of the RGB LEDs; colour not recorded) | **4** | P0 heartbeat toggled GPIO4 at 1 Hz and the owner saw it blink, 2026-12-12 |
 | RGB LED / WS2812 | | |
 | Free GPIOs (usable) | | |
 
@@ -182,7 +183,9 @@ test passes, and delete nothing from 4a (it stays as provenance).
 |---|---|---|---|---|
 | 2026-12-12 | P0 | `espflash board-info` on all three boards (`./flash-host.sh board`) | `esp32` rev v3.1, 4 MB flash, **no PSRAM**, bridge-chip port; MACs A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`, C `6c:c8:40:5c:54:fc` | §1 filled; S3 assumptions retired (`08`); board C is the touch unit |
 | 2026-12-12 | P0 | build + `espflash save-image` of `firmware/` (container, **no board**) | 85 KB app, image accepted for `xtensa-esp32-none-elf` / 4 MB | `firmware/README.md`, commit `cfbae2e` |
-| 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0. GPIO4 LED not recorded — see §2 |
+| 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0 |
+| 2026-12-12 | P0 | GPIO4 heartbeat visibility | **passed**: the LED blinks at 1 Hz — first electrically confirmed pin (§4b) | owner-observed during the P0 run |
+| | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | probe written and image-verified; **run pending** | `firmware/src/bin/probe.rs`; flash with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |
