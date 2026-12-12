@@ -125,6 +125,9 @@ and writable), so a permissions or device problem is visible before you build.
 
 ## Caches and ownership
 
+- The build cache is the `target-cache` volume mounted at `/target`, **not**
+  `/work/target`: a named volume inside the bind mount is created root-owned and the
+  unprivileged user cannot write it (that failed on 2026-12-12).
 - `cargo-home` and `target-cache` are named volumes: rebuilds stay fast and the
   host workspace does not fill with root-owned artifacts.
 - The container user is `dev` with `USER_UID`/`USER_GID` build args, so files it

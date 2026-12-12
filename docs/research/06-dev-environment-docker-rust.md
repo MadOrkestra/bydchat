@@ -108,10 +108,10 @@ services:
       - .:/work                                  # the one and only repo
       - cargo-registry:/root/.cargo/registry      # cache crate downloads
       - cargo-git:/root/.cargo/git
-      - target-cache:/work/target                 # keep target/ off the host FS
+      - target-cache:/target                      # keep target/ off the host FS (NOT /work/target: a named volume under the bind mount is root-owned)
     environment:
       - ESPFLASH_PORT=/dev/ttyACM0
-      - CARGO_TARGET_DIR=/work/target
+      - CARGO_TARGET_DIR=/target
       - RUST_BACKTRACE=1
     devices:
       - /dev/ttyACM0:/dev/ttyACM0                 # ESP32-S3 native USB (USB-Serial-JTAG)

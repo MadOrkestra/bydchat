@@ -122,15 +122,20 @@ RUN chmod -R a+rX /opt/rustup /opt/cargo /opt/uv
 ENV CARGO_HOME=/home/${USER_NAME}/.cargo \
     PATH=/home/${USER_NAME}/.cargo/bin:/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
     RUST_BACKTRACE=1 \
-    CARGO_TARGET_DIR=/work/target \
+    CARGO_TARGET_DIR=/target \
     ESPFLASH_PORT=/dev/ttyACM0 \
     HOME=/home/${USER_NAME}
 
 # Volumes are initialised from the image, so create every mount point here with
 # the right owner: cargo cache, persisted credentials, tool caches.
-RUN mkdir -p "${CARGO_HOME}" "/home/${USER_NAME}/.secrets" "/home/${USER_NAME}/.cache" "/home/${USER_NAME}/.config" \
+# CARGO_TARGET_DIR is /target, deliberately NOT /work/target: a named volume mounted
+# inside the bind mount is created root-owned by Docker and cargo (running as the
+# unprivileged user) then fails with "failed to create directory /work/target/release".
+# Outside the bind mount the volume is initialised from this image, so it inherits
+# the ownership set here.
+RUN mkdir -p "${CARGO_HOME}" "/target" "/home/${USER_NAME}/.secrets" "/home/${USER_NAME}/.cache" "/home/${USER_NAME}/.config" \
     && chown -R "${USER_UID}:${USER_GID}" \
-         "${CARGO_HOME}" "/home/${USER_NAME}/.secrets" "/home/${USER_NAME}/.cache" "/home/${USER_NAME}/.config"
+         "${CARGO_HOME}" "/target" "/home/${USER_NAME}/.secrets" "/home/${USER_NAME}/.cache" "/home/${USER_NAME}/.config"
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/git-credential-gh.sh /usr/local/bin/git-credential-gh.sh

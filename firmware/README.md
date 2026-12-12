@@ -69,7 +69,7 @@ arches are compiler-verified here — `xtensa-esp32` (current target) and
 | `PANIC: …` | reported at the panic site |
 | ticks restart from 0 repeatedly | brownout or watchdog reset — record it in the bring-up log |
 | `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux), or set `ESPFLASH_PORT` |
-| `error: failed to create directory '…/target/release'` | `target/` was created by a root container and the container builds as *your* uid: `sudo chown -R "$(id -u):$(id -g)" target` (or `sudo rm -rf target`) |
+| `error: failed to create directory '…/target/release'` | a stale, root-owned `target-cache` volume from an image that used `/work/target`: `docker volume rm bitchat-cyd_target-cache`, then rebuild. `CARGO_TARGET_DIR` is `/target` now (outside the bind mount) exactly so this cannot happen |
 | `error: no such command: '+esp'` | a real `cargo` precedes rustup's shims on `PATH`; rebuild the image (`./dev.sh build`) — `docker/entrypoint.sh` now puts `/opt/cargo/bin` first and verifies it at startup |
 | garbage characters | baud mismatch: `espflash monitor` defaults to 115200, which matches |
 

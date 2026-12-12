@@ -149,11 +149,14 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
   Hit on 2026-12-12; `docker/entrypoint.sh` §4 now orders `PATH` and asserts
   `cargo +esp --version` at startup, and `dev.sh build` no longer passes `+esp` at all
   (it relies on `rust-toolchain.toml`).
-- **A `/work/target` left root-owned by an earlier root container makes every build
-  fail** with `error: failed to create directory '/work/target/release'`, because the
-  container builds as your uid. Hit on 2026-12-12. `./dev.sh build|flash|test` now
-  checks it up front and prints the fix (`sudo chown -R "$(id -u):$(id -g)" target`),
-  and the container's startup report warns when `CARGO_TARGET_DIR` is unwritable.
+- **The cargo build dir must live outside the bind mount.** It used to be the
+  `target-cache` named volume mounted at `/work/target`; Docker creates such a volume
+  root-owned, cargo runs as the unprivileged user, and every build died with
+  `error: failed to create directory '/work/target/release'` (hit 2026-12-12, and no
+  amount of `chown` on the host directory helps — the container never sees it).
+  `CARGO_TARGET_DIR` is now `/target`, created and chowned in the image, so the volume
+  is initialised with the right owner. Symptom of a stale volume: the container's
+  startup report warns, and `docker volume rm bitchat-cyd_target-cache` fixes it.
 - All three boards enumerate as `/dev/cu.usbserial-21440` (identical CH340 serial
   strings), so a port name cannot select a board: flash and monitor one at a time.
 

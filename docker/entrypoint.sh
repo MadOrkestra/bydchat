@@ -164,12 +164,12 @@ command -v gh >/dev/null 2>&1 && log "gh: $(gh --version | head -n1)"
 
 # Cargo writes into the bind-mounted build dir; one left root-owned by an earlier
 # container fails every build with "failed to create directory .../release".
-CARGO_TARGET="${CARGO_TARGET_DIR:-/work/target}"
+CARGO_TARGET="${CARGO_TARGET_DIR:-/target}"
 if [ -d "$CARGO_TARGET" ]; then
     if [ ! -w "$CARGO_TARGET" ]; then
         owner_uid="$(stat -c '%u' "$CARGO_TARGET" 2>/dev/null || echo '?')"
         log "WARNING: $CARGO_TARGET is not writable by uid $(id -u) (owner uid $owner_uid) - cargo builds will fail"
-        log "         on the host run: sudo chown -R \"\$(id -u):\$(id -g)\" ${CARGO_TARGET#/work/}"
+        log "         this is a stale named volume: docker volume rm bitchat-cyd_target-cache"
     fi
 else
     mkdir -p "$CARGO_TARGET" 2>/dev/null || log "WARNING: cannot create $CARGO_TARGET"

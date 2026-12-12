@@ -101,28 +101,13 @@ if [ $# -gt 0 ]; then shift; fi
 
 run_in() { compose run --rm dev "$@"; }
 
-# The build directory is bind-mounted from the host and cargo writes into it as
-# *your* uid. One left behind by a root container is unwritable, and cargo then
-# fails three layers down with
+# Where the build lands *inside* the container. It is a named volume mounted at
+# /target, deliberately outside the bind mount: a volume at /work/target is created
+# root-owned by Docker and cargo (which runs as your uid) then fails with
 #   error: failed to create directory `/work/target/release`
-# Create it here, owned by you, and fail early with the fix if a previous root
-# run owns it.
-prepare_build_dir() {
-    local dir="$ROOT/target" owner
-    if [ ! -e "$dir" ]; then
-        mkdir -p "$dir"
-        return
-    fi
-    if [ ! -d "$dir" ]; then
-        die "$dir exists but is not a directory"
-    fi
-    if [ ! -w "$dir" ]; then
-        owner="$(stat -c '%u' "$dir" 2>/dev/null || stat -f '%u' "$dir" 2>/dev/null || echo '?')"
-        die "$dir is owned by uid $owner, but the container builds as your uid $(id -u) and cannot write there.
-     keep the cache:  sudo chown -R \"$(id -u):$(id -g)\" \"$dir\"
-     drop the cache:  sudo rm -rf \"$dir\""
-    fi
-}
+# Outside the bind mount the volume is initialised from the image and is writable.
+CARGO_TARGET_DIR_IN=/target
+ELF_IN_CACHE="xtensa-esp32-none-elf/release/bitchat-cyd"
 
 case "$cmd" in
     agent|vibe)
@@ -133,7 +118,6 @@ case "$cmd" in
         run_in bash "$@"
         ;;
     build)
-        prepare_build_dir
         # No `+esp`: rust-toolchain.toml pins `channel = "esp"`, so a plain `cargo`
         # resolves it through the rustup shim. That also keeps working on an image
         # built before the PATH fix in docker/entrypoint.sh: a toolchain cargo
@@ -143,11 +127,11 @@ case "$cmd" in
         run_in cargo build --release "$@"
         ;;
     flash)
-        prepare_build_dir
-        elf="${1:-target/xtensa-esp32-none-elf/release/bitchat-cyd}"
+        elf="${1:-${CARGO_TARGET_DIR_IN}/${ELF_IN_CACHE}}"
         if [ $# -gt 0 ]; then shift; fi
-        # target/ is a named volume, so the ELF is not on the host: let espflash
-        # report a missing file rather than checking here.
+        # The build dir is a named volume, so the ELF is not on the host: let
+        # espflash report a missing file rather than checking here. (On macOS use
+        # flash-host.sh, which copies the ELF out with `cat`.)
         say "espflash flash --monitor $elf"
         run_in espflash flash --monitor --port "$ESPFLASH_PORT" "$elf" "$@"
         ;;
@@ -158,7 +142,6 @@ case "$cmd" in
         run_in espflash monitor --port "$ESPFLASH_PORT" "$@"
         ;;
     test)
-        prepare_build_dir
         # No host crates exist yet (only the `no_std` firmware). When crates/ lands this
         # needs the host target and to exclude the firmware, e.g.
         #   cargo +stable test --target "$(rustc +stable -vV | sed -n 's/^host: //p')"
