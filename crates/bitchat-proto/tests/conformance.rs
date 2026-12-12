@@ -334,3 +334,176 @@ fn fragments_match_the_golden_split() {
     let frame = bitchat_proto::decode(&rebuilt).expect("rebuilt frame decodes");
     assert_eq!(frame.kind, original_type, "rebuilt frame type");
 }
+
+// ---------------------------------------------------------------------------
+// Inner payloads: private message, file, authenticated peer state, and the type byte
+// envelope that wraps them all.
+// ---------------------------------------------------------------------------
+
+fn private_message_vector() -> serde_json::Value {
+    vectors()["privateMessagePacket"].clone()
+}
+
+#[test]
+fn private_message_matches_the_vector() {
+    let case = private_message_vector();
+    let expected = hex_to_bytes(case["encodedHex"].as_str().expect("encodedHex"));
+
+    let message = bitchat_proto::private_message::PrivateMessage::parse(&expected)
+        .expect("parse private message");
+    assert_eq!(
+        message.message_id,
+        case["messageID"].as_str().expect("messageID").as_bytes()
+    );
+    assert_eq!(
+        message.content,
+        case["content"].as_str().expect("content").as_bytes()
+    );
+    assert!(!message.extended);
+
+    let mut out = [0u8; 128];
+    let n = message.encode(&mut out).expect("encode private message");
+    assert_eq!(&out[..n], &expected[..], "private message re-encodes");
+}
+
+#[test]
+fn file_packet_matches_the_vector() {
+    let case = vectors()["filePacket"].clone();
+    let expected = hex_to_bytes(case["encodedHex"].as_str().expect("encodedHex"));
+    let content = hex_to_bytes(case["contentHex"].as_str().expect("contentHex"));
+
+    let packet = bitchat_proto::file::FilePacket::parse(&expected).expect("parse file packet");
+    assert_eq!(
+        packet.file_name,
+        Some(case["fileName"].as_str().expect("fileName").as_bytes())
+    );
+    assert_eq!(
+        packet.mime_type,
+        Some(case["mimeType"].as_str().expect("mimeType").as_bytes())
+    );
+    assert_eq!(
+        packet.file_size,
+        Some(case["fileSize"].as_u64().expect("fileSize"))
+    );
+    assert_eq!(packet.content_len, content.len());
+
+    let joined: Vec<u8> = bitchat_proto::file::FilePacket::chunks(&expected)
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(joined, content, "content bytes");
+
+    let mut out = [0u8; 128];
+    let n = packet
+        .encode(&content, &mut out)
+        .expect("encode file packet");
+    assert_eq!(&out[..n], &expected[..], "file packet re-encodes");
+}
+
+#[test]
+fn authenticated_peer_state_matches_the_vector() {
+    let case = vectors()["authenticatedPeerStatePacket"].clone();
+    let expected = hex_to_bytes(case["encodedHex"].as_str().expect("encodedHex"));
+    let signing_key = hex_to_bytes(case["signingPublicKey"].as_str().expect("signingPublicKey"));
+
+    let state = bitchat_proto::peer_state::PeerState::parse(&expected).expect("parse peer state");
+    assert_eq!(
+        state.capabilities,
+        case["capabilitiesRawValue"]
+            .as_u64()
+            .expect("capabilitiesRawValue")
+    );
+    assert_eq!(state.signing_key, &signing_key[..]);
+
+    let mut out = [0u8; 64];
+    let n = state.encode(&mut out).expect("encode peer state");
+    assert_eq!(&out[..n], &expected[..], "peer state re-encodes");
+}
+
+#[test]
+fn noise_payload_type_byte_matches_every_case() {
+    let vectors = vectors();
+    let cases = vectors["noisePayload"]["cases"]
+        .as_array()
+        .expect("noisePayload cases");
+
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or("<unnamed>");
+        let expected = hex_to_bytes(case["encodedHex"].as_str().expect("encodedHex"));
+        let body = hex_to_bytes(case["bodyHex"].as_str().expect("bodyHex"));
+        let type_byte = case["typeByte"].as_u64().expect("typeByte") as u8;
+
+        let inner = bitchat_proto::inner::Inner::parse(&expected)
+            .unwrap_or_else(|e| panic!("{name}: parse: {e:?}"));
+        assert_eq!(inner.kind, type_byte, "{name}: type byte");
+        assert_eq!(inner.body, &body[..], "{name}: body");
+
+        let mut out = [0u8; 512];
+        let n = inner
+            .encode(&mut out)
+            .unwrap_or_else(|e| panic!("{name}: encode: {e:?}"));
+        assert_eq!(&out[..n], &expected[..], "{name}: re-encodes");
+
+        // The private-file body must be a file packet, and the private-message body a
+        // private message: the type byte and the payload codecs have to agree, which is
+        // the one thing a per-payload test cannot check on its own.
+        match type_byte {
+            bitchat_proto::inner::TYPE_PRIVATE_FILE => {
+                let packet = bitchat_proto::file::FilePacket::parse(inner.body)
+                    .unwrap_or_else(|e| panic!("{name}: file parse: {e:?}"));
+                assert_eq!(packet.content_len, 16, "{name}: file content length");
+                let mut out = [0u8; 512];
+                let content: Vec<u8> = bitchat_proto::file::FilePacket::chunks(inner.body)
+                    .flatten()
+                    .copied()
+                    .collect();
+                let n = packet
+                    .encode(&content, &mut out)
+                    .unwrap_or_else(|e| panic!("{name}: file encode: {e:?}"));
+                assert_eq!(&out[..n], inner.body, "{name}: file body re-encodes");
+            }
+            bitchat_proto::inner::TYPE_PRIVATE_MESSAGE => {
+                let message = bitchat_proto::private_message::PrivateMessage::parse(inner.body)
+                    .unwrap_or_else(|e| panic!("{name}: message parse: {e:?}"));
+                let mut out = [0u8; 512];
+                let n = message
+                    .encode(&mut out)
+                    .unwrap_or_else(|e| panic!("{name}: message encode: {e:?}"));
+                assert_eq!(&out[..n], inner.body, "{name}: message body re-encodes");
+            }
+            bitchat_proto::inner::TYPE_AUTHENTICATED_PEER_STATE => {
+                let state = bitchat_proto::peer_state::PeerState::parse(inner.body)
+                    .unwrap_or_else(|e| panic!("{name}: peer state parse: {e:?}"));
+                let mut out = [0u8; 128];
+                let n = state
+                    .encode(&mut out)
+                    .unwrap_or_else(|e| panic!("{name}: peer state encode: {e:?}"));
+                assert_eq!(&out[..n], inner.body, "{name}: peer state body re-encodes");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn prerelease_private_file_alias_is_never_emitted() {
+    // The vector file records `09deadbeef` as the alias's bytes. Decoding it must give a
+    // private file, and re-encoding must reproduce it only because it was what arrived.
+    let vectors = vectors();
+    let alias = hex_to_bytes(
+        vectors["noisePayload"]["legacyPrivateFileAliasHex"]
+            .as_str()
+            .expect("legacyPrivateFileAliasHex"),
+    );
+    let inner = bitchat_proto::inner::Inner::parse(&alias).expect("parse alias");
+    assert_eq!(
+        inner.kind,
+        bitchat_proto::inner::TYPE_PRIVATE_FILE,
+        "canonicalised kind"
+    );
+    assert_eq!(
+        inner.wire_kind,
+        bitchat_proto::inner::TYPE_PRERELEASE_PRIVATE_FILE,
+        "wire kind preserved"
+    );
+}

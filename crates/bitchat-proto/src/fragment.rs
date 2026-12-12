@@ -20,7 +20,10 @@ pub const FRAGMENT_HEADER_LEN: usize = 13;
 /// The fragment identifier is as wide as a peer ID on purpose: upstream fills it with
 /// random bytes, but an ID-shaped value is easier to log alongside one.
 pub const FRAGMENT_ID_LEN: usize = 8;
-/// Upstream's chunk size (`Fragmentation.swift`, 2026-12-12).
+/// Our chunk size, not upstream's. iOS ships 469/500 bytes per fragment (482 when the
+/// link limit is tighter) and Android 469; the *decoder* must therefore accept any chunk
+/// size, which it does — only [`split`]'s caller picks one. 64 keeps whole fragments
+/// inside one BLE notification's usable payload on this port, and the vectors use it.
 pub const DEFAULT_CHUNK_SIZE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

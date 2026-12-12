@@ -17,10 +17,19 @@
 
 #![no_std]
 
+// Unit tests are allowed to use `std`: they run on the host, where an allocator exists.
+// The crate itself stays `no_std`, which the xtensa build checks.
+#[cfg(test)]
+extern crate std;
+
+pub mod file;
 pub mod fragment;
 pub mod frame;
+pub mod inner;
 pub mod padding;
 pub mod peer_id;
+pub mod peer_state;
+pub mod private_message;
 pub mod tlv;
 
 pub use frame::{Error, Flags, Frame, decode, encode};

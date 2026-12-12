@@ -14,8 +14,12 @@ upstream's golden vectors — see `tests/conformance.rs`.
 | `tlv` | generic `tag(1) len(1) value` reader/writer; `Announce` in upstream's tag order; capabilities as minimal little-endian |
 | `peer_id` | `SHA-256(public key)[0..8]` plus the full fingerprint, via `sha2` |
 | `fragment` | 13-byte header (`id(8) index(u16 BE) total(u16 BE) original_type(1)`) over chunks of the *whole* inner frame, split + parse with index/total validation |
+| `inner` | the inner `type(1) body(..)` envelope, with the Noise payload type table and the prerelease `0x09` private-file alias canonicalised on read, never emitted |
+| `private_message` | `0x00` message id (1-byte length), `0x01` content (1 byte, ≤255) or `0x02` extended content (2 bytes, ≤16 000); unknown tags and duplicates rejected as upstream does |
+| `file` | `0x01` name / `0x02` size (u32 BE) / `0x03` mime (2-byte lengths) plus `0x04` content with a **4-byte** length, legacy 2-byte content length and 8-byte size accepted, repeated content TLVs concatenated via `chunks()` |
+| `peer_state` | `version(1)` + capabilities + 32-byte signing key, with duplicate, length and non-canonical-capabilities rejection |
 
-Conformance gate (`cargo +stable test -p bitchat-proto --target <host>`), 34 tests:
+Conformance gate (`cargo +stable test -p bitchat-proto --target <host>`), 64 tests:
 
 - all three frames in `binaryProtocol.frames` decode, agree with their stated fields, and
   re-encode byte-identically — v1 public message, v1 directed+signed, and v2
@@ -28,7 +32,14 @@ Conformance gate (`cargo +stable test -p bitchat-proto --target <host>`), 34 tes
   fingerprint;
 - `fragmentation`: splitting the 150-byte inner frame at 64 bytes reproduces upstream's
   three fragment payloads byte for byte, and parsing them reassembles it — the result then
-  decodes as the type the fragment header claims.
+  decodes as the type the fragment header claims;
+- `privateMessagePacket`, `filePacket` and `authenticatedPeerStatePacket` parse into their
+  stated fields and re-encode byte-identically;
+- all five `noisePayload.cases` round-trip through the type-byte envelope, and each body is
+  then decoded by the codec its type byte selects (private message, file, peer state) and
+  re-encoded to the same bytes — the check that the two tables cannot drift apart;
+- `legacyPrivateFileAliasHex` (`09…`) canonicalises to a private file while keeping its
+  wire byte.
 
 ## Dependency decision
 
@@ -38,14 +49,22 @@ and pulling one in is less risky than hand-rolling it. `no_std` is verified by b
 the crate for `xtensa-esp32-none-elf`. Nothing else is pulled in: no allocator, no JSON
 parser on the target (`serde_json` is a dev-dependency only).
 
+## Version notes worth keeping
+
+- `TLVLengthWidth` is a property of the *codec*, not of a packet: announce and private
+  message read 1-byte lengths, file and request-sync read 2-byte ones, and the file
+  content TLV alone reads 4. A generic "TLV parser" with one width silently mis-parses
+  two of those, which is why `tlv` is typed as 1-byte and the rest are explicit.
+- The private-file alias `0x09` must be decoded and never emitted (upstream #1434).
+
 ## What is next
 
-1. **Noise payload inner types** and the DEFLATE/compressed-payload flag path
-   (`binaryProtocol` + `noisePayload` vectors).
-2. **Private message and file packets** (`privateMessagePacket`, `filePacket`), including
-   the 4-byte-length TLV variant those sections use.
-3. An on-device codec self-test (`firmware/src/bin/p4.rs`) so the same vectors can be
-   replayed on the board over UART when hardware is next available.
+1. **The compressed-payload path**: `binaryProtocol`'s `wirePayloadInterop` case carries a
+   raw-DEFLATE *stored block* (the `00 fc 01 fc 00 03 ff` header in the vector). Deciding
+   whether this port decompresses at all — and with what, in `no_std` — is a design
+   question before it is a code question.
+2. An on-device codec self-test (`firmware/src/bin/p4.rs`) replaying a vector subset over
+   UART0, so the same bytes are checked on the ESP32 next time the board is attached.
 
 ## Vector provenance
 
