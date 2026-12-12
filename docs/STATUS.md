@@ -50,6 +50,14 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
 ## 3. Proven vs assumed
 
+**Verified on hardware (2026-12-12, board C):**
+- **Phase P0 passed.** The P0 skeleton flashed over the CH340 bridge with
+  `./flash-host.sh` and its tick line appeared on UART0 at 115200 through
+  `espflash monitor` — the acceptance test of `05` §3 P0. The build → flash → monitor
+  loop is now proven end to end, which is what the whole toolchain question hung on.
+- Not recorded: whether the GPIO4 heartbeat is visible. That is a pin-map question
+  (bringup log §2/§4b), not a P0 one.
+
 **Verified in session 2 (2026-12-12), container only, no board:**
 - The P0 skeleton **compiles for `xtensa-esp32-none-elf`** (and, before the board
   turned out to be a classic ESP32, for `xtensa-esp32s3-none-elf`) from the
@@ -113,12 +121,8 @@ No `crates/` yet and no display/BLE code — that is deliberate (see §5).
 
 ## 5. Immediate next actions
 
-1. **Phase P0 on hardware.** The code exists and is built for `xtensa-esp32`; only the
-   host run is missing: `./flash-host.sh` on board C (the touch unit). Done when
-   `bitchat-cyd P0 skeleton v0.1.0` and rising `tick N` lines appear. Record it in
-   `docs/bringup-log.md` §6. If the image does not start, suspect the partition table
-   or the chip target (`--chip esp32`) before the Rust code — that side is
-   compiler-verified, image included.
+1. ~~**Phase P0 on hardware**~~ — **done 2026-12-12**: flashed on board C, tick
+   confirmed in the monitor (bringup log §6). The toolchain loop is proven.
 2. **Phase P0.5 — Probe** on board C: throwaway binary that reads the module marking,
    prints free DRAM (`esp-alloc`), scans I²C `0x08–0x77` for a capacitive controller,
    tries the classic-CYD panel init (ILI9341 then ST7789), and sweeps the backlight

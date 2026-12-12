@@ -181,8 +181,9 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | Date | Phase (roadmap P0…P8) | What was tested | Result | Notes / commit |
 |---|---|---|---|---|
 | 2026-12-12 | P0 | `espflash board-info` on all three boards (`./flash-host.sh board`) | `esp32` rev v3.1, 4 MB flash, **no PSRAM**, bridge-chip port; MACs A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`, C `6c:c8:40:5c:54:fc` | §1 filled; S3 assumptions retired (`08`); board C is the touch unit |
-| 2026-12-12 | P0 | build + `espflash save-image` of `firmware/` (container, **no board**) | 85 KB app, image accepted for `xtensa-esp32-none-elf` / 4 MB | `firmware/README.md`; flash still pending |
-| | P0 | serial log over UART0 (115200, through the bridge) | | |
+| 2026-12-12 | P0 | build + `espflash save-image` of `firmware/` (container, **no board**) | 85 KB app, image accepted for `xtensa-esp32-none-elf` / 4 MB | `firmware/README.md`, commit `cfbae2e` |
+| 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0. GPIO4 LED not recorded — see §2 |
+| | P1 | display init, solid fills | | |
 | | P1 | display init, solid fills | | |
 | | P2 | touch coordinates | | |
 | | P3 | BLE advertise + connect | | |

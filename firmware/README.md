@@ -94,5 +94,8 @@ Verified here (container, no board): `cargo build --release`, `cargo clippy
 `Tensilica Xtensa` binary, and `espflash save-image --chip esp32 --flash-size 4mb`
 accepts it (85 KB app, 2.07 % of the table).
 
-Not verified: **anything on hardware.** Nobody has flashed this yet;
-`docs/bringup-log.md` §6 records the board-info run and the pending flash.
+Verified on hardware too: **P0 passed on 2026-12-12** — this binary was flashed on
+board C through the CH340 bridge and its tick line appeared on UART0 at 115200 in
+`espflash monitor` (`docs/bringup-log.md` §6). What is *not* recorded is whether the
+GPIO4 heartbeat is visible on the board: that is a pin-map question for P0.5, not a
+P0 one.
