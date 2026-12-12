@@ -74,7 +74,7 @@ Discriminators, cheapest first:
 | Field | Value | How confirmed |
 |---|---|---|
 | Panel size / resolution | 2.8" 240×320 — **a 240×320 fill lands on the whole panel** (probe magenta fill, owner-confirmed 2026-12-12); a 1-px border test still owes exact edges | probe + owner |
-| Controller | **works with the generic init and INVOFF**: SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, INVOFF, DISPON + 0x2A/0x2B/0x2C. Images are correct at that setting, so `Config::inverted = false` is the right default. The **model itself is still unidentified** (ILI9341 vs ST7789) — no ID register has been read and some ST7789 modules also look right with INVOFF | probe + P1 demo, owner-confirmed 2026-12-12 |
+| Controller | **works with the generic init and INVOFF**: SWRESET, SLPOUT, COLMOD 0x55, MADCTL 0x48, INVOFF, DISPON + 0x2A/0x2B/0x2C. Images are correct at that setting, so `Config::inverted = false` is the right default. The controller **does implement inversion**: enabling it visibly inverts the image, so INVON is honoured, and INVOFF stays the correct default because colours and text are right there. The **model itself is still unidentified** (ILI9341 vs ST7789) — no ID register has been read | probe + P1 demo, owner-confirmed 2026-12-12 |
 | Colour bars / text | **passed**: six bars in the expected order (RED GREEN BLUE CYAN MAGENTA YELLOW) and the 5×7 font is readable — no BGR swap, glyph plumbing works | P1 demo, owner 2026-12-12 |
 | Bus | **SPI, 4-wire** (SCLK + MOSI + CS + DC, software reset — no RST line needed) | probe drove it and the panel drew |
 | Colour order | **RGB with MADCTL = 0x48** (MX | BGR): red, green and blue came out correct on the INVON=off pass, so no channel swap is needed | probe primaries, owner-confirmed 2026-12-12 |
