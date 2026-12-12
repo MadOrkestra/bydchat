@@ -39,6 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         make cmake ninja-build \
         python3 python3-venv \
         udev usbutils iproute2 procps psmisc \
+        passwd \
         bash-completion locales \
     && rm -rf /var/lib/apt/lists/* \
     && sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen
