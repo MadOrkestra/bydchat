@@ -114,7 +114,7 @@ case "$cmd" in
         run_in cargo +esp build --release "$@"
         ;;
     flash)
-        elf="${1:-target/xtensa-esp32s3-none-elf/release/bitchat-cyd}"
+        elf="${1:-target/xtensa-esp32-none-elf/release/bitchat-cyd}"
         if [ $# -gt 0 ]; then shift; fi
         # target/ is a named volume, so the ELF is not on the host: let espflash
         # report a missing file rather than checking here.

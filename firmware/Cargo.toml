@@ -1,0 +1,29 @@
+[package]
+name = "bitchat-cyd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "bitchat-cyd firmware: ESP32 CYD port of bitchat (Phase P0 skeleton)"
+
+# The binary name is not cosmetic: dev.sh / flash-host.sh default to
+# target/xtensa-esp32-none-elf/release/bitchat-cyd when flashing.
+[[bin]]
+name = "bitchat-cyd"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned from docs/research/02 (esp-hal 1.3.0, 2026-12-08). Keep Cargo.lock committed.
+# Feature esp32, not esp32s3: espflash board-info reports "esp32 (revision v3.1)"
+# for the board on the desk (2026-12-12), 4 MB flash, no PSRAM.
+esp-hal = { version = "1.3.0", features = ["esp32"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32"] }
+# uart: a classic ESP32 has no USB-Serial-JTAG — the port is a CH34x/CP210x bridge
+# (/dev/cu.usbserial-* on macOS, /dev/ttyUSB0 on Linux) — so logs leave through
+# UART0 at 115200 and espflash monitor reads them via the bridge.
+# default-features = false is required: esp-println's build script rejects more
+# than one backend (the default `auto` counts as one).
+esp-println = { version = "0.18.0", default-features = false, features = [
+    "uart",
+    "esp32",
+] }

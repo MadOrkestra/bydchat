@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["firmware"]
+
+# `cargo build` from the repo root builds the firmware only. Pure crates
+# (bitchat-proto, bitchat-noise, cyd-board) join later and are built/tested on the
+# host with an explicit --target, because .cargo/config.toml pins the firmware target.
+default-members = ["firmware"]
+
+# Profiles live here, not in the member: cargo ignores member profiles in a workspace.
+[profile.dev]
+# Unoptimized debug builds are too slow and too large for the board.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = "s"

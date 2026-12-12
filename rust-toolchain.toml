@@ -1,0 +1,3 @@
+[toolchain]
+# The Xtensa fork installed by espup ("esp": Rust 1.100.0, matching esp-hal 1.3.0's MSRV).
+channel = "esp"

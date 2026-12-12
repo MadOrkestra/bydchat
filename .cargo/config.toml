@@ -1,0 +1,21 @@
+# Build settings for the firmware. Applies to the whole workspace, so host-side
+# crates must be built with an explicit `--target` (they do not need build-std).
+# See firmware/README.md.
+
+[build]
+# The board on the desk is a classic ESP32 (espflash board-info 2026-12-12:
+# "esp32 (revision v3.1)", 4 MB flash, no PSRAM), NOT an ESP32-S3.
+target = "xtensa-esp32-none-elf"
+
+[unstable]
+# core is rebuilt from the pinned source: the esp toolchain ships no prebuilt
+# xtensa-esp32 core.
+build-std = ["core"]
+
+[target.xtensa-esp32-none-elf]
+# rust-lld ships inside the esp toolchain (MabezDev LLVM fork) and links Xtensa
+# without the separate Xtensa GCC/binutils package. Consequence: gcc-driver flags
+# such as `-nostartfiles` must not be passed (lld rejects them).
+linker = "rust-lld"
+# `cargo run` flashes and then attaches the monitor.
+runner = "espflash flash --monitor --chip esp32"
