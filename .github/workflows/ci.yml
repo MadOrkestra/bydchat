@@ -72,6 +72,13 @@ jobs:
           --target "$(rustc -vV | sed -n 's/^host: //p')"
           -- -D warnings
 
+      # Noise XX: the handshake both the board and the host run.
+      - name: clippy (noise)
+        run: >
+          cargo clippy --locked -p bitchat-noise --all-targets
+          --target "$(rustc -vV | sed -n 's/^host: //p')"
+          -- -D warnings
+
       # The node layer above the codec: dedup, fragments, peers, relay policy.
       - name: clippy (mesh)
         run: >
@@ -88,6 +95,7 @@ jobs:
           cargo test --locked -p bitchat-proto --target "$host_target" --features selftest
           cargo test --locked -p cyd-board --target "$host_target"
           cargo test --locked -p bitchat-mesh --target "$host_target"
+          cargo test --locked -p bitchat-noise --target "$host_target"
 
   firmware:
     name: esp32 firmware build
