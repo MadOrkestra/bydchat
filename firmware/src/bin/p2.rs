@@ -25,7 +25,7 @@
 
 use cyd_board::display::{Config, Display};
 use cyd_board::geom::Rect;
-use cyd_board::touch::{Calibration, Raw};
+use cyd_board::touch::{self, Calibration, Raw};
 use cyd_board::xpt2046::Touch;
 use cyd_board::{PANEL_H, PANEL_W};
 use esp_hal::clock::CpuClock;
@@ -57,6 +57,14 @@ const CORNERS: [(u16, u16, &str); 4] = [
     (PANEL_W - 24, PANEL_H - 24, "BOTTOM RIGHT"),
 ];
 
+/// How long a target is ignored after it appears, so a tap meant for the previous one
+/// cannot land on it. 400 ms is longer than a human redirect and shorter than impatience.
+const ARM_DELAY_MS: u32 = 400;
+
+/// A corner pass whose four taps map further than this from the targets they aimed at is
+/// not a calibration, it is a mis-aimed pass: ask again instead of computing nonsense.
+const MAX_CALIBRATION_ERROR_PX: u32 = 40;
+
 fn hold(ms: u32) {
     let start = Instant::now();
     let want = Duration::from_millis(ms as u64);
@@ -72,6 +80,16 @@ fn draw_target(display: &mut Display<'_>, x: u16, y: u16) {
 
 /// Block until a touch is seen, return the median raw reading of it, wait for release.
 fn wait_for_tap(touch: &mut Touch<'_>, label: &str) -> Option<Raw> {
+    // Disarm first: wait for any finger that is already down to leave, then ignore the
+    // panel for a moment. Without this, a tap aimed at the *previous* target is recorded
+    // against the new one — measured on board C on 2026-12-12: the tolerance pass recorded
+    // TL's position twice and then TR's for BL, which read as a 344 px "error" that the
+    // panel had nothing to do with.
+    while touch.pressed() {
+        hold(10);
+    }
+    hold(ARM_DELAY_MS);
+
     esp_println::println!("P2 {label}: waiting for touch");
     let taken = 'tap: {
         loop {
@@ -99,14 +117,6 @@ fn wait_for_tap(touch: &mut Touch<'_>, label: &str) -> Option<Raw> {
     taken
 }
 
-/// Distance without libm: no `f32::sqrt` in core, so use the octagonal approximation,
-/// which is within a few percent of Euclid — plenty for a pixel tolerance check.
-fn approx_distance(dx: i32, dy: i32) -> u32 {
-    let (ax, ay) = (dx.unsigned_abs(), dy.unsigned_abs());
-    let (hi, lo) = (ax.max(ay), ax.min(ay));
-    hi + (lo * 3) / 8
-}
-
 /// Twelve buttons, 3 x 4, the size the chat UI will actually use: 64 px is roughly a
 /// fingertip on a 2.8" panel, and 240x320 holds exactly twelve of them with margins.
 const BUTTON_COUNT: usize = 12;
@@ -132,8 +142,8 @@ const BUTTON_NAMES: [&str; BUTTON_COUNT] = [
     "BUTTON 12",
 ];
 
-/// Where button `index` is drawn. Kept as a function so the tap check and the drawing
-/// cannot disagree about the geometry.
+/// Where button `index` is drawn. Kept as a function so the tap check and the drawing cannot
+/// disagree about the geometry.
 fn button_rect(index: usize) -> Rect {
     let col = (index as u16) % BUTTON_COLS;
     let row = (index as u16) / BUTTON_COLS;
@@ -211,47 +221,78 @@ fn main() -> ! {
     hold(3000);
 
     // --- 1. corner calibration ------------------------------------------------
-    let mut raws: [Option<Raw>; 4] = [None; 4];
-    for (i, (x, y, name)) in CORNERS.iter().enumerate() {
-        display.fill_screen(BLACK);
-        draw_target(&mut display, *x, *y);
-        display.draw_text(20, PANEL_H / 2, name, WHITE, BLACK);
-        raws[i] = wait_for_tap(&mut touch, name);
+    // Up to three attempts: a mis-aimed pass is a human-impatience artefact, not a fault,
+    // and the alternative (trusting it) produces a transform that is wrong everywhere and
+    // a demo that blames the hardware. Each attempt is checked by mapping the four taps
+    // back onto the four targets before anything is believed.
+    let mut cal: Option<Calibration> = None;
+    for attempt in 1..=3u32 {
+        let mut raws: [Option<Raw>; 4] = [None; 4];
+        for (i, (x, y, name)) in CORNERS.iter().enumerate() {
+            display.fill_screen(BLACK);
+            draw_target(&mut display, *x, *y);
+            display.draw_text(20, PANEL_H / 2, name, WHITE, BLACK);
+            if attempt > 1 {
+                display.draw_text(20, PANEL_H / 2 - 12, "TRY AGAIN", YELLOW, BLACK);
+            }
+            raws[i] = wait_for_tap(&mut touch, name);
+        }
+
+        let (Some(tl), Some(tr), Some(bl), Some(br)) = (raws[0], raws[1], raws[2], raws[3]) else {
+            esp_println::println!("P2 calibration attempt {attempt}: missing corner reading");
+            continue;
+        };
+
+        let targets = [
+            (CORNERS[0].0, CORNERS[0].1),
+            (CORNERS[1].0, CORNERS[1].1),
+            (CORNERS[2].0, CORNERS[2].1),
+            (CORNERS[3].0, CORNERS[3].1),
+        ];
+        let candidate = Calibration::from_targets(tl, tr, bl, br, targets);
+        let worst =
+            touch::worst_corner_error(&candidate, [tl, tr, bl, br], targets, (PANEL_W, PANEL_H));
+
+        match worst {
+            Some(err) if err <= MAX_CALIBRATION_ERROR_PX => {
+                // The anchors are in the line on purpose: a calibration that treats inset
+                // crosshairs as the panel edges is the one bug this phase produced, and the
+                // anchors make that visible in the log instead of a mysterious offset.
+                esp_println::println!(
+                    "P2 calibration: x_min={} x_max={} y_min={} y_max={} x_at=({},{}) y_at=({},{}) swap={} invert_x={} invert_y={} self_check={}px",
+                    candidate.x_min,
+                    candidate.x_max,
+                    candidate.y_min,
+                    candidate.y_max,
+                    candidate.x_at_min,
+                    candidate.x_at_max,
+                    candidate.y_at_min,
+                    candidate.y_at_max,
+                    candidate.swap,
+                    candidate.invert_x,
+                    candidate.invert_y,
+                    err
+                );
+                cal = Some(candidate);
+                break;
+            }
+            Some(err) => esp_println::println!(
+                "P2 calibration attempt {attempt}: REJECTED, taps land {err}px from their targets (limit {MAX_CALIBRATION_ERROR_PX}px) - aim at the crosshair centre"
+            ),
+            None => esp_println::println!(
+                "P2 calibration attempt {attempt}: REJECTED, readings could not be mapped"
+            ),
+        }
     }
 
-    let (Some(tl), Some(tr), Some(bl), Some(br)) = (raws[0], raws[1], raws[2], raws[3]) else {
-        esp_println::println!("P2 calibration failed: missing corner reading, reflash to retry");
+    let Some(cal) = cal else {
+        esp_println::println!("P2 calibration failed: three mis-aimed passes, RESET to retry");
         display.fill_screen(BLACK);
         display.draw_text(20, 40, "CAL FAILED", RED, BLACK);
         loop {
             hold(1000);
         }
     };
-
-    let targets = [
-        (CORNERS[0].0, CORNERS[0].1),
-        (CORNERS[1].0, CORNERS[1].1),
-        (CORNERS[2].0, CORNERS[2].1),
-        (CORNERS[3].0, CORNERS[3].1),
-    ];
-    let cal = Calibration::from_targets(tl, tr, bl, br, targets);
-    // The anchors are in the line on purpose: a calibration that treats inset crosshairs
-    // as the panel edges is the one bug this phase produced, and the anchors make it
-    // visible in the log instead of as a mysterious 24 px offset.
-    esp_println::println!(
-        "P2 calibration: x_min={} x_max={} y_min={} y_max={} x_at=({},{}) y_at=({},{}) swap={} invert_x={} invert_y={}",
-        cal.x_min,
-        cal.x_max,
-        cal.y_min,
-        cal.y_max,
-        cal.x_at_min,
-        cal.x_at_max,
-        cal.y_at_min,
-        cal.y_at_max,
-        cal.swap,
-        cal.invert_x,
-        cal.invert_y
-    );
 
     // --- 2. tolerance check on the same four corners --------------------------
     display.fill_screen(BLACK);
@@ -269,7 +310,7 @@ fn main() -> ! {
                 Some((x, y)) => {
                     let dx = x as i32 - *tx as i32;
                     let dy = y as i32 - *ty as i32;
-                    let err = approx_distance(dx, dy);
+                    let err = touch::approx_distance(dx, dy);
                     worst = worst.max(err);
                     esp_println::println!(
                         "P2 check {name}: target=({tx},{ty}) got=({x},{y}) dx={dx} dy={dy} err={err}px"
@@ -306,7 +347,7 @@ fn main() -> ! {
                     && y < target.y + target.h;
                 let cx = target.x + target.w / 2;
                 let cy = target.y + target.h / 2;
-                let err = approx_distance(x as i32 - cx as i32, y as i32 - cy as i32);
+                let err = touch::approx_distance(x as i32 - cx as i32, y as i32 - cy as i32);
                 worst = worst.max(err);
                 if inside {
                     hits += 1;

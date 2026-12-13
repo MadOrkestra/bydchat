@@ -186,6 +186,48 @@ fn anchor(value: u16, min: u16, max: u16, at_min: u16, at_max: u16, extent: u16)
     Some(pixel.clamp(0, extent as i32 - 1) as u16)
 }
 
+/// Distance between two points, without libm: no `f32::sqrt` in `core`, so use the
+/// octagonal approximation, which is within a few percent of Euclid — plenty for a pixel
+/// tolerance check.
+pub fn approx_distance(dx: i32, dy: i32) -> u32 {
+    let (ax, ay) = (dx.unsigned_abs(), dy.unsigned_abs());
+    let (hi, lo) = (ax.max(ay), ax.min(ay));
+    hi + (lo * 3) / 8
+}
+
+/// Distance, in pixels, between where `raw` maps and the target it was aimed at.
+pub fn tap_error(
+    cal: &Calibration,
+    raw: Raw,
+    target: (u16, u16),
+    panel: (u16, u16),
+) -> Option<u32> {
+    let (x, y) = cal.map(raw, panel.0, panel.1)?;
+    Some(approx_distance(
+        x as i32 - target.0 as i32,
+        y as i32 - target.1 as i32,
+    ))
+}
+
+/// Worst tap error across the four corner taps that produced this calibration.
+///
+/// This is the guard that keeps a mis-aimed pass from becoming a wrong transform: four
+/// taps that do not map back to their own targets cannot describe the panel, and a
+/// demo that silently accepts them turns a user's aiming mistake into "touch is broken".
+/// `None` when any tap cannot be mapped at all (rails, degenerate span).
+pub fn worst_corner_error(
+    cal: &Calibration,
+    taps: [Raw; 4],
+    targets: [(u16, u16); 4],
+    panel: (u16, u16),
+) -> Option<u32> {
+    let mut worst = 0u32;
+    for (raw, target) in taps.into_iter().zip(targets) {
+        worst = worst.max(tap_error(cal, raw, target, panel)?);
+    }
+    Some(worst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +342,67 @@ mod tests {
         );
         assert_eq!(cal.map(Raw::new(0, 2000), 240, 320), None);
         assert_eq!(cal.map(Raw::new(2000, 0x0FFF), 240, 320), None);
+    }
+
+    #[test]
+    fn a_misaimed_corner_pass_is_rejected_by_its_own_check() {
+        // Board C, 2026-12-12, second session: the tolerance pass recorded the previous
+        // corner's position for TR and BL (aiming lag), which is exactly what
+        // `worst_corner_error` exists to catch instead of trusting.
+        let cal = Calibration::from_targets(
+            Raw::new(3519, 495),
+            Raw::new(549, 486),
+            Raw::new(3429, 3390),
+            Raw::new(536, 3443),
+            INSET_TARGETS,
+        );
+        // A good pass: the calibration taps map back onto their own targets.
+        let good = worst_corner_error(
+            &cal,
+            [
+                Raw::new(3519, 495),
+                Raw::new(549, 486),
+                Raw::new(3429, 3390),
+                Raw::new(536, 3443),
+            ],
+            INSET_TARGETS,
+            (240, 320),
+        )
+        .expect("mapped");
+        // 6 px, not 0: the corner taps themselves spread by ~90 raw counts (BL read x=3429
+        // where TL read 3519) because film resistance varies with pressure. That is real
+        // and unavoidable; it is also why the acceptance threshold is 40 px and not 5.
+        assert!(
+            good < 15,
+            "a clean pass should map near itself, got {good}px"
+        );
+
+        // The bad pass: TR and BL were recorded at the previous corner's position.
+        let bad = worst_corner_error(
+            &cal,
+            [
+                Raw::new(3448, 481),
+                Raw::new(3437, 515),
+                Raw::new(523, 476),
+                Raw::new(520, 3446),
+            ],
+            INSET_TARGETS,
+            (240, 320),
+        )
+        .expect("mapped");
+        assert!(bad > 100, "a mis-aimed pass must be obvious, got {bad}px");
+    }
+
+    #[test]
+    fn distance_approximation_is_close_enough_to_euclid() {
+        // Exact for axis-aligned moves; within ~8% on the diagonal, which is below the
+        // 25 px tolerance this is used for.
+        assert_eq!(approx_distance(0, 0), 0);
+        assert_eq!(approx_distance(5, 0), 5);
+        assert_eq!(approx_distance(-5, 0), 5);
+        assert_eq!(approx_distance(0, 12), 12);
+        assert_eq!(approx_distance(3, 4), 5); // 3-4-5 by luck of the 3/8 term
+        assert_eq!(approx_distance(100, 100), 137); // 141.4 by Euclid
     }
 
     /// Board C, 2026-12-12: the real four corner taps, then the second pass aimed at the
