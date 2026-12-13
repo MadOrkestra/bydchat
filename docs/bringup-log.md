@@ -80,8 +80,37 @@ P0 on those two.
 | `6c:c8:40:5c:54:fc` | **yellow** | primary (c1) until 2026-12-14 | panel driven correctly, XPT2046 touch works, calibration in §3 measured on this board | the outlier — full P7 UI acceptance ran here |
 | `00:70:07:81:4b:ec` | — | secondary (old c2) | white screen (backlight on, no image), no touch response | radio-only test node |
 | `c0:cd:d6:85:75:9c` | — | secondary (previous c2) | white screen, no touch response — same symptom as the old secondary | radio-only test node |
-| `ec:64:c9:90:f9:28` | **green** (owner, 2026-12-14, "I think" — low confidence), on `/dev/ttyUSB0` | new primary, probe target | not yet probed (still runs an old P2 demo firmware) | bring-up probes re-run from P0 on this + the black-case board |
-| `00:70:07:81:4b:ec` | **black** (re-enumerated on `/dev/ttyUSB1` 2026-12-14 after replug) | new secondary | runs the P5 firmware already (not blank — BLE advertising, peripheral link up) | probe target; was the white-screen/no-touch secondary before |
+| `ec:64:c9:90:f9:28` | **green** (owner, 2026-12-14, "I think" — low confidence), on `/dev/ttyUSB0` | new primary, probe target | **probed 2026-12-14**: backlight responds (panel lights/darkens on the BL steps) but the panel stays **white** through every pinned candidate — see §1d | radio-only test node; UI only on the yellow board |
+| `00:70:07:81:4b:ec` | **black** (re-enumerated on `/dev/ttyUSB1` 2026-12-14 after replug) | new secondary | same probe result as the green board: backlight works, no image (§1d) | radio-only test node |
+
+## 1d. The green and black boards' panels are not on the classic-CYD SPI map (2026-12-14)
+
+Re-ran the P0.5 probes on the two new boards (`firmware/src/bin/probe.rs`, then the
+`probe3` bus sweep):
+
+- **Backlight: works.** The one-shot probe's steps 0–2 made the panel light and go dark
+  on both boards, so the backlight pin is drivable and the panel is alive.
+- **Image: none.** The probe's generic ILI9341/ST7789 init with INVON off and on
+  (fills white/red/green/blue/black, then white/black/red) produced **no colour change
+  at all** on either board — pure white the whole way.
+- **Bus sweep (`probe3`, six candidates, one distinct colour each):** (14,13)/cs15/dc2;
+  the same with a reset line on GPIO4 and on GPIO5; (18,23)/cs15/dc2; (18,23)/cs5/dc4;
+  (14,13)/cs15/dc4. Every candidate left the panel white.
+
+So the panel is not reachable over SPI on any of the classic-CYD candidate wirings.
+What is left: a different controller command set (ST7735-style), an 8-bit parallel
+panel variant, or a bus wired through different pins entirely. **UNVERIFIED which** —
+the silkscreen was not readable in this session.
+
+**Consequence, and the decision:** the green and black boards are **radio-only test
+nodes**. They run `p5` (BLE, Noise XX, mesh, groups) exactly like the yellow board —
+they just show nothing. All P7 UI work and acceptance stays on the yellow-case board
+`6c:c8:40:5c:54:fc`. Do not spend UI effort on the other two.
+
+The sweep itself is kept: `firmware/src/bin/probe3.rs` (throwaway, like `probe`) paints
+a distinct colour per candidate so a human reads one colour off the panel and the log
+names the pin set — no serial log needed at the bench.
+
 
 Observed 2026-12-14: both old secondary boards show the identical white-screen / no-touch
 behaviour, so they are probably the same board type as each other and the yellow-case
