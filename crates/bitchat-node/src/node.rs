@@ -253,6 +253,13 @@ impl Node {
         frame::encode(&frame, out).map_err(|_| Error::BufferTooSmall)
     }
 
+    /// Drop peers that have gone quiet, returning how many. The window is the mesh layer's
+    /// rule (`bitchat_mesh::node::PEER_TIMEOUT_MS`); a transport only has to call it on a
+    /// timer, with the same clock it passes to [`Node::on_frame`].
+    pub fn expire_peers(&mut self, now_ms: u64) -> usize {
+        self.mesh.expire_peers(now_ms)
+    }
+
     /// Our own public message, signed. `out` receives the frame.
     ///
     /// The payload is **raw UTF-8 text**, not an inner payload: `docs/research/03` §4 records

@@ -2250,6 +2250,16 @@ async fn status_loop() {
     let start = Instant::now();
     loop {
         Timer::after(STATUS_PERIOD).await;
+        // Age the peer table out on the same beat as the status line. A stock peer stops
+        // announcing when it goes away, and an entry that is never expired would keep a stale
+        // key in the table that a later announce from a different device could be checked
+        // against. The window is the mesh's own rule; the transport only has to call it, once,
+        // with the clock it already passes to `on_frame`.
+        if let Some(gone) = node(|n| n.expire_peers(boot_ms()))
+            && gone > 0
+        {
+            p5!("peer: {} stale entr(y/ies) expired", gone);
+        }
         let s = snapshot();
         let heap = esp_alloc::HEAP.stats();
         // `bitchat_mesh::Stats` is not named here (the firmware does not depend on that crate),
