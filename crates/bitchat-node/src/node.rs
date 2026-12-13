@@ -467,6 +467,11 @@ impl Node {
         }
     }
 
+    /// The group IDs we hold a key for.
+    pub fn group_ids(&self) -> impl Iterator<Item = &[u8; group::GROUP_ID_LEN]> {
+        self.groups.iter().flatten().map(|g| &g.id)
+    }
+
     /// The peers we have tabled from announces: (peer id, nickname bytes).
     pub fn peers(&self) -> impl Iterator<Item = ([u8; PEER_ID_LEN], &[u8])> {
         self.mesh.peers.iter().map(|p| (p.id, p.nickname()))

@@ -579,12 +579,44 @@ impl UiLog {
 
 static UI_LOG: NonReentrantMutex<UiLog> = NonReentrantMutex::new(UiLog::new());
 static COMPOSE: NonReentrantMutex<([u8; 96], usize)> = NonReentrantMutex::new(([0u8; 96], 0));
-static SELECTED: NonReentrantMutex<Option<[u8; 8]>> = NonReentrantMutex::new(None);
+/// What the compose line sends to: the public channel (optionally a #channel room), a DM peer,
+/// or a private group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Public,
+    Channel([u8; 24], usize),
+    Dm([u8; 8]),
+    Group([u8; 16]),
+}
+
+static SELECTED: NonReentrantMutex<Target> = NonReentrantMutex::new(Target::Public);
+/// One seen #channel: the tag bytes and its length.
+type ChannelTag = ([u8; 24], usize);
+/// #channel rooms seen in received public posts, so they become selectable too.
+static CHANNELS: NonReentrantMutex<([ChannelTag; 4], usize)> =
+    NonReentrantMutex::new(([([0u8; 24], 0); 4], 0));
 
 /// Record one delivered message for the screen (public, DM, group).
 fn ui_push(peer: [u8; 8], kind: u8, text: &[u8]) {
     if !UI_ENABLED {
         return;
+    }
+    // A public post with a leading #tag names a room; remember it so the UI can select it.
+    if kind == 0x02 && text.first() == Some(&b'#') {
+        let end = text.iter().position(|&b| b == b' ').unwrap_or(text.len());
+        if end > 1 && end <= 24 {
+            CHANNELS.with(|c| {
+                let known =
+                    c.0.iter()
+                        .take(c.1)
+                        .any(|(t, l)| *l == end && t[..end] == text[1..end]);
+                if !known && c.1 < 4 {
+                    c.0[c.1] = ([0u8; 24], end);
+                    c.0[c.1].0[..end].copy_from_slice(&text[1..end]);
+                    c.1 += 1;
+                }
+            });
+        }
     }
     let len = core::cmp::min(text.len(), 64);
     let mut line = UiLine {
@@ -3173,9 +3205,9 @@ const KEY_ROW4: [(&str, u8); 4] = [("_", b' '), ("<<", 8), ("CLR", 255), ("SND",
 const KEY_H: u16 = 24;
 const KEY_W: u16 = 24;
 const KEY_Y: u16 = 176;
-const PEER_ROWS: u16 = 5;
-const PEER_Y: u16 = 8;
-const LOG_Y: u16 = 64;
+const ROOM_ROWS: u16 = 6;
+const ROOM_Y: u16 = 10;
+const LOG_Y: u16 = 76;
 const LOG_ROWS: u16 = 10;
 const COMPOSE_Y: u16 = 168;
 
@@ -3185,10 +3217,35 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
     let yellow = 0xFFE0u16;
     let grey = 0x8410u16;
     display.fill_screen(black);
-    let t = alloc::format!("bitchat {} - peers (tap = DM target)", NICKNAME);
-    display.draw_text(2, 0, &t, yellow, black);
 
-    // Peer rows.
+    // Header: which room the compose line sends to.
+    let selected = SELECTED.with(|s| *s);
+    let header = match selected {
+        Target::Public => alloc::format!("{} IN: PUBLIC", NICKNAME),
+        Target::Channel(tag, len) => {
+            alloc::format!("{} IN: #{} (PUBLIC CHANNEL)", NICKNAME, ascii(&tag[..len]))
+        }
+        Target::Dm(peer) => {
+            let nick = node(|n| {
+                n.peers()
+                    .find(|(id, _)| *id == peer)
+                    .map(|(_, nick)| alloc::string::String::from_utf8_lossy(nick).to_uppercase())
+                    .unwrap_or_else(|| alloc::format!("{:02X?}", peer))
+            })
+            .unwrap_or_else(|| alloc::format!("{:02X?}", peer));
+            alloc::format!("{} IN: DM {}", NICKNAME, nick)
+        }
+        Target::Group(id) => alloc::format!("{} IN: GROUP {:02X?}", NICKNAME, id),
+    };
+    display.draw_text(2, 0, &header, yellow, black);
+
+    // Room list: PUBLIC, seen #channels, DM peers, groups. Tap selects.
+    let channels: alloc::vec::Vec<alloc::string::String> = CHANNELS.with(|c| {
+        c.0.iter()
+            .take(c.1)
+            .map(|(t, l)| alloc::format!("#{}", ascii(&t[..*l])))
+            .collect()
+    });
     let peers: alloc::vec::Vec<([u8; 8], alloc::string::String)> = node(|n| {
         n.peers()
             .map(|(id, nick)| {
@@ -3200,20 +3257,39 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
             .collect()
     })
     .unwrap_or_default();
-    let selected = SELECTED.with(|s| *s);
-    for (i, (id, nick)) in peers.iter().take(PEER_ROWS as usize).enumerate() {
-        let y = PEER_Y + i as u16 * 10;
-        let (fg, bg) = if selected == Some(*id) {
+    let groups: alloc::vec::Vec<[u8; 16]> =
+        node(|n| n.group_ids().copied().collect()).unwrap_or_default();
+    let mut rooms: alloc::vec::Vec<(Target, alloc::string::String)> = alloc::vec::Vec::new();
+    rooms.push((Target::Public, alloc::string::String::from("PUBLIC")));
+    for ch in &channels {
+        // re-derive the Target for the channel string
+        if let Some((tag, len)) = CHANNELS.with(|c| {
+            c.0.iter()
+                .take(c.1)
+                .find(|(t, l)| alloc::format!("#{}", ascii(&t[..*l])) == *ch)
+                .map(|(t, l)| (*t, *l))
+        }) {
+            rooms.push((Target::Channel(tag, len), ch.clone()));
+        }
+    }
+    for (id, nick) in &peers {
+        rooms.push((Target::Dm(*id), alloc::format!("DM {}", nick)));
+    }
+    for id in &groups {
+        rooms.push((Target::Group(*id), alloc::format!("GROUP {:02X?}", id)));
+    }
+    for (i, (target, label)) in rooms.iter().take(ROOM_ROWS as usize).enumerate() {
+        let y = ROOM_Y + i as u16 * 10;
+        let (fg, bg) = if *target == selected {
             (black, yellow)
         } else {
             (white, grey)
         };
-        let line = alloc::format!("{} {:02X?}", nick, id);
-        display.draw_text(2, y, &line, fg, bg);
+        display.draw_text(2, y, label, fg, bg);
     }
 
     // Message log, newest last.
-    display.draw_text(2, LOG_Y - 8, "log:", grey, black);
+    display.draw_text(2, LOG_Y - 8, "LOG:", grey, black);
     let log: alloc::vec::Vec<([u8; 8], u8, alloc::string::String)> = UI_LOG.with(|log| {
         let mut v = alloc::vec::Vec::new();
         for slot in log.lines.iter().flatten() {
@@ -3268,13 +3344,33 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
 
 /// Handle one tap at panel coords; returns true if the screen changed.
 fn ui_tap(x: u16, y: u16) -> bool {
-    if (PEER_Y..PEER_Y + PEER_ROWS * 10).contains(&y) {
-        let idx = ((y - PEER_Y) / 10) as usize;
+    // Room rows: select the target the compose line sends to.
+    if (ROOM_Y..ROOM_Y + ROOM_ROWS * 10).contains(&y) {
+        let idx = ((y - ROOM_Y) / 10) as usize;
+        let mut rooms: alloc::vec::Vec<Target> = alloc::vec::Vec::new();
+        rooms.push(Target::Public);
+        let chans = CHANNELS.with(|c| {
+            c.0.iter()
+                .take(c.1)
+                .copied()
+                .collect::<alloc::vec::Vec<_>>()
+        });
+        for (tag, len) in chans {
+            rooms.push(Target::Channel(tag, len));
+        }
         let peers: alloc::vec::Vec<[u8; 8]> =
             node(|n| n.peers().map(|(id, _)| id).collect()).unwrap_or_default();
-        if let Some(id) = peers.get(idx) {
-            SELECTED.with(|s| *s = Some(*id));
-            p5!("ui: selected peer {:02x?} as the DM target", id);
+        for id in &peers {
+            rooms.push(Target::Dm(*id));
+        }
+        let groups: alloc::vec::Vec<[u8; 16]> =
+            node(|n| n.group_ids().copied().collect()).unwrap_or_default();
+        for id in &groups {
+            rooms.push(Target::Group(*id));
+        }
+        if let Some(target) = rooms.get(idx) {
+            SELECTED.with(|s| *s = *target);
+            p5!("ui: room selected: {:?}", target);
             return true;
         }
         return false;
@@ -3311,32 +3407,56 @@ fn ui_tap(x: u16, y: u16) -> bool {
                 }
             }),
             255 => COMPOSE.with(|c| c.1 = 0),
-            254 => {
-                // SND: DM to the selected peer, else a public post of the digest.
-                let (buf, len) = COMPOSE.with(|c| *c);
-                if len == 0 {
-                    return false;
-                }
-                let text = alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned();
-                COMPOSE.with(|c| c.1 = 0);
-                match SELECTED.with(|s| *s) {
-                    Some(peer) => {
-                        p5!("ui: sending DM to {:02x?}: {}", peer, text);
-                        // aim the console's dm at that peer, then send
-                        LAST_SESSION.with(|s| *s = Some((peer, LinkId::central(0))));
-                        console_dm(&text, None);
-                    }
-                    None => {
-                        p5!("ui: posting digest of: {}", text);
-                        console_pub(&text);
-                    }
-                }
-            }
+            254 => return ui_send(),
             _ => {}
         }
         return true;
     }
     false
+}
+
+/// SND: send the compose line to the selected room.
+fn ui_send() -> bool {
+    let (buf, len) = COMPOSE.with(|c| *c);
+    if len == 0 {
+        return false;
+    }
+    let text = alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned();
+    COMPOSE.with(|c| c.1 = 0);
+    match SELECTED.with(|s| *s) {
+        Target::Public => {
+            p5!("ui: posting digest of: {}", text);
+            console_pub(&text);
+        }
+        Target::Channel(tag, clen) => {
+            let mut room = alloc::string::String::from("#");
+            room.push_str(ascii(&tag[..clen]));
+            room.push(' ');
+            room.push_str(&text);
+            p5!("ui: posting digest of: {} to {}", text, room);
+            console_pub(&room);
+        }
+        Target::Dm(peer) => {
+            p5!("ui: sending DM to {:02x?}: {}", peer, text);
+            console_dm_to(peer, &text);
+        }
+        Target::Group(id) => {
+            p5!("ui: sending group message to {:02x?}: {}", id, text);
+            let mut hex = [0u8; 32];
+            for (i, b) in id.iter().enumerate() {
+                let h = b"0123456789abcdef";
+                hex[2 * i] = h[(b >> 4) as usize];
+                hex[2 * i + 1] = h[(b & 0xf) as usize];
+            }
+            let id_text = ascii(&hex);
+            let mut cmd = alloc::string::String::from("gdm ");
+            cmd.push_str(id_text);
+            cmd.push(' ');
+            cmd.push_str(&text);
+            console_gdm(&cmd[4..]);
+        }
+    }
+    true
 }
 
 static UI_SEEN: NonReentrantMutex<usize> = NonReentrantMutex::new(0);
