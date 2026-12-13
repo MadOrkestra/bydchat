@@ -216,8 +216,8 @@ fn main() -> ! {
     display.fill_screen(BLACK);
     display.draw_text(20, 40, "P2 TOUCH", WHITE, BLACK);
     display.draw_text(20, 40 + 9, "TAP 4 CORNERS", YELLOW, BLACK);
-    display.draw_text(20, 40 + 18, "THEN A DOT", GREEN, BLACK);
-    esp_println::println!("P2 splash: tap the four corners when they appear");
+    display.draw_text(20, 40 + 18, "THEN 12 BUTTONS", GREEN, BLACK);
+    esp_println::println!("P2 splash: tap the four corners, then twelve buttons");
     hold(3000);
 
     // --- 1. corner calibration ------------------------------------------------

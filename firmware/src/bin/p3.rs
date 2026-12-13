@@ -40,19 +40,13 @@
 //! for this binary):
 //!
 //! ```text
-//! export PATH=/opt/cargo/bin:$PATH CARGO_TARGET_DIR=/tmp/agent-p3-target
-//! cargo +esp build --release --bin p3 --features p3-ble -Z build-std=core,alloc
+//! cargo +esp build --release --locked --bin p3
 //! ```
 //!
-//! or, without the `-Z` flag:
-//! `export CARGO_UNSTABLE_BUILD_STD=core,alloc` first. `alloc` has to be built
-//! from source because this binary links it (through esp-radio, esp-alloc and
-//! trouble-host) and `.cargo/config.toml`'s `build-std` list names only `core`.
-//!
-//! The `p3-ble` feature is not decoration: the BLE dependency set is optional so
-//! that a plain `cargo build --release` (CI, dev.sh, flash-host.sh, p1/p2/p4)
-//! still compiles without `alloc` in `build-std`. `[features]` in
-//! `firmware/Cargo.toml` explains it.
+//! No extra flags: `p3-ble` is a *default* feature, and `.cargo/config.toml`
+//! builds `alloc` from source alongside `core` because this binary links it
+//! (through esp-radio, esp-alloc and trouble-host). `./dev.sh build` and
+//! `./flash-host.sh` therefore produce this bin like any other.
 //!
 //! Flash it with:
 //!   ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
