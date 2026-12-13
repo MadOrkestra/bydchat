@@ -978,9 +978,13 @@ fn handshake_messages_have_the_shape_a_stock_peer_sends() {
     let n = phone
         .begin_handshake(&peer, [0x31; 32], 1_766_000_000_000, &mut frame)
         .expect("message 1");
+    // Sent padded to the wire bucket, because that is what a stock peer sends: 30 bytes of
+    // frame plus the 32-byte ephemeral, then a PKCS#7 tail out to 256.
+    assert_eq!(n, 256, "a Noise frame goes out on a wire-bucket boundary");
     assert_eq!(
-        n, 62,
-        "30 bytes of frame plus the 32-byte ephemeral, no payload"
+        bitchat_proto::padding::unpadded_len(&frame[..n]),
+        Ok(62),
+        "and the padding is well-formed, so a peer that strips it recovers the frame"
     );
 
     let (event, msg2) = deliver(&mut board, &frame[..n], 0x41, &mut out);

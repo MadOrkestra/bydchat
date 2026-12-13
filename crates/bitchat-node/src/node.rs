@@ -833,6 +833,24 @@ impl Node {
             signature: None,
             consumed: 0,
         };
-        frame::encode(&frame, out).map_err(|_| Error::BufferTooSmall)
+        let len = frame::encode(&frame, out).map_err(|_| Error::BufferTooSmall)?;
+        // Noise frames go out padded to the wire bucket, PKCS#7 tail and all, because that is
+        // what a stock peer sends and what it validates: its own handshake fragments carry runs
+        // of one repeated byte that only a padding block explains, and `research/03` §8 says to
+        // emit padded frames and accept unpadded ones. Every `p5` flash so far sent bare frames
+        // and the app answered message 1 and then discarded the rest
+        // (`docs/bringup-log.md` §6n). In place: the pad bytes are written *after* the encoded
+        // frame, so no second buffer is needed on a stack this tight.
+        let target = bitchat_proto::padding::wire_block_size(len);
+        if target > len {
+            let needed = target - len;
+            if needed <= 255 && target <= out.len() {
+                for byte in &mut out[len..target] {
+                    *byte = needed as u8;
+                }
+                return Ok(target);
+            }
+        }
+        Ok(len)
     }
 }

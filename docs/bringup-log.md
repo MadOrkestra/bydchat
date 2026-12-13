@@ -550,6 +550,28 @@ succeed), and are still not accepted. What we cannot see from here is the app's 
    suspect is fragment reassembly (the log shows lone `FragmentPending` notifications alongside
    completed sets, and their sizes and indices do not add up to the payload we then read).
 
+## 6n. Padding belongs to the frame, not to the XX payload (2026-12-13)
+
+The §6k attempt padded the wrong layer. Re-reading the ninth run's fragment heads makes the
+right one visible: a stock peer's handshake fragments carry runs of a single repeated byte —
+
+```text
+head=[00, da, bb, 2d, be, ef, 64, 10, d7, aa, 08, 06, 06, 06, 26, 01]   payload=86
+head=[22, 49, 46, 66, ef, fd, 10, ff, 00, 01, 00, 02, 10, c2, c2, c2]   payload=64
+```
+
+— which is a PKCS#7 tail, and it also explains why those frames compress to a third of their
+size before they are fragmented: a long run of one byte is what DEFLATE is best at. So the app
+pads **frames** to the wire bucket (256, 512, …) and leaves the XX payload empty, which is
+consistent with `in_len=96` on its message 2 and with `research/03` §8's "emit padded frames,
+accept unpadded ones". Every `p5` flash before this one sent bare frames.
+
+`encode_handshake` now pads in place — the tail bytes are written *after* the encoded frame, so
+no second buffer is needed — and a test pins both halves: message 1 leaves as 256 bytes and
+`padding::unpadded_len` recovers the 62-byte frame from it. Encrypted frames are deliberately
+**not** padded yet: they can exceed the 1088-byte buffers, and 1280-byte padding would not fit;
+that is a separate change with its own buffer budget.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
