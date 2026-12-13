@@ -46,6 +46,48 @@ impl From<Error> for crate::frame::Error {
     }
 }
 
+/// The frame type of every fragment envelope: `0x20` (upstream `MessageType.fragment`).
+pub const TYPE_FRAGMENT: u8 = 0x20;
+
+/// Write one fragment as a **complete `0x20` frame**, copying the envelope fields
+/// (sender, recipient, timestamp, TTL) from `original`, the frame being fragmented.
+///
+/// A fragment sent as a bare 13-byte payload is not a frame at all: the peer's decoder
+/// reads the first payload byte as the protocol version and drops it, so the set never
+/// assembles. Upstream does the same thing — `makeFragmentPacket` builds a full
+/// `BitchatPacket` of type `.fragment` with `recipientID: fragmentRecipient`
+/// (`BLEOutboundFragmentPlanner.swift`), and a *directed* original keeps its recipient on
+/// every fragment, which is what makes the reassembled frame still directed.
+pub fn write_frame(
+    out: &mut [u8],
+    original: &crate::frame::Frame<'_>,
+    id: &[u8; FRAGMENT_ID_LEN],
+    index: u16,
+    total: u16,
+    chunk: &[u8],
+) -> Result<usize, Error> {
+    let mut payload = [0u8; FRAGMENT_HEADER_LEN + 512];
+    let payload_len = write(&mut payload, id, index, total, original.kind, chunk)?;
+    let frame = crate::frame::Frame {
+        version: 1,
+        kind: TYPE_FRAGMENT,
+        ttl: original.ttl,
+        timestamp: original.timestamp,
+        flags: if original.recipient.is_some() {
+            crate::frame::Flags::HAS_RECIPIENT
+        } else {
+            0
+        },
+        sender: original.sender,
+        recipient: original.recipient,
+        route: None,
+        payload: &payload[..payload_len],
+        signature: None,
+        consumed: 0,
+    };
+    crate::frame::encode(&frame, out).map_err(|_| Error::BufferTooSmall)
+}
+
 /// One fragment's payload, borrowing the received buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fragment<'a> {
@@ -150,6 +192,70 @@ mod tests {
         assert_eq!(count(128, 64), 2);
         assert_eq!(count(0, 64), 0);
         assert_eq!(count(10, 0), 0);
+    }
+
+    fn original_frame<'a>(
+        sender: &'a [u8; 8],
+        recipient: Option<&'a [u8; 8]>,
+        kind: u8,
+    ) -> crate::frame::Frame<'a> {
+        crate::frame::Frame {
+            version: 1,
+            kind,
+            ttl: 7,
+            timestamp: 0x0102_0304_0506_0708,
+            flags: if recipient.is_some() {
+                crate::frame::Flags::HAS_RECIPIENT
+            } else {
+                0
+            },
+            sender,
+            recipient: recipient.map(|r| &r[..]),
+            route: None,
+            payload: b"the inner frame bytes",
+            signature: None,
+            consumed: 0,
+        }
+    }
+
+    #[test]
+    fn write_frame_produces_a_decodable_fragment_frame_that_keeps_the_recipient() {
+        let sender = [0xaa; 8];
+        let recipient = [0xbb; 8];
+        let original = original_frame(&sender, Some(&recipient), 0x10);
+        let chunk = [0x5c; 40];
+
+        let mut out = [0u8; 128];
+        let len = write_frame(&mut out, &original, &ID, 1, 3, &chunk).unwrap();
+
+        // It is a whole frame, not a bare payload: the first byte is the version.
+        let frame = crate::frame::decode(&out[..len]).expect("fragment must decode as a frame");
+        assert_eq!(frame.version, 1);
+        assert_eq!(frame.kind, TYPE_FRAGMENT);
+        assert_eq!(frame.sender, &sender);
+        assert_eq!(frame.recipient, Some(&recipient[..]));
+        assert_eq!(frame.timestamp, 0x0102_0304_0506_0708);
+        assert_eq!(frame.ttl, 7);
+
+        let fragment = parse(frame.payload).unwrap();
+        assert_eq!(fragment.id, &ID);
+        assert_eq!(fragment.index, 1);
+        assert_eq!(fragment.total, 3);
+        assert_eq!(fragment.original_type, 0x10);
+        assert_eq!(fragment.chunk, &chunk);
+    }
+
+    #[test]
+    fn write_frame_of_a_broadcast_original_has_no_recipient_flag() {
+        let sender = [0xaa; 8];
+        let original = original_frame(&sender, None, 0x02);
+        let mut out = [0u8; 128];
+        let len = write_frame(&mut out, &original, &ID, 0, 1, b"hi").unwrap();
+        let frame = crate::frame::decode(&out[..len]).unwrap();
+        assert_eq!(frame.recipient, None);
+        assert!(!frame.has_recipient());
+        let fragment = parse(frame.payload).unwrap();
+        assert_eq!(fragment.original_type, 0x02);
     }
 
     #[test]

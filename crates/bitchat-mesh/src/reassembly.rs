@@ -264,11 +264,19 @@ impl Reassembler {
         // Every slot is taken. Refusing here is how a peer with no ack deadlocks us: it retries
         // a set we already hold half of, that half never completes (the piece we are missing is
         // the one it will not resend until it sees a reply), and four such sets stop all
-        // reassembly for `TIMEOUT_MS`. The oldest set is therefore reclaimed instead — bounded
-        // work, no growth, and the frame it was building is lost either way.
-        let oldest = (0..MAX_CONCURRENT)
+        // reassembly for `TIMEOUT_MS`. A set is therefore reclaimed instead — bounded work, no
+        // growth, and the frame it was building is lost either way. But not any set: a stock
+        // app completes XX as initiator by *writing* message 3 and never resends it, then
+        // immediately floods its queued encrypted frames, so an unlucky eviction of the
+        // handshake's set leaves us without a session forever while every `0x11` behind it is
+        // `NoSession` (`docs/bringup-log.md` §6u). Handshake sets are therefore evicted only
+        // when every slot holds one; otherwise the oldest non-handshake set goes first.
+        let victim = (0..MAX_CONCURRENT)
+            .filter(|i| self.slots[*i].kind != crate::node::TYPE_NOISE_HANDSHAKE)
             .min_by_key(|i| self.slots[*i].started_ms)
+            .or_else(|| (0..MAX_CONCURRENT).min_by_key(|i| self.slots[*i].started_ms))
             .unwrap_or(0);
+        let oldest = victim;
         self.used[oldest] = false;
         self.abandoned = self.abandoned.saturating_add(1);
         self.slots[oldest] = Slot {
@@ -533,5 +541,45 @@ mod tests {
             "a fragment of the reclaimed set starts it again"
         );
         assert_eq!(reassembler.abandoned(), 2);
+    }
+
+    /// A stock app completes XX as initiator by *writing* message 3 (never resent), then
+    /// floods its queued encrypted frames — each a fragment set of its own. With every slot
+    /// taken, the handshake's set must not be the one evicted, or the session never establishes
+    /// and every `0x11` behind the flood is `NoSession` (`docs/bringup-log.md` §6u).
+    #[test]
+    fn a_handshake_set_is_not_evicted_by_a_flood_of_encrypted_sets() {
+        let mut reassembler = Reassembler::new();
+        let mut out = [0u8; MAX_FRAME];
+
+        fn frag(id: u8, index: u16, total: u16, kind: u8, chunk: &[u8]) -> std::vec::Vec<u8> {
+            let mut buf = std::vec![0u8; fragment::FRAGMENT_HEADER_LEN + chunk.len()];
+            let n = fragment::write(&mut buf, &[id; 8], index, total, kind, chunk).unwrap();
+            buf.truncate(n);
+            buf
+        }
+
+        // Message 3's first fragment parks a handshake set.
+        let hs0 = frag(0x01, 0, 2, crate::node::TYPE_NOISE_HANDSHAKE, &[0xA0; 100]);
+        assert!(reassembler.accept(&hs0, 1000, &mut out).unwrap().is_none());
+        assert_eq!(reassembler.active(), 1);
+
+        // The encrypted flood: more sets than there are slots, each older than the last.
+        for i in 0..(MAX_CONCURRENT + 8) {
+            let f = frag(0x40 + i as u8, 0, 2, 0x11, &[0xB0; 100]);
+            reassembler.accept(&f, 1001 + i as u64, &mut out).unwrap();
+        }
+        assert_eq!(reassembler.active(), MAX_CONCURRENT, "still bounded");
+
+        // The handshake set survived and its second fragment completes it.
+        let hs1 = frag(0x01, 1, 2, crate::node::TYPE_NOISE_HANDSHAKE, &[0xA1; 50]);
+        let complete = reassembler
+            .accept(&hs1, 2000, &mut out)
+            .unwrap()
+            .expect("the handshake set must still be parked");
+        assert_eq!(complete.kind, crate::node::TYPE_NOISE_HANDSHAKE);
+        assert_eq!(complete.len, 150);
+        assert_eq!(&out[..100], &[0xA0; 100]);
+        assert_eq!(&out[100..150], &[0xA1; 50]);
     }
 }
