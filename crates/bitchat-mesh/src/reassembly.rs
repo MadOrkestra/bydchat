@@ -167,6 +167,12 @@ impl Reassembler {
             return Ok(None);
         }
         if slot.written + chunk_len > MAX_FRAME {
+            // The set can never complete inside the buffer, so the slot is handed back rather
+            // than held until [`TIMEOUT_MS`]: four such fragments would otherwise occupy every
+            // assembly and stop the node reassembling anything for thirty seconds, which is a
+            // denial of service for the price of four writes.
+            self.used[slot_index] = false;
+            self.abandoned = self.abandoned.saturating_add(1);
             return Err(Error::TooLarge);
         }
         let at = slot.written;
@@ -355,6 +361,96 @@ mod tests {
             reassembler.accept(&payload, 1, &mut out).unwrap_err(),
             Error::TooLarge
         );
+    }
+
+    /// Nothing is handed over until every index has arrived: the caller must never see a
+    /// frame with a hole in it.
+    #[test]
+    fn a_missing_fragment_never_completes() {
+        let mut reassembler = Reassembler::new();
+        let mut out = [0u8; MAX_FRAME];
+        for (i, payload) in FRAGMENTS.iter().enumerate().take(2) {
+            assert!(
+                reassembler
+                    .accept(&hex(payload), 1 + i as u64, &mut out)
+                    .unwrap()
+                    .is_none(),
+                "two of three fragments is not a frame"
+            );
+        }
+        assert_eq!(reassembler.active(), 1, "the set is still assembling");
+    }
+
+    /// `index` can only be larger than the per-index bookkeeping together with a `total` that
+    /// is larger too, and `total` is checked against [`MAX_FRAGMENTS`] before `index` is used
+    /// to address `got`/`offsets`/`lens`. This is the test that keeps that ordering honest —
+    /// indexing first would be a panic on data from the radio (AGENTS.md §4).
+    #[test]
+    fn an_index_beyond_the_bookkeeping_is_refused_before_it_is_used() {
+        let mut reassembler = Reassembler::new();
+        let mut out = [0u8; MAX_FRAME];
+        let mut payload = hex(FRAGMENTS[0]);
+        payload[8..10].copy_from_slice(&300u16.to_be_bytes());
+        payload[10..12].copy_from_slice(&301u16.to_be_bytes());
+        assert_eq!(
+            reassembler.accept(&payload, 1, &mut out).unwrap_err(),
+            Error::TooLarge
+        );
+        assert_eq!(
+            reassembler.active(),
+            0,
+            "and no slot is held by the attempt"
+        );
+
+        // The same with `total` at the u16 ceiling, which is what a hostile peer sends. The
+        // index has to stay below `total` or `fragment::parse` refuses it first.
+        let mut payload = hex(FRAGMENTS[0]);
+        payload[8..10].copy_from_slice(&(u16::MAX - 1).to_be_bytes());
+        payload[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(
+            reassembler.accept(&payload, 2, &mut out).unwrap_err(),
+            Error::TooLarge
+        );
+    }
+
+    /// A single fragment whose chunk alone would overrun the assembly buffer is refused: the
+    /// bound is the buffer, not what the peer claims the frame will be.
+    #[test]
+    fn a_chunk_that_would_overrun_the_buffer_is_refused() {
+        let mut reassembler = Reassembler::new();
+        let mut out = [0u8; MAX_FRAME];
+        let mut payload = std::vec::Vec::new();
+        payload.extend_from_slice(&hex(FRAGMENTS[2])[..fragment::FRAGMENT_HEADER_LEN]);
+        payload[8..10].copy_from_slice(&0u16.to_be_bytes());
+        payload[10..12].copy_from_slice(&1u16.to_be_bytes());
+        payload.resize(fragment::FRAGMENT_HEADER_LEN + MAX_FRAME + 1, 0x5a);
+        assert_eq!(
+            reassembler.accept(&payload, 1, &mut out).unwrap_err(),
+            Error::TooLarge
+        );
+        assert_eq!(reassembler.active(), 0);
+    }
+
+    /// A set that completes but does not fit the caller's buffer is refused and the slot is
+    /// freed, so a caller with a small buffer cannot be made to hold an assembly open.
+    #[test]
+    fn a_caller_buffer_too_small_is_refused_and_frees_the_slot() {
+        let mut reassembler = Reassembler::new();
+        let mut small = [0u8; 16];
+        reassembler
+            .accept(&hex(FRAGMENTS[0]), 1, &mut small)
+            .unwrap();
+        reassembler
+            .accept(&hex(FRAGMENTS[1]), 2, &mut small)
+            .unwrap();
+        assert_eq!(
+            reassembler
+                .accept(&hex(FRAGMENTS[2]), 3, &mut small)
+                .unwrap_err(),
+            Error::TooLarge,
+            "150 bytes of frame cannot go into 16"
+        );
+        assert_eq!(reassembler.active(), 0, "the slot is released, not leaked");
     }
 
     #[test]

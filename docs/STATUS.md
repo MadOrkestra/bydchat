@@ -39,8 +39,8 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `docs/` | `README.md` index, `STATUS.md` (this file), `bringup-log.md` (§1 identity, §2 display, §3 touch, §4a candidates, §4b **confirmed pin map**, §6 sequence log), `research/01`–`08` |
 | `crates/cyd-board` | board support: confirmed pin map, `geom` (host-tested), `font` (5×7, const-fn compiled), `display` (chunked, no framebuffer — 153.6 KB does not fit), `touch` (host-tested rail filter, median, calibration), `xpt2046` (hardware feature) |
 | `crates/bitchat-noise` | `#![no_std]`, `forbid(unsafe_code)`, no allocator: Noise `XX_25519_ChaChaPoly_SHA256` per spec §5.2/§5.3 — symmetric state, handshake with prologue and transactional rollback, `Split()` transport with per-direction nonces and AD, typed errors only. 17 host tests, including upstream's own `NoiseTestVectors.json` cases (cacophony and snow transcripts) reproduced byte for byte and handshake lengths 32/96/64. Ephemeral keys are injected, not generated: the TRNG is the caller's job |
-| `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 4 KB ceiling), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → signature check → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). **Signature enforcement lives here**: an announce is verified against the key it carries, other types against the author's key from the table, and a forgery is dropped and *not* relayed. 36 host tests; the golden fragment split reassembles byte-identically and a fragmented announce takes the same path as a whole one |
-| `crates/bitchat-node` | the glue, `no_std` and allocator-free: `identity` (X25519 static + Ed25519 seed + nickname → the two public keys and the peer ID), `session` (one established Noise session: `seal`/`open`, peer ID from the authenticated static key), `node` (frame router: announce → mesh, `0x10` → one XX step, `0x11` → decrypt → inner type, everything else → mesh; 2 handshake slots, 4 sessions). 8 host tests, including **two nodes completing XX and exchanging private messages on the host** |
+| `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 4 KB ceiling), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → signature check → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). **Signature enforcement lives here**: an announce is verified against the key it carries, other types against the author's key from the table, and a forgery is dropped and *not* relayed. 45 host tests; the golden fragment split reassembles byte-identically, a rebuilt frame is refused if it is itself a fragment (one level of reassembly, §4 decision 5), and a fragment index/total beyond the buffer is a typed error |
+| `crates/bitchat-node` | the glue, `no_std` and allocator-free: `identity` (X25519 static + Ed25519 seed + nickname → the two public keys and the peer ID), `session` (one established Noise session: `seal`/`open`, peer ID from the authenticated static key), `node` (frame router: announce → mesh, `0x10` → one XX step, `0x11` → decrypt → inner type, everything else → mesh; 2 handshake slots, 4 sessions; a frame the mesh rebuilt from fragments goes back through the router, so it is verified, tabled, decrypted and delivered like a whole one). 11 unit + 9 `tests/loopback.rs` host tests, including **two nodes completing XX and exchanging private messages on the host** and a fragmented announce, private message and relay each landing exactly once |
 | `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing` (the preimage), `ed25519` (sign and verify, two dependencies: `sha2`, `ed25519-dalek`), `selftest`. 80 host tests including the upstream conformance gate; see its README |
 | `firmware/src/main.rs` | P0 skeleton: boot banner + 500 ms tick, GPIO4 heartbeat |
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
@@ -48,7 +48,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
 | `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
-| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **sandbox-only so far**: 106 `P5 ` log sites, a 599,584-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
+| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **sandbox-only so far**: 106 `P5 ` log sites, a 600,928-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
@@ -90,11 +90,11 @@ peer, and the only reference implementation we can talk to. Plan of record:
 - The display backlight goes on and off correctly (owner-confirmed).
 
 **Verified in the sandbox (no board):**
-- `cargo +esp build --release` and `cargo +esp clippy --release -- -D warnings` are clean
-  for `main`, `p1`, `p2`, `p3`, `p4`. `cargo +stable test` is green for all five host
-  crates: `cyd-board` 38, `bitchat-proto` 80 (`--features selftest` adds the on-target
-  case, 81), `bitchat-mesh` 36, `bitchat-noise` 17, `bitchat-node` 8 — 179 cases in
-  total.
+- `cargo +esp build --release --locked` builds every bin, and `cargo +esp clippy --release
+  --locked -- -D warnings` is clean for the whole workspace. `cargo
+  +stable test` is green for all five host crates: `cyd-board` 38, `bitchat-proto` 80
+  (`--features selftest` adds the on-target case, 81), `bitchat-mesh` 45, `bitchat-noise`
+  17, `bitchat-node` 20 (11 unit + 9 loopback) — 200 cases in total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -145,6 +145,39 @@ peer, and the only reference implementation we can talk to. Plan of record:
    port must decide whether to inflate at all (see `crates/bitchat-proto` README, "What is
    next") — an `no_std` inflater is a real dependency, and refusing compressed frames
    costs interop with peers that send them.
+5. **A reassembled fragment set — answered (2026-12-13).** A `0x20` set is rebuilt inside
+   `bitchat_node::Node::on_frame`, copied into the caller's receive buffer, and re-entered
+   through the same router a whole frame takes, so a fragmented announce, message or
+   handshake is verified, tabled, decrypted, delivered and relayed by the code an
+   unfragmented one uses. What constrains code:
+   * **TTL is one hop, not one per fragment.** The rebuilt frame keeps the TTL the sender
+     put *inside* it (the fragment envelopes carry their own, and they governed the
+     fragments, which are gone); a relay decrements that byte once, exactly as for a whole
+     frame. Upstream is silent on whether a sender decrements the inner TTL before
+     fragmenting — this port assumes it does not, because the inner frame is what a receiver
+     would have got unfragmented and the signature deliberately excludes TTL (`03` §3.4).
+   * **Dedup sees the frame, not the fragments.** The fragment envelopes are keyed as they
+     arrive (a resent fragment is stopped before the reassembler); the rebuilt frame then
+     earns its own key, so a second completion of the same set — or the same frame arriving
+     whole — is `Ignored::Duplicate` and is neither delivered nor relayed twice.
+   * **One level of reassembly.** A rebuilt frame that is itself a `0x20` frame is refused
+     (`Ignored::FragmentRejected`). Upstream never fragments a fragment (`03` §3.5); here the
+     rule also bounds the caller's re-entry to a single pass, which is what keeps it from
+     recursing on hostile input.
+   * **The rebuilt frame must fit two buffers.** The reassembler's scratch (`out`, 4 KB in
+     the crate) and the caller's receive buffer, because the router needs the frame and its
+     output to be different buffers. `Node::on_frame` therefore takes the received length
+     next to the buffer: `buf[..received]` is the frame, the rest is capacity for a rebuilt
+     one. A frame that fits neither is `Event::Unusable`, never truncated — `p5` sizes
+     `FRAME_BUF` and `OUT_BUF` at 576 for exactly this reason.
+   * **The status quo for relaying is unchanged and asymmetric, on purpose.** `Outcome::Relay`
+     is forwarded (with the rebuilt length), but an announce or a public message that is
+     *for us* is still delivered without a relay event, i.e. `bitchat-node` floods neither.
+     That is pre-existing for whole frames and was not extended here.
+   Tests: `crates/bitchat-mesh` (`a_rebuilt_frame_produces_the_same_outcome_as_a_whole_one_exactly_once`,
+   `a_forged_announce_in_fragments_is_dropped_and_not_relayed`,
+   `a_rebuilt_frame_loses_exactly_one_hop`, `a_rebuilt_frame_that_is_itself_a_fragment_is_refused`)
+   and `crates/bitchat-node/tests/loopback.rs` (five `fragment`/`reassembl` cases).
 
 ## 5. Immediate next actions
 
@@ -166,13 +199,13 @@ peer, and the only reference implementation we can talk to. Plan of record:
    peripheral, write when we are the central), one frame per write/notification into
    `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the
    10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
-   builds, `fmt`/`clippy -D warnings` are clean, the image is 599,584 of 4,128,768 bytes and
+   builds, `fmt`/`clippy -D warnings` are clean, the image is 600,928 of 4,128,768 bytes and
    **nothing has run on hardware**. To flash it:
    `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`, then look for
    `P5 announce: sending our signed announce`, `P5 rx: … (peripheral link)`,
-   `P5 peer: … new=yes` and `P5 noise: handshake step …`; the known gaps (a reassembled
-   fragment set arrives as `Event::Unusable`, compiled-in identity secrets, boot-relative
-   announce timestamps) are listed in the bin's module docs and the README.
+   `P5 peer: … new=yes` and `P5 noise: handshake step …`; the known gaps (compiled-in
+   identity secrets, boot-relative announce timestamps, one link so a relay is dropped) are
+   listed in the bin's module docs and the README.
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh

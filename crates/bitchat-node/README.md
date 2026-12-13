@@ -32,9 +32,14 @@ arrives as `now_ms`, and every output is written into a buffer the caller owns.
 
 `Node::on_frame` returns one `Event` — `Peer`, `Public`, `Private`, `Relay`, `Handshake`,
 `Left`, `Unusable`, `Ignored` — so a transport acts on a decision instead of re-reading
-state. Payloads stay where they already are: a public message's bytes remain in the buffer
-that was passed in (the mesh left them there), a decrypted inner body is copied into `out`
-so a UI gets it without knowing the envelope.
+state. Whatever has to be *read* comes back in `out`, always as `out[..len]`: a decrypted
+inner body, a handshake reply, and a public message's payload, which is moved out of the
+frame so a UI does not have to know where the frame header ends.
+
+The frame buffer and its length travel separately — `on_frame(buf, received, …)` — because a
+`0x20` fragment set is rebuilt into `out` and then moved into `buf[received..]` and re-routed.
+`buf[..received]` is therefore the only part of `buf` that is ever decoded, which is what
+stops a short write from being read against the bytes of a previous frame.
 
 ## What the handshake actually does
 
@@ -73,7 +78,14 @@ threads, no clock:
   supersedes the old one rather than piling up);
 - a private message with no session is `Error::NoSession`, and an encrypted frame arriving
   with no session is `Event::Unusable` — never a panic, never a misread;
-- an announce travels through the node into the mesh layer, signature verified.
+- an announce travels through the node into the mesh layer, signature verified;
+- a fragmented announce, a fragmented private message and a fragmented frame addressed to
+  somebody else each produce the same event as the whole frame would — once. The announce is
+  tabled with its signature checked, the ciphertext is decrypted, the relay reports the
+  *rebuilt* length, and a resent set is a duplicate rather than a second delivery
+  (`docs/STATUS.md` §4 decision 5);
+- a forged announce that arrives in fragments is dropped, not tabled and not relayed, and a
+  set whose rebuilt frame does not fit the buffers is `Event::Unusable`, never truncated.
 
 ## What is still missing (deliberately)
 
@@ -81,8 +93,9 @@ threads, no clock:
   251; this crate is what that transport will feed. Nothing here knows about GATT.
 - **Persistence.** The two secrets are `Identity` fields; NVS is the next step, so for now
   they are injected.
-- **Fragmentation of outgoing frames.** Incoming fragments are handled (the mesh
-  reassembles), but a payload larger than one frame is not yet split on the way out.
+- **Fragmentation of outgoing frames.** Incoming fragments are reassembled and routed, but
+  this crate does not split a frame on the way out: that is the transport's job
+  (`firmware/src/bin/p5.rs` plans chunks at `limit − 43`, `docs/research/03` §7 point 10).
 - **Timers.** Handshake retransmission, peer expiry and rekey thresholds stay with the
   caller: `on_frame` takes `now_ms` and does nothing with the clock itself.
 - **Association data.** Sessions use empty AD, which is what the reference implementation

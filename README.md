@@ -151,11 +151,12 @@ below:
 
 | Crate | Host tests | What they gate |
 |---|---|---|
-| `crates/bitchat-proto` | 70 (55 unit + 14 conformance + 1 self-test, `--features selftest`) | upstream `wire-format-test-vectors.json` round-trips byte-identically; the board self-test cases |
-| `crates/bitchat-mesh` | 29 | dedup key and window, fragment reassembly, announce table, node relay/drop rules |
+| `crates/bitchat-proto` | 80 (66 unit + 14 conformance + 1 self-test, `--features selftest`) | upstream `wire-format-test-vectors.json` round-trips byte-identically; the board self-test cases |
+| `crates/bitchat-mesh` | 45 | dedup key and window, fragment reassembly bounds, announce table, node relay/drop rules, signatures on a rebuilt frame |
 | `crates/bitchat-noise` | 17 (5 unit + 10 `tests/xx.rs` + 2 `tests/vectors.rs`) | XX handshake and transport; cacophony + snow transcripts byte for byte |
-| `crates/cyd-board` | 23 | geometry, pixel packing, font bits, touch rails/median/calibration |
-| `firmware` | none | six bins, built and linted for the board only |
+| `crates/bitchat-node` | 20 (11 unit + 9 `tests/loopback.rs`) | two nodes completing XX and exchanging private messages; a fragmented announce, private message and relay each delivered exactly once |
+| `crates/cyd-board` | 38 | geometry, pixel packing, font bits, touch rails/median/calibration |
+| `firmware` | none | seven bins, built and linted for the board only |
 
 The workspace pins `channel = "esp"` in `rust-toolchain.toml`, so anything using plain
 `cargo` needs `RUSTUP_TOOLCHAIN=stable`; `.cargo/config.toml` pins the Xtensa target (and

@@ -244,6 +244,15 @@ vector uses) and *accepts any* chunk size, because 469 / 482 / 500 / 64 are all 
 [S70]. Its reassembly budget is smaller than upstream's — 4 concurrent sets, 30 s, a 4 KB frame
 ceiling — and `index >= total` or `total == 0` is a malformed set, not an allocation request.
 
+How a *rebuilt* frame is treated is this port's decision, because the sources do not say
+(`docs/STATUS.md` §4 decision 5; audited 2026-12-13). The rebuilt frame is put through the same
+path a whole frame takes — announce id + signature check, peer table, message delivery,
+decryption, dedup and TTL — and a set that rebuilds into another `0x20` frame is refused, which
+is what "never fragment a fragment" costs a receiver. The TTL that governs forwarding is the one
+*inside* the rebuilt frame, decremented once; whether upstream decrements that inner TTL before
+splitting is **UNVERIFIED**, and this port assumes it does not, so a receiver sees the same hop
+count either way.
+
 ---
 
 ## 4. Payload encoding

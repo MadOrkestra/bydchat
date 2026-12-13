@@ -37,19 +37,28 @@
 //! peer may split a frame across writes; `p3`'s log shows the phone sending whole frames
 //! (168, then 104–108 bytes), so this transport treats one write as exactly one frame and
 //! says so out loud when a write arrives with a non-zero offset instead of pretending to
-//! reassemble a byte stream. Reassembly of *fragments* is the node's job
-//! (`Outcome::Reassembled`), not the transport's.
+//! reassemble a byte stream. Reassembly of *fragments* is the node's job, not the transport's:
+//! `bitchat_node::Node::on_frame` rebuilds the frame inside `frame` (which is why the write's
+//! length travels beside the buffer rather than as a slice) and puts it through the same path
+//! a whole frame takes, so a fragmented announce is tabled and a fragmented private message is
+//! decrypted here exactly as an unfragmented one would be. One limit is this binary's, not the
+//! crate's: a rebuilt frame has to fit `FRAME_BUF` and `OUT_BUF`, and a set that would exceed
+//! them arrives as `Event::Unusable` instead of being truncated.
 //!
 //! Outbound: a frame longer than one write is split with `bitchat_proto::fragment` at
 //! `limit − 43` per chunk (research/03 §7 point 10 — the value that makes a fragment's own
-//! frame fit: 22-byte v1 header + 13-byte fragment header + chunk).
+//! frame fit: 22-byte v1 header + 13-byte fragment header + chunk). A relayed frame takes the
+//! same path: `Event::Relay` carries the length the node wants forwarded, which is the rebuilt
+//! length when the frame arrived as fragments.
 //!
 //! # Known gaps, recorded rather than papered over
 //!
-//! * **A reassembled frame is lost.** `bitchat_node` maps `Outcome::Reassembled` to
-//!   `Event::Unusable`, so a peer that *fragments its announce* is understood and then
-//!   dropped. Feeding the rebuilt frame back into the mesh is a node-layer change
-//!   (`docs/STATUS.md` §5); re-implementing the mesh here would be the wrong layer.
+//! * **Nothing is relayed, for two independent reasons.** With one board and one phone there is
+//!   never a second link to forward to (`docs/STATUS.md` §3), so `Action::Relay` only ever
+//!   reaches the "no second link" log line; and `bitchat-node` reports an announce or a public
+//!   message that is for us as `Peer`/`Public` without a relay instruction, so those are not
+//!   flooded even when a link exists. `Event::Relay` is raised for a frame addressed to somebody
+//!   else, which is what a fragmented set now reaches too.
 //! * **Identity is compiled in.** `NOISE_STATIC` and `SIGNING_SEED` are constants, so every
 //!   flash of this binary is the same peer and the secret is in the image. NVS
 //!   (`docs/STATUS.md` §4 decision 2) is the next step.
@@ -174,14 +183,21 @@ const POLL_PERIOD: Duration = Duration::from_millis(200);
 /// single notification (central link); the largest either can be is the characteristic
 /// value, hence 512 plus slack — the slack exists to *detect* an over-long write rather than
 /// silently truncating it into a malformed frame.
-const FRAME_BUF: usize = GATT_VALUE_LEN + 8;
+///
+/// The buffer is also where `Node::on_frame` puts a frame it reassembled from fragments
+/// (`received` is the write's length, the rest is capacity), so it is sized for the largest
+/// reassembled frame this link can be sent: a full-size private message is a 22-byte header +
+/// 8 sender + 8 recipient + `MAX_INNER` (512) of ciphertext-and-tag = 550 bytes, and a rebuilt
+/// frame longer than this is refused as `Event::Unusable` rather than truncated. That makes
+/// this constant and [`OUT_BUF`] the same number on purpose: the node needs both buffers to
+/// hold the frame before it can deliver it.
+const FRAME_BUF: usize = OUT_BUF;
 
 /// Node scratch, i.e. what `Node::on_frame` writes into: a Noise handshake reply (~120
-/// bytes) or a decrypted inner body. `bitchat_node::node::MAX_INNER` is 512, and the node
-/// refuses to deliver a body that does not fit, so 512 is the number that matters and the
-/// slack keeps a body exactly 512 bytes long from being refused. A reassembled fragment set
-/// (the crate allows 4 KB there) is truncated to this — that set arrives as
-/// `Event::Unusable` anyway, see the module docs.
+/// bytes), a decrypted inner body, a delivered public payload, or the rebuilt frame itself.
+/// `bitchat_node::node::MAX_INNER` is 512, and the node refuses to deliver a body that does
+/// not fit, so 512 plus a frame header is the number that matters and the slack keeps a body
+/// exactly 512 bytes long from being refused. See [`FRAME_BUF`] for why they match.
 ///
 /// DRAM is the binding constraint on this board (see [`HEAP_BYTES`]), so this is deliberately
 /// not 1 KB.
@@ -678,20 +694,24 @@ fn clock_offset_ms() -> i64 {
 enum Action {
     /// Send `out[..len]` back over the link the frame arrived on (a handshake step).
     Reply(usize),
-    /// Forward the frame — still in the caller's buffer, TTL already decremented — to the
-    /// other link.
-    Relay,
+    /// Forward `frame[..len]` — TTL already decremented — to the other link. `len` is the
+    /// node's, not the write's: a frame it reassembled from fragments is longer than the
+    /// fragment that completed it, and `Node::on_frame` has already moved it into `frame`.
+    Relay(usize),
     /// Nothing to send.
     Nothing,
 }
 
 /// Feed one inbound frame to the node and log what it meant.
 ///
-/// `frame` is mutated in place only where the protocol allows it (a relayed frame's TTL);
-/// `out` receives a handshake reply or a decrypted body. The two roles differ in how bytes
-/// arrive and how they leave, not in what the bytes mean, so this is shared and the caller
-/// acts on the returned [`Action`].
-fn node_on_frame(frame: &mut [u8], out: &mut [u8], role: LinkRole) -> Action {
+/// `frame[..received]` is what arrived and the rest of `frame` is spare capacity the node uses
+/// for a frame it had to reassemble from fragments, which is why the length travels beside the
+/// buffer instead of being a slice (`bitchat_node::Node::on_frame`). `frame` is mutated in
+/// place only where the protocol allows it (a relayed frame's TTL, a rebuilt frame replacing
+/// its fragments); `out` receives a handshake reply, a decrypted body or a delivered public
+/// payload. The two roles differ in how bytes arrive and how they leave, not in what the bytes
+/// mean, so this is shared and the caller acts on the returned [`Action`].
+fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRole) -> Action {
     // A fresh ephemeral per call: `bitchat-node` injects it rather than generating one (the
     // TRNG is the caller's job) and only uses it to answer a handshake's first message. The
     // hardware RNG is true-random here because the RF subsystem is on (esp-hal 1.3.0 `rng`
@@ -704,13 +724,13 @@ fn node_on_frame(frame: &mut [u8], out: &mut [u8], role: LinkRole) -> Action {
     // send in this wake-up (a handshake reply, our next announce) is already stamped in its
     // window. `frame::decode` is a header parse with no allocation; the node decodes again
     // because it owns the policy, and this copy is only for the timestamp.
-    if let Ok(header) = frame::decode(frame)
+    if let Ok(header) = frame::decode(&frame[..received])
         && header.sender != node(|n| n.peer_id()).unwrap_or([0u8; 8])
     {
         clock_observe(header.timestamp);
     }
 
-    let event = match node(|n| n.on_frame(frame, now_ms, ephemeral, out)) {
+    let event = match node(|n| n.on_frame(frame, received, now_ms, ephemeral, out)) {
         Some(event) => event,
         None => {
             p5!("node: not initialised — frame dropped");
@@ -780,27 +800,17 @@ fn node_on_frame(frame: &mut [u8], out: &mut [u8], role: LinkRole) -> Action {
             timestamp,
             len,
         } => {
-            // `bitchat-mesh` leaves the delivered payload in the buffer after the frame
-            // header, so the text is reached by decoding the frame that is still in `frame`.
+            // `bitchat-node` moves a delivered payload into `out`, whether the frame arrived
+            // whole or was reassembled from fragments, so the text is `out[..len]` and this
+            // handler never has to decode the frame it came in.
             let mut text = [0u8; TEXT_LOG];
-            let n = match frame::decode(frame) {
-                Ok(decoded) => match private_message::PrivateMessage::parse(decoded.payload) {
-                    Ok(message) => sanitise(message.content, &mut text),
-                    Err(e) => {
-                        p5!(
-                            "public: from={:02x?} ts={} len={} payload is not a private message ({:?})",
-                            from,
-                            timestamp,
-                            len,
-                            e
-                        );
-                        return Action::Nothing;
-                    }
-                },
+            let n = match private_message::PrivateMessage::parse(&out[..len]) {
+                Ok(message) => sanitise(message.content, &mut text),
                 Err(e) => {
                     p5!(
-                        "public: from={:02x?} len={} but the frame no longer decodes ({:?})",
+                        "public: from={:02x?} ts={} len={} payload is not a private message ({:?})",
                         from,
+                        timestamp,
                         len,
                         e
                     );
@@ -830,14 +840,18 @@ fn node_on_frame(frame: &mut [u8], out: &mut [u8], role: LinkRole) -> Action {
             p5!("peer: {:02x?} said goodbye (frame type 0x03)", peer);
             Action::Nothing
         }
-        Event::Relay { ttl } => {
+        Event::Relay { ttl, len } => {
+            // `len` is the length in `frame`, which is the received length for a frame that
+            // arrived whole and the rebuilt length for one the node put back together — the
+            // last fragment of a set is shorter than the frame it was part of, so forwarding
+            // `received` bytes instead would truncate a relayed frame.
             p5!(
                 "relay: frame of {} bytes to forward, ttl now {} (arrived on the {} link)",
-                frame.len(),
+                len,
                 ttl,
                 role.as_str()
             );
-            Action::Relay
+            Action::Relay(len)
         }
         Event::Ignored => {
             // `Event::Ignored` is deliberately uninformative: a duplicate, a fragment whose
@@ -851,11 +865,12 @@ fn node_on_frame(frame: &mut [u8], out: &mut [u8], role: LinkRole) -> Action {
             Action::Nothing
         }
         Event::Unusable => {
-            // Module docs, "Known gaps": a completed fragment set leaves the node as
-            // `Unusable` (a node-layer gap), as does an encrypted frame with no session and an
-            // inner payload that failed to parse. Recorded, not worked around.
+            // What reaches here: a frame whose reassembled size does not fit the buffers this
+            // binary lends the node, an encrypted frame with no session for its sender, an
+            // inner payload that failed to parse, or a handshake that cannot be answered.
+            // Recorded, not worked around.
             p5!(
-                "unusable: frame dropped role={} (reassembled fragment set, no session for that sender, or an inner payload that failed to parse)",
+                "unusable: frame dropped role={} (rebuilt frame larger than FRAME_BUF/OUT_BUF, no session for that sender, or an inner payload that failed to parse)",
                 role.as_str()
             );
             Action::Nothing
@@ -1588,12 +1603,12 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                         } else {
                             p5!("rx: {} bytes from {:?} (peripheral link)", len, peer);
                             stats(|s| s.frames_in += 1);
-                            match node_on_frame(&mut frame[..len], &mut out, LinkRole::Peripheral) {
+                            match node_on_frame(&mut frame, len, &mut out, LinkRole::Peripheral) {
                                 Action::Reply(n) => {
                                     send_peripheral(&server, stack, mtu, &out[..n]).await;
                                 }
-                                Action::Relay => {
-                                    forward_or_park(LinkRole::Peripheral, &frame[..len]);
+                                Action::Relay(n) => {
+                                    forward_or_park(LinkRole::Peripheral, &frame[..n]);
                                 }
                                 Action::Nothing => {}
                             }
@@ -2007,12 +2022,12 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     } else {
                         p5!("rx: {} bytes notified by {:?} (central link)", len, peer);
                         stats(|s| s.frames_in += 1);
-                        match node_on_frame(&mut frame[..len], &mut out, LinkRole::Central) {
+                        match node_on_frame(&mut frame, len, &mut out, LinkRole::Central) {
                             Action::Reply(n) => {
                                 send_central(&client, handle, mtu, &out[..n]).await;
                             }
-                            Action::Relay => {
-                                forward_or_park(LinkRole::Central, &frame[..len]);
+                            Action::Relay(n) => {
+                                forward_or_park(LinkRole::Central, &frame[..n]);
                             }
                             Action::Nothing => {}
                         }

@@ -14,18 +14,27 @@
 //! | `0x11` encrypted | look up the session by sender, decrypt, parse the inner type |
 //! | `0x02` message, `0x03` leave, `0x20` fragment, other | mesh: deliver, relay or drop |
 //!
+//! A `0x20` fragment is the one case that gets two passes: the mesh layer rebuilds the frame
+//! into `out`, and [`Node::on_reassembled`] moves it into the receive buffer and sends it
+//! through this same router, so a fragmented announce, message or handshake is decrypted,
+//! verified, tabled and delivered by exactly the code an unfragmented one uses
+//! (`docs/STATUS.md` §4 decision 5).
+//!
 //! A handshake is symmetric: any node may start one, and a node answers one that arrives.
 //! Two slots (one outgoing, one incoming) are enough for the hardware this project has —
 //! one BLE link to one peer at a time (`docs/STATUS.md` §4, decision 0a).
 //!
-//! Buffers: every method writes into a slice the caller owns. The payload a public message
-//! delivers stays in the buffer that was passed to [`Node::on_frame`] (that is where the
-//! mesh left it); a decrypted inner body is copied into `out`, because it starts one byte
-//! past the inner type and moving it out of the frame's payload is the least surprising
-//! thing to hand a UI.
+//! Buffers: every method writes into a slice the caller owns. `buf` holds the frame that
+//! arrived, and `received` says how much of it that is — the rest is spare capacity, which is
+//! where a rebuilt frame goes, so that the frame never has to be decoded against bytes that
+//! belong to an earlier one (`AGENTS.md` §4). `out` holds what the node produces: a handshake
+//! reply, a decrypted inner body, or the payload of a public message, always as `out[..len]`.
+//! Moving a public message's payload into `out` (instead of leaving it in the frame) is what
+//! lets a caller read a reassembled message without knowing how long the rebuilt frame was.
 
 use bitchat_mesh::node::{self as mesh, Outcome};
 use bitchat_mesh::peer::Change;
+use bitchat_mesh::reassembly::Complete;
 use bitchat_noise::{HandshakeState, Role};
 use bitchat_proto::frame::{self, Flags, Frame};
 use bitchat_proto::inner::Inner;
@@ -54,15 +63,19 @@ pub enum Event {
     Peer { peer: [u8; PEER_ID_LEN], new: bool },
     /// A peer said goodbye.
     Left { peer: [u8; PEER_ID_LEN] },
-    /// A public message for us. The `len` bytes of payload are still in the buffer passed
-    /// to [`Node::on_frame`], after the frame header.
+    /// A public message for us. Its `len` payload bytes are `out[..len]`, the same place a
+    /// decrypted private body arrives — see the module docs.
     Public {
         from: [u8; PEER_ID_LEN],
         timestamp: u64,
         len: usize,
     },
-    /// A frame to forward. Its TTL has already been decremented in place.
-    Relay { ttl: u8 },
+    /// A frame to forward: `len` bytes at the start of the buffer passed to
+    /// [`Node::on_frame`], with its TTL already decremented in place. `len` is the received
+    /// length for a frame that arrived whole, and the rebuilt length for a frame this node put
+    /// back together from fragments — a transport that forwards fragments therefore gives its
+    /// outbound planning the whole rebuilt frame, not the last fragment of it.
+    Relay { ttl: u8, len: usize },
     /// We answered a handshake step: `len` bytes to send back to `peer`.
     /// `established` means this node now holds a session for it.
     Handshake {
@@ -242,8 +255,14 @@ impl Node {
 
     /// Handle one received frame.
     ///
+    /// `buf[..received]` is the frame as it arrived; `buf[received..]` is spare capacity the
+    /// node may use for a rebuilt frame, which is why the length is explicit: decoding a
+    /// short write against whatever the buffer held before is how a length from the wire gets
+    /// trusted, and `AGENTS.md` §4 forbids that.
+    ///
     /// `buf` is mutated only where the protocol allows it: a relayed frame's TTL is
-    /// decremented in place. Payloads that have to be moved are copied into `out`.
+    /// decremented in place, and a rebuilt frame replaces the fragments that carried it.
+    /// Payloads that have to be moved are copied into `out`.
     ///
     /// `ephemeral` is used only when a handshake step needs an ephemeral secret from this
     /// side (answering message 1). It is ignored otherwise, so a caller can pass a fresh one
@@ -251,32 +270,54 @@ impl Node {
     pub fn on_frame(
         &mut self,
         buf: &mut [u8],
+        received: usize,
         now_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
-        let kind = match frame::decode(buf) {
+        let frame = match buf.get(..received) {
+            Some(frame) => frame,
+            // A length past the buffer is the caller's error, not the peer's; either way it
+            // is not a frame.
+            None => return Event::Ignored,
+        };
+        let kind = match frame::decode(frame) {
             Ok(frame) => frame.kind,
             Err(_) => return Event::Ignored,
         };
 
         match kind {
-            mesh::TYPE_NOISE_HANDSHAKE => self.on_handshake(buf, ephemeral, out),
-            mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(buf, out),
-            _ => self.on_mesh_frame(buf, now_ms, out),
+            mesh::TYPE_NOISE_HANDSHAKE => self.on_handshake(&mut buf[..received], ephemeral, out),
+            mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
+            _ => self.on_mesh_frame(buf, received, now_ms, ephemeral, out),
         }
     }
 
     /// Everything the mesh layer decides.
-    fn on_mesh_frame(&mut self, buf: &mut [u8], now_ms: u64, out: &mut [u8]) -> Event {
-        match self.mesh.on_frame(buf, now_ms, out) {
+    ///
+    /// `buf` is the caller's whole receive buffer and `received` the length of the frame in
+    /// it, not a slice, because a completed fragment set has to be moved into that buffer
+    /// before it can be routed again (see [`Node::on_reassembled`]).
+    fn on_mesh_frame(
+        &mut self,
+        buf: &mut [u8],
+        received: usize,
+        now_ms: u64,
+        ephemeral: [u8; 32],
+        out: &mut [u8],
+    ) -> Event {
+        let frame = match buf.get_mut(..received) {
+            Some(frame) => frame,
+            None => return Event::Ignored,
+        };
+        match self.mesh.on_frame(frame, now_ms, out) {
             Outcome::Ignored(_) => Event::Ignored,
             Outcome::Peer { from, change, .. } => Event::Peer {
                 peer: from,
                 new: matches!(change, Change::New),
             },
             Outcome::Left { from, relay } => match relay {
-                Some(ttl) => Event::Relay { ttl },
+                Some(ttl) => Event::Relay { ttl, len: received },
                 None => Event::Left { peer: from },
             },
             // A public message is both delivered and flooded; the relay is the caller's to
@@ -286,16 +327,77 @@ impl Node {
                 timestamp,
                 len,
                 ..
-            } => Event::Public {
-                from: sender,
-                timestamp,
-                len,
-            },
-            Outcome::Relay { ttl } => Event::Relay { ttl },
-            // The rebuilt frame is in `out`; feeding it back in is the caller's loop.
-            Outcome::Reassembled(_) => Event::Unusable,
+            } => {
+                // The mesh leaves the payload in the frame it read; move it to `out` so that
+                // every delivered body this crate reports lives in the same place and the
+                // caller never has to re-decode a frame whose length it may not know (a
+                // rebuilt one is longer than the fragments that carried it).
+                let payload = match buf
+                    .get(..received)
+                    .and_then(|frame| frame::decode(frame).ok())
+                {
+                    Some(frame) => frame.payload,
+                    None => return Event::Unusable,
+                };
+                if payload.len() != len || out.len() < len {
+                    return Event::Unusable;
+                }
+                out[..len].copy_from_slice(&payload[..len]);
+                Event::Public {
+                    from: sender,
+                    timestamp,
+                    len,
+                }
+            }
+            Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
+            Outcome::Reassembled(complete) => {
+                self.on_reassembled(buf, complete, now_ms, ephemeral, out)
+            }
+            // Unreachable through this router: a `0x11` frame goes to `on_encrypted` above, so
+            // the mesh layer only sees one when it rebuilds a ciphertext frame from fragments,
+            // and the rebuilt frame is routed from the top for exactly that reason. Kept as
+            // `Unusable` rather than a wildcard so a future frame type cannot vanish silently.
             Outcome::Encrypted { .. } => Event::Unusable,
         }
+    }
+
+    /// A fragment set completed: put the rebuilt frame through the path a directly received
+    /// frame takes.
+    ///
+    /// The mesh layer rebuilt it into `out`, and the router needs the frame and the scratch
+    /// buffer to be different buffers, so the frame moves into `buf[..len]` (the capacity the
+    /// caller left beyond `received`) and the router runs again from the top: same dedup
+    /// entry, same signature check, same peer table, same decryption, same TTL. Two
+    /// properties keep that from being a loop or a double count:
+    ///
+    /// * the rebuilt frame is now itself a received frame, so it earns *its own* dedup key —
+    ///   a second completion of the same set, or the same frame arriving whole, is a
+    ///   `Ignored::Duplicate` and is neither delivered nor relayed twice;
+    /// * the mesh layer refuses a rebuilt frame that is a fragment, so this method cannot
+    ///   recurse: exactly one level of reassembly exists, and the stack cost of re-entry is
+    ///   one extra router frame — the 4 KB of signing preimages belongs to the mesh call that
+    ///   has already returned.
+    ///
+    /// What it deliberately does *not* do: retable the peer, verify, decrement or relay
+    /// anything itself. All of that happens once, in the code above, on a frame that is now
+    /// indistinguishable from one that arrived in a single write.
+    fn on_reassembled(
+        &mut self,
+        buf: &mut [u8],
+        complete: Complete,
+        now_ms: u64,
+        ephemeral: [u8; 32],
+        out: &mut [u8],
+    ) -> Event {
+        let len = complete.len;
+        // Both buffers, because the frame is in one and has to fit in the other. A peer
+        // cannot make this node grow: the reassembler's ceiling is already static, and a
+        // rebuilt frame larger than what the caller lent is refused, not allocated around.
+        if len > buf.len() || len > out.len() {
+            return Event::Unusable;
+        }
+        buf[..len].copy_from_slice(&out[..len]);
+        self.on_frame(buf, len, now_ms, ephemeral, out)
     }
 
     /// One XX step.

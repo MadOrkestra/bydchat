@@ -8,9 +8,16 @@
 //! What is proven: XX completes in three messages, both sides derive a session, an inner
 //! private message round-trips, a tampered ciphertext is refused without desynchronising the
 //! session, and a message with no session is refused rather than mishandled.
+//!
+//! The last group is fragmentation (`docs/STATUS.md` §4 decision 5): a peer that splits an
+//! announce, a private message or a frame addressed to somebody else gets exactly the event an
+//! unfragmented frame produces, once — with its signature checked, its TTL decremented once and
+//! its dedup entry shared with the whole-frame path.
 
+use bitchat_mesh::node::TYPE_FRAGMENT;
 use bitchat_node::{Event, Identity, Node};
-use bitchat_proto::inner;
+use bitchat_proto::frame::{self, Flags, Frame};
+use bitchat_proto::{fragment, inner};
 
 fn node(seed: u8, nickname: &str) -> Node {
     // Two distinct secrets per node: X25519 static and the Ed25519 seed.
@@ -18,12 +25,21 @@ fn node(seed: u8, nickname: &str) -> Node {
 }
 
 /// Feed `frame` into `node` and return its event plus whatever it wrote to `out`.
+///
+/// The buffer is 576 bytes and `received` says how much of it the write filled, which is what
+/// the transport does: the characteristic is 512 bytes, a write is shorter, and the spare
+/// capacity is where the node puts a frame it reassembles. Sizing the buffer to the frame
+/// instead would make every reassembly fail (see
+/// [`a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused`]).
 fn deliver(node: &mut Node, frame: &[u8], ephemeral: u8, out: &mut [u8]) -> (Event, Vec<u8>) {
-    let mut buf = frame.to_vec();
-    let event = node.on_frame(&mut buf, 0, [ephemeral; 32], out);
+    let mut buf = [0u8; 576];
+    buf[..frame.len()].copy_from_slice(frame);
+    let received = frame.len();
+    let event = node.on_frame(&mut buf, received, 0, [ephemeral; 32], out);
     let len = match event {
         Event::Handshake { len, .. } => len,
         Event::Private { len, .. } => len,
+        Event::Public { len, .. } => len,
         _ => 0,
     };
     (event, out[..len].to_vec())
@@ -246,8 +262,9 @@ fn a_private_message_without_a_session_is_refused_not_misread() {
         frame::encode(&f, &mut frame).unwrap()
     };
     let mut buf = frame[..frame_bytes].to_vec();
+    let received = buf.len();
     assert_eq!(
-        bob.on_frame(&mut buf, 0, [0u8; 32], &mut [0u8; 256]),
+        bob.on_frame(&mut buf, received, 0, [0u8; 32], &mut [0u8; 256]),
         Event::Unusable
     );
 }
@@ -276,4 +293,291 @@ fn an_announce_from_one_node_reaches_the_other() {
         other => panic!("expected a peer, got {other:?}"),
     }
     assert_eq!(bob.stats().verified, 1, "and its signature verified");
+}
+
+// ---------------------------------------------------------------------------
+// Fragmentation, end to end
+//
+// A real peer fragments anything longer than its link allows (`docs/research/03` §3.5, §7
+// point 10), so a node that only understands whole frames is deaf to exactly the traffic that
+// carries a full-size private message.
+// ---------------------------------------------------------------------------
+
+/// Split `frame` into fragments of at most `chunk` bytes and wrap each in a `0x20` frame:
+/// `fragment_id(8) index(2) total(2) original_type(1) chunk` inside a frame of type
+/// `TYPE_FRAGMENT`. This is the shape a peer sends, so the test exercises the real decoder.
+fn fragmented(frame: &[u8], chunk: usize, id: [u8; fragment::FRAGMENT_ID_LEN]) -> Vec<Vec<u8>> {
+    let original = frame::decode(frame)
+        .expect("the frame to fragment decodes")
+        .kind;
+    let mut pieces = Vec::new();
+    fragment::split(frame, chunk, |index, total, piece| {
+        let mut payload = [0u8; fragment::FRAGMENT_HEADER_LEN + 64];
+        let len = fragment::write(&mut payload, &id, index, total, original, piece)?;
+        let wire = Frame {
+            version: 1,
+            kind: TYPE_FRAGMENT,
+            ttl: 7,
+            timestamp: 1_000 + index as u64,
+            flags: 0,
+            sender: &[0x11u8; 8],
+            recipient: None,
+            route: None,
+            payload: &payload[..len],
+            signature: None,
+            consumed: 0,
+        };
+        let mut buf = [0u8; 128];
+        let n = frame::encode(&wire, &mut buf).map_err(|_| fragment::Error::BufferTooSmall)?;
+        pieces.push(buf[..n].to_vec());
+        Ok(())
+    })
+    .expect("the frame splits");
+    pieces
+}
+
+/// Hand each fragment frame to `node` in order and return the last event plus what it wrote to
+/// `out` — the last fragment is the one that can complete the set.
+fn deliver_fragments(node: &mut Node, pieces: &[Vec<u8>], ephemeral: u8) -> (Event, Vec<u8>) {
+    let mut last = (Event::Ignored, Vec::new());
+    for piece in pieces {
+        last = deliver(node, piece, ephemeral, &mut [0u8; 576]);
+    }
+    last
+}
+
+/// (a) A fragmented announce is understood exactly once, and the event is the one a whole
+/// announce produces — including the peer id, which is derived from the announce's own keys.
+#[test]
+fn a_fragmented_announce_is_tabled_exactly_once() {
+    let mut alice = node(0x61, "alice");
+    let alice_id = alice.peer_id();
+    let mut buf = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut buf)
+        .expect("announce");
+    let whole = buf[..n].to_vec();
+
+    let pieces = fragmented(&whole, 64, [0xA1; 8]);
+    assert_eq!(pieces.len(), 3, "an announce at 64 bytes per fragment");
+
+    let mut bob = node(0x62, "bob");
+    // Nothing is delivered until the set is whole.
+    for piece in &pieces[..2] {
+        assert_eq!(
+            deliver(&mut bob, piece, 0xB2, &mut [0u8; 576]).0,
+            Event::Ignored
+        );
+    }
+    assert_eq!(
+        bob.stats().announcements,
+        0,
+        "a fragment is not an announce"
+    );
+    assert_eq!(bob.stats().verified, 0);
+
+    let (event, _) = deliver(&mut bob, &pieces[2], 0xB2, &mut [0u8; 576]);
+    assert_eq!(
+        event,
+        Event::Peer {
+            peer: alice_id,
+            new: true
+        },
+        "the rebuilt announce tables alice, exactly like a whole one"
+    );
+    assert_eq!(bob.stats().announcements, 1);
+    assert_eq!(bob.stats().verified, 1, "and its signature was checked");
+    assert_eq!(bob.stats().reassembled, 1);
+
+    // A peer that resends the whole set under a fresh fragment id gets one message, not two:
+    // the rebuilt frame carries the same dedup key as the announce it is.
+    let retry = fragmented(&whole, 64, [0xA2; 8]);
+    let (event, _) = deliver_fragments(&mut bob, &retry, 0xB2);
+    assert_eq!(event, Event::Ignored, "a retry is a duplicate, not a peer");
+    assert_eq!(bob.stats().reassembled, 2, "the set was rebuilt again");
+    assert_eq!(
+        bob.stats().announcements,
+        1,
+        "and delivered nothing: dedup saw the frame, not the fragments"
+    );
+
+    // The same announce arriving whole afterwards is that same message too.
+    let (event, _) = deliver(&mut bob, &whole, 0xB2, &mut [0u8; 576]);
+    assert_eq!(event, Event::Ignored);
+    assert_eq!(bob.stats().announcements, 1);
+}
+
+/// (a) A fragmented private message is decrypted and delivered: the reason reassembly has to
+/// feed the same path, since `0x11` frames are exactly the ones big enough to be fragmented.
+#[test]
+fn a_fragmented_private_message_is_delivered() {
+    let mut alice = node(0x71, "alice");
+    let mut bob = node(0x72, "bob");
+    let alice_id = alice.peer_id();
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    // A body that cannot fit one 248-byte ATT write, which is what the phone would fragment.
+    let body = [b'x'; 400];
+    let mut buf = [0u8; 1024];
+    let n = alice
+        .send_private(&bob_id, inner::TYPE_PRIVATE_MESSAGE, &body, 7, &mut buf)
+        .expect("sealed");
+    let whole = buf[..n].to_vec();
+
+    let pieces = fragmented(&whole, 64, [0xB1; 8]);
+    assert!(pieces.len() > 1, "the frame has to need fragmenting");
+
+    let (event, out) = deliver_fragments(&mut bob, &pieces, 0xB2);
+    assert_eq!(
+        event,
+        Event::Private {
+            from: alice_id,
+            kind: inner::TYPE_PRIVATE_MESSAGE,
+            len: body.len()
+        },
+        "a reassembled ciphertext frame is decrypted by the same code as a whole one"
+    );
+    assert_eq!(
+        &out[..body.len()],
+        &body[..],
+        "and the body is the body, in out[..len]"
+    );
+}
+
+/// (b) Fragments are unsigned, so the signature on the rebuilt frame is the only thing between a
+/// peer and a forged announce: it is checked, the peer is not tabled, and nothing is forwarded.
+#[test]
+fn a_forged_reassembled_announce_is_dropped_and_not_relayed() {
+    let mut alice = node(0x81, "alice");
+    let mut buf = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut buf)
+        .expect("announce");
+    // Flip one byte of the announcement's nickname TLV, after alice signed it.
+    let mut forged = buf[..n].to_vec();
+    forged[22] ^= 0x01;
+
+    let mut bob = node(0x82, "bob");
+    let pieces = fragmented(&forged, 64, [0xC1; 8]);
+    let (event, _) = deliver_fragments(&mut bob, &pieces, 0xB2);
+    assert_eq!(event, Event::Ignored, "a forgery is not a peer");
+    assert_eq!(bob.stats().bad_signatures, 1);
+    assert_eq!(bob.stats().verified, 0);
+    assert_eq!(bob.stats().relayed, 0, "and it is not forwarded");
+
+    // Nothing was tabled: alice's own signed announce is still news.
+    let (event, _) = deliver(&mut bob, &buf[..n], 0xB2, &mut [0u8; 576]);
+    assert_eq!(
+        event,
+        Event::Peer {
+            peer: alice.peer_id(),
+            new: true
+        },
+        "the forged announce left no entry behind"
+    );
+}
+
+/// A rebuilt frame addressed to somebody else is forwarded exactly once, and what the transport
+/// is told to send is the rebuilt frame — not the last fragment of it, which is what `received`
+/// would have been.
+#[test]
+fn a_reassembled_frame_for_someone_else_is_relayed_once() {
+    let sender = [0x11u8; 8];
+    let recipient = [0x33u8; 8];
+    let payload = [0x42u8; 100];
+    let wire = Frame {
+        version: 1,
+        kind: bitchat_mesh::node::TYPE_MESSAGE,
+        ttl: 4,
+        timestamp: 1_500,
+        flags: Flags::HAS_RECIPIENT,
+        sender: &sender,
+        recipient: Some(&recipient),
+        route: None,
+        payload: &payload,
+        signature: None,
+        consumed: 0,
+    };
+    let mut buf = [0u8; 256];
+    let n = frame::encode(&wire, &mut buf).expect("message frame");
+    let whole = buf[..n].to_vec();
+
+    let pieces = fragmented(&whole, 64, [0xD1; 8]);
+    assert!(pieces.len() > 1);
+    let rebuilt_len = whole.len();
+
+    let mut bob = node(0x92, "bob");
+    let (event, _) = deliver_fragments(&mut bob, &pieces, 0xB2);
+    assert_eq!(
+        event,
+        Event::Relay {
+            ttl: 3,
+            len: rebuilt_len
+        },
+        "three fragments cross one hop, and the length is the rebuilt frame's"
+    );
+    assert_eq!(bob.stats().relayed, 1);
+
+    // The same message again in a fresh set: reassembled, recognised as a duplicate, and not
+    // forwarded a second time — which is what keeps a flood from becoming a storm.
+    let retry = fragmented(&whole, 64, [0xD2; 8]);
+    let (event, _) = deliver_fragments(&mut bob, &retry, 0xB2);
+    assert_eq!(event, Event::Ignored);
+    assert_eq!(bob.stats().relayed, 1, "one relay for one message");
+}
+
+/// A set whose rebuilt frame does not fit the buffers the transport lends the node is refused
+/// rather than truncated, and the refusal is a typed `Event`, not a panic.
+///
+/// Two ceilings exist and both are static: the reassembler's scratch (`out`) and the receive
+/// buffer the rebuilt frame is moved into. A peer cannot talk this node past either.
+#[test]
+fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
+    let mut alice = node(0xA1, "alice");
+    let mut bob = node(0xA2, "bob");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    // 500 bytes of body: the sealed frame is bigger than either buffer below.
+    let mut buf = [0u8; 1024];
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            &[b'y'; 500],
+            7,
+            &mut buf,
+        )
+        .expect("sealed");
+    let whole = buf[..n].to_vec();
+
+    // 1. The scratch buffer cannot hold the rebuilt frame, so the reassembler refuses the set
+    //    and releases its slot.
+    let pieces = fragmented(&whole, 64, [0xE1; 8]);
+    let mut last = Event::Ignored;
+    for piece in &pieces {
+        let mut buf = [0u8; 576];
+        buf[..piece.len()].copy_from_slice(piece);
+        last = bob.on_frame(&mut buf, piece.len(), 0, [0xB2; 32], &mut [0u8; 16]);
+    }
+    assert_eq!(last, Event::Ignored, "neither truncated nor delivered");
+
+    // 2. The scratch is big enough, but the receive buffer is not, so the node refuses to place
+    //    the rebuilt frame at all.
+    let pieces = fragmented(&whole, 64, [0xE2; 8]);
+    let mut last = Event::Ignored;
+    for piece in &pieces {
+        let mut buf = piece.clone();
+        let received = buf.len();
+        last = bob.on_frame(&mut buf, received, 0, [0xB2; 32], &mut [0u8; 576]);
+    }
+    assert_eq!(
+        last,
+        Event::Unusable,
+        "no truncation, no panic, no delivery"
+    );
+    assert_eq!(bob.stats().encrypted, 0, "and nothing was decrypted");
 }

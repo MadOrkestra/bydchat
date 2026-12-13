@@ -54,12 +54,14 @@ be made to allocate.
 ## Tests
 
 `cargo +stable test -p bitchat-mesh --target <host>` (what `./dev.sh test` and CI run).
-**36 host tests** as of 2026-12-13, counted from the `test result:` line of that run:
-5 dedup, 16 node, 8 peer, 7 reassembly. They gate the golden 150-byte frame reassembling
+**45 host tests** as of 2026-12-13, counted from the `test result:` line of that run:
+5 dedup, 21 node, 8 peer, 11 reassembly. They gate the golden 150-byte frame reassembling
 byte-identically from upstream's three fragment payloads (out of order, with a resend in the
-middle), a fragmented announce taking the same path as a whole one, the announce whose
-sender is not its own key being refused, TTL 1 stopping a frame, and the bounds
-(`TooLarge`, `Busy`, eviction, expiry).
+middle), a rebuilt frame producing the same `Outcome` a whole one does — exactly once, with
+its signature checked and its TTL decremented once — a rebuilt frame that is itself a
+fragment being refused, the announce whose sender is not its own key being refused, TTL 1
+stopping a frame, and the bounds (`TooLarge`, `Busy`, eviction, expiry, a chunk or an index
+beyond the buffer).
 
 ## The shape of `node`
 

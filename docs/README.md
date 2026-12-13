@@ -62,8 +62,8 @@ describes the crate instead.
 | [`firmware/`](../firmware/README.md) | binary crate with one binary per phase: `main` (P0 skeleton), `probe` (P0.5), `p1` (display), `p2` (touch), `p4` (on-target codec self-test), `p3` (BLE dual-role spike: written, built by default, never run on a board) |
 | [`crates/cyd-board`](../crates/cyd-board/) | board support: the confirmed pin map as constants, `geom` (clipping, pixel packing), `font` (5×7, const-evaluated), `display` and `xpt2046` behind the `hardware` feature, `touch` (rail filter, median, calibration anchored to the tapped pixels). 23 host tests cover the pure parts |
 | [`crates/bitchat-proto`](../crates/bitchat-proto/README.md) | `no_std` wire format: `frame`, `padding`, `tlv`, `peer_id`, `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing`, `ed25519`, `selftest`; 80 host tests including the upstream conformance gate |
-| [`crates/bitchat-node`](../crates/bitchat-node/README.md) | the glue: `identity`, `session`, `node` — handshake driving, session table, frame routing; 8 host tests including two nodes chatting on the host |
-| [`crates/bitchat-mesh`](../crates/bitchat-mesh/README.md) | `no_std`, allocator-free mesh behaviour: `dedup`, `reassembly`, `peer`, `node` (signature enforcement); 36 host tests |
+| [`crates/bitchat-node`](../crates/bitchat-node/README.md) | the glue: `identity`, `session`, `node` — handshake driving, session table, frame routing, rebuilt fragment sets routed like whole frames; 20 host tests including two nodes chatting on the host |
+| [`crates/bitchat-mesh`](../crates/bitchat-mesh/README.md) | `no_std`, allocator-free mesh behaviour: `dedup`, `reassembly`, `peer`, `node` (signature enforcement); 45 host tests |
 | [`crates/bitchat-noise`](../crates/bitchat-noise/README.md) | `no_std` Noise `XX_25519_ChaChaPoly_SHA256` handshake and transport; 17 host tests, including the cacophony and snow transcripts byte for byte |
 
 The workspace root `Cargo.toml` lists those five members and defaults to `firmware`;

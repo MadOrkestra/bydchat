@@ -12,11 +12,17 @@
 //!   carries ([`crate::peer`]);
 //! * **message (0x02)** is delivered when it is for us and relayed otherwise, which is what
 //!   "no recipient field means public" implies;
-//! * **fragment (0x20)** never reaches the app: it is reassembled, and the caller re-enters
-//!   `on_frame` with the rebuilt frame, so a fragmented announce and an unfragmented one take
-//!   exactly the same path;
+//! * **fragment (0x20)** never reaches the app: it is reassembled into `out` and handed back
+//!   as [`Outcome::Reassembled`], and the caller re-enters `on_frame` with those bytes, so a
+//!   fragmented announce and an unfragmented one take exactly the same path — same dedup
+//!   entry, same signature check, same peer table, same relay decision. Only one level can
+//!   exist: a rebuilt frame that is itself a fragment is refused (upstream never fragments a
+//!   fragment, `docs/research/03` §3.5), which is what keeps re-entry bounded.
 //! * **TTL** is decremented on relay and the frame is not relayed at 1, which is the one thing
-//!   the signature deliberately excludes so that this is allowed to happen.
+//!   the signature deliberately excludes so that this is allowed to happen. A rebuilt frame
+//!   carries the TTL the sender put inside it, so it too loses exactly one hop per relay: the
+//!   fragment envelopes carry their own TTLs, and those govern the fragments, not the frame
+//!   they spell out. Nothing is decremented per fragment.
 //! * **signatures** are checked, not assumed: an announce is verified against the signing key
 //!   it carries (the announce is its own trust root), and a signed frame from a peer we know
 //!   is verified against that peer's key. A frame whose signature does not verify is dropped
@@ -65,6 +71,9 @@ pub enum Ignored {
     TtlExpired,
     /// A fragment that completed nothing, or a set that could not be accepted.
     FragmentPending,
+    /// A fragment set that was refused: an impossible index or total, a chunk that would
+    /// overrun the reassembly buffer, no free slot, or a rebuilt frame that is itself a
+    /// fragment (`docs/research/03` §3.5 — one level of reassembly, never two).
     FragmentRejected,
 }
 
@@ -100,7 +109,11 @@ pub enum Outcome {
         kind: u8,
         len: usize,
     },
-    /// A fragment set completed; the rebuilt frame is in `out` and should be fed back in.
+    /// A fragment set completed; the rebuilt frame is `out[..complete.len]` and should be fed
+    /// back in with `on_frame`. Feeding it back is what makes a fragmented announce, message
+    /// or leave indistinguishable from a whole one: it earns its own dedup entry (so a second
+    /// completion of the same set, or the same frame arriving whole, is a duplicate), its
+    /// signature is verified, and its TTL decides the relay.
     Reassembled(Complete),
     /// Forward this frame to the other links. Its TTL has already been decremented in place.
     Relay { ttl: u8 },
@@ -209,6 +222,15 @@ impl Node {
             self.stats.fragments = self.stats.fragments.saturating_add(1);
             return match self.reassembler.accept(frame.payload, now_ms, out) {
                 Ok(Some(complete)) => {
+                    // "Never fragment a fragment" (`docs/research/03` §3.5). A rebuilt frame
+                    // that is itself a fragment frame would send the caller straight back into
+                    // this branch, and a peer could nest that as deep as the fragment budget
+                    // allows — each level costing the caller's stack, which this node has
+                    // already spent 4 KB of on signing preimages. One level is all that is
+                    // legitimate, so one level is all that is handed back.
+                    if rebuilt_is_fragment(out, complete.len) {
+                        return Outcome::Ignored(Ignored::FragmentRejected);
+                    }
                     self.stats.reassembled = self.stats.reassembled.saturating_add(1);
                     Outcome::Reassembled(complete)
                 }
@@ -377,6 +399,19 @@ impl Node {
     }
 }
 
+/// Whether the frame that a fragment set rebuilt is itself a fragment frame.
+///
+/// The fragment header's `original_type` is only what the sender claimed, so this reads the
+/// rebuilt frame's own header instead: that byte is what the next [`Node::on_frame`] call will
+/// branch on. A frame that does not decode is not refused here — the re-entry reports
+/// [`Ignored::Malformed`] for it, which is the same answer a whole frame would get.
+fn rebuilt_is_fragment(rebuilt: &[u8], len: usize) -> bool {
+    rebuilt
+        .get(..len)
+        .and_then(|frame| frame::decode(frame).ok())
+        .is_some_and(|frame| frame.kind == TYPE_FRAGMENT)
+}
+
 /// The scratch buffers a signed build needs.
 ///
 /// Two, not one: the announce TLVs and the signing preimage are both built here, and the
@@ -487,6 +522,7 @@ pub fn build_announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitchat_proto::fragment;
     use bitchat_proto::frame::Flags;
     use bitchat_proto::tlv::Announce;
 
@@ -809,6 +845,338 @@ mod tests {
             other => panic!("expected a new peer, got {other:?}"),
         }
         assert_eq!(node.peers.len(), 1);
+    }
+
+    // --- reassembly re-entry -------------------------------------------------
+    //
+    // A fragment set is only half the story: the rebuilt frame has to take the path a whole
+    // frame takes. These four tests pin that, including the two properties that stop it from
+    // being a loop or a second delivery: the rebuilt frame's own dedup key, and the refusal to
+    // rebuild a fragment.
+
+    /// Wrap one fragment payload in a `0x20` frame, as a peer would, and hand it over.
+    fn feed_fragment(node: &mut Node, payload: &[u8], timestamp: u64, out: &mut [u8]) -> Outcome {
+        let sender = [0x11u8; 8];
+        let wire = Frame {
+            version: 1,
+            kind: TYPE_FRAGMENT,
+            ttl: 7,
+            timestamp,
+            flags: 0,
+            sender: &sender,
+            recipient: None,
+            route: None,
+            payload,
+            signature: None,
+            consumed: 0,
+        };
+        let mut buf = [0u8; 128];
+        let n = frame::encode(&wire, &mut buf).expect("fragment frame");
+        node.on_frame(&mut buf[..n], timestamp, out)
+    }
+
+    /// Split `frame` into 64-byte fragments, feed all of them, and return the last outcome
+    /// together with a copy of the rebuilt frame — i.e. the bytes the caller re-enters with.
+    fn reassemble(
+        node: &mut Node,
+        frame: &[u8],
+        id: [u8; fragment::FRAGMENT_ID_LEN],
+    ) -> (Outcome, std::vec::Vec<u8>) {
+        let mut pieces = [[0u8; fragment::FRAGMENT_HEADER_LEN + 64]; 8];
+        let mut lens = [0usize; 8];
+        let original = frame::decode(frame)
+            .expect("the frame to fragment decodes")
+            .kind;
+        let total = fragment::split(frame, 64, |index, total, chunk| {
+            let len = fragment::write(
+                &mut pieces[index as usize],
+                &id,
+                index,
+                total,
+                original,
+                chunk,
+            )?;
+            lens[index as usize] = len;
+            Ok(())
+        })
+        .expect("the frame splits");
+        let mut out = [0u8; 512];
+        let mut last = Outcome::Ignored(Ignored::FragmentPending);
+        for i in 0..total {
+            last = feed_fragment(node, &pieces[i][..lens[i]], 1000 + i as u64, &mut out);
+        }
+        let len = match last {
+            Outcome::Reassembled(complete) => complete.len,
+            _ => 0,
+        };
+        (last, out[..len].to_vec())
+    }
+
+    /// The same frame, whole and in fragments, must end in the same outcome — the fragmentation
+    /// is the transport's business, not the application's. "Exactly once" is the dedup layer's
+    /// answer: the rebuilt frame is keyed like any other, so a re-delivered set is a duplicate.
+    #[test]
+    fn a_rebuilt_frame_produces_the_same_outcome_as_a_whole_one_exactly_once() {
+        let mut buf = [0u8; 256];
+        let n = build(&keys(), b"alice", 1000, 7, &mut buf);
+        // `on_frame` decrements the TTL of a frame in the caller's buffer, so both paths start
+        // from their own copy of the same bytes.
+        let whole = buf[..n].to_vec();
+        let mut scratch = [0u8; 128];
+
+        let mut fragmented = node();
+        let (completion, rebuilt) = reassemble(&mut fragmented, &whole, [0xA1; 8]);
+        assert!(
+            matches!(completion, Outcome::Reassembled(_)),
+            "the set completes, got {completion:?}"
+        );
+        assert_eq!(
+            &rebuilt[..],
+            &whole[..],
+            "the rebuilt frame is the frame that was fragmented"
+        );
+
+        let mut whole_node = node();
+        let mut whole = whole;
+        let whole_outcome = whole_node.on_frame(&mut whole, 1000, &mut scratch);
+        assert!(
+            matches!(
+                whole_outcome,
+                Outcome::Peer {
+                    change: Change::New,
+                    relay: Some(6),
+                    ..
+                }
+            ),
+            "the whole announce tables the peer and relays at ttl 6, got {whole_outcome:?}"
+        );
+        assert_eq!(
+            fragmented.stats().announcements,
+            0,
+            "a fragment set is not an announce until it is rebuilt and re-entered"
+        );
+
+        // The caller's re-entry: same path, same outcome — the peer is tabled, verified and
+        // given the same relay TTL a whole announce would get.
+        let mut rebuilt = rebuilt;
+        let outcome = fragmented.on_frame(&mut rebuilt, 1000, &mut scratch);
+        assert_eq!(outcome, whole_outcome);
+        assert_eq!(fragmented.peers.len(), 1);
+        assert_eq!(fragmented.stats().announcements, 1);
+        assert_eq!(fragmented.stats().verified, 1);
+        assert_eq!(fragmented.stats().relayed, whole_node.stats().relayed);
+
+        // Feed the rebuilt frame again, and the frame whole: both are the same message, so the
+        // dedup entry the re-entry created catches them. No second delivery, no second relay.
+        let relayed = fragmented.stats().relayed;
+        assert_eq!(
+            fragmented.on_frame(&mut rebuilt, 2000, &mut scratch),
+            Outcome::Ignored(Ignored::Duplicate)
+        );
+        let mut copy = whole.clone();
+        assert_eq!(
+            fragmented.on_frame(&mut copy, 3000, &mut scratch),
+            Outcome::Ignored(Ignored::Duplicate),
+            "the same frame whole and in fragments is one message"
+        );
+        assert_eq!(fragmented.stats().announcements, 1);
+        assert_eq!(fragmented.stats().relayed, relayed);
+    }
+
+    /// Fragments are unsigned, so the rebuilt frame is the first thing a signature can be
+    /// checked on — and it is checked, with the same answer a whole forgery gets: dropped, not
+    /// forwarded.
+    #[test]
+    fn a_forged_announce_in_fragments_is_dropped_and_not_relayed() {
+        let mut forged = [0u8; 256];
+        let n = build(&keys(), b"alice", 1000, 7, &mut forged);
+        // One byte inside the nickname TLV: the signature covers it.
+        forged[22] ^= 0x01;
+
+        let mut node = node();
+        let (completion, rebuilt) = reassemble(&mut node, &forged[..n], [0xB1; 8]);
+        assert!(
+            matches!(completion, Outcome::Reassembled(_)),
+            "the fragment set itself is intact and unsigned, got {completion:?}"
+        );
+
+        let mut rebuilt = rebuilt;
+        let mut scratch = [0u8; 128];
+        assert_eq!(
+            node.on_frame(&mut rebuilt, 1000, &mut scratch),
+            Outcome::Ignored(Ignored::BadSignature)
+        );
+        assert_eq!(node.stats().bad_signatures, 1);
+        assert_eq!(node.stats().verified, 0);
+        assert_eq!(node.stats().relayed, 0, "a forgery is not forwarded");
+        assert!(node.peers.is_empty(), "and it does not enter the table");
+        assert_eq!(
+            rebuilt[2], 7,
+            "the TTL of a dropped frame is left as its author sent it"
+        );
+    }
+
+    /// The hop count of a rebuilt frame is the TTL the sender put inside it: one decrement per
+    /// relay, not one per fragment. The fragments' own TTLs governed the fragments, which are
+    /// gone by now.
+    #[test]
+    fn a_rebuilt_frame_loses_exactly_one_hop() {
+        let sender = [0x11u8; 8];
+        let recipient = [0x22u8; 8];
+        let payload = [0x42u8; 100];
+        let wire = Frame {
+            version: 1,
+            kind: TYPE_MESSAGE,
+            ttl: 4,
+            timestamp: 2000,
+            flags: Flags::HAS_RECIPIENT,
+            sender: &sender,
+            recipient: Some(&recipient),
+            route: None,
+            payload: &payload,
+            signature: None,
+            consumed: 0,
+        };
+        let mut buf = [0u8; 256];
+        let n = frame::encode(&wire, &mut buf).expect("message frame");
+
+        let mut node = node();
+        let (completion, rebuilt) = reassemble(&mut node, &buf[..n], [0xC1; 8]);
+        let fragments = match completion {
+            Outcome::Reassembled(_) => 3,
+            other => panic!("expected a completed set, got {other:?}"),
+        };
+        assert_eq!(fragments, 3, "a 138-byte frame at 64 bytes per fragment");
+
+        let mut rebuilt = rebuilt;
+        let mut scratch = [0u8; 64];
+        assert_eq!(
+            node.on_frame(&mut rebuilt, 2000, &mut scratch),
+            Outcome::Relay { ttl: 3 },
+            "three fragments still cross one hop"
+        );
+        assert_eq!(
+            rebuilt[2], 3,
+            "the TTL is decremented in place for the caller"
+        );
+
+        // A retry of the same message in a fresh set reassembles again but is a duplicate, so
+        // it is neither delivered nor relayed a second time.
+        let (_, _) = reassemble(&mut node, &buf[..n], [0xC2; 8]);
+        assert_eq!(
+            node.stats().relayed,
+            1,
+            "one relay for one message, however often it is fragmented at us"
+        );
+    }
+
+    /// One level of reassembly, never two (`docs/research/03` §3.5, "never fragment a
+    /// fragment"): a set that rebuilds into a fragment frame is refused, which is what bounds
+    /// the caller's re-entry to a single pass.
+    #[test]
+    fn a_rebuilt_frame_that_is_itself_a_fragment_is_refused() {
+        // A real fragment frame, then fragmented again: the outer set rebuilds into `0x20`.
+        let mut inner = [0u8; 128];
+        let n = feed_shape(&mut inner);
+        assert_eq!(
+            frame::decode(&inner[..n]).map(|frame| frame.kind),
+            Ok(TYPE_FRAGMENT)
+        );
+
+        let mut node = node();
+        let (completion, _) = reassemble(&mut node, &inner[..n], [0xD1; 8]);
+        assert_eq!(
+            completion,
+            Outcome::Ignored(Ignored::FragmentRejected),
+            "a fragment of a fragment is not a frame this node puts together"
+        );
+        assert_eq!(node.stats().reassembled, 0);
+    }
+
+    /// A `0x20` frame with a real fragment payload in it, and its length.
+    fn feed_shape(buf: &mut [u8]) -> usize {
+        let mut payload = [0u8; 32];
+        let len = fragment::write(&mut payload, &[0x11; 8], 0, 1, TYPE_ANNOUNCE, &[0x22; 16])
+            .expect("fragment payload");
+        let wire = Frame {
+            version: 1,
+            kind: TYPE_FRAGMENT,
+            ttl: 5,
+            timestamp: 4000,
+            flags: 0,
+            sender: &[0x33u8; 8],
+            recipient: None,
+            route: None,
+            payload: &payload[..len],
+            signature: None,
+            consumed: 0,
+        };
+        frame::encode(&wire, buf).expect("fragment frame")
+    }
+
+    /// Missing, out-of-order and repeated fragments must not produce a delivery, and the one
+    /// that completes the set must. The mesh layer is the only place that can be asserted: a
+    /// half-assembled set never becomes an `Outcome` at all.
+    #[test]
+    fn a_set_with_a_hole_delivers_nothing_until_it_is_complete() {
+        let mut whole = [0u8; 256];
+        let n = build(&keys(), b"alice", 1000, 7, &mut whole);
+        let mut pieces = [[0u8; fragment::FRAGMENT_HEADER_LEN + 64]; 8];
+        let mut lens = [0usize; 8];
+        let total = fragment::split(&whole[..n], 64, |index, total, chunk| {
+            let len = fragment::write(
+                &mut pieces[index as usize],
+                &[0xE1; 8],
+                index,
+                total,
+                TYPE_ANNOUNCE,
+                chunk,
+            )?;
+            lens[index as usize] = len;
+            Ok(())
+        })
+        .expect("splits");
+        assert_eq!(total, 3);
+
+        let mut node = node();
+        let mut out = [0u8; 512];
+        // Index 0 and 2 with index 1 missing.
+        assert_eq!(
+            feed_fragment(&mut node, &pieces[0][..lens[0]], 1, &mut out),
+            Outcome::Ignored(Ignored::FragmentPending)
+        );
+        assert_eq!(
+            feed_fragment(&mut node, &pieces[2][..lens[2]], 2, &mut out),
+            Outcome::Ignored(Ignored::FragmentPending)
+        );
+        // A byte-for-byte repeat of index 0 is stopped by dedup before the reassembler sees
+        // it. A repeat that differs only in its timestamp gets past dedup and is caught by the
+        // reassembler instead (`Reassembler::duplicates`, covered next to the reassembler);
+        // either way the set keeps its place and delivers nothing early.
+        assert_eq!(
+            feed_fragment(&mut node, &pieces[0][..lens[0]], 1, &mut out),
+            Outcome::Ignored(Ignored::Duplicate)
+        );
+        assert_eq!(node.stats().duplicates, 1);
+        assert_eq!(
+            feed_fragment(&mut node, &pieces[0][..lens[0]], 3, &mut out),
+            Outcome::Ignored(Ignored::FragmentPending)
+        );
+        assert_eq!(
+            node.stats().duplicates,
+            1,
+            "a resend is not a second duplicate"
+        );
+        assert_eq!(node.peers.len(), 0, "nothing is tabled from a partial set");
+        assert_eq!(node.stats().announcements, 0);
+
+        // The hole filled late still completes, and in index order.
+        let completion = feed_fragment(&mut node, &pieces[1][..lens[1]], 4, &mut out);
+        let complete = match completion {
+            Outcome::Reassembled(complete) => complete,
+            other => panic!("expected the set to complete, got {other:?}"),
+        };
+        assert_eq!(&out[..complete.len], &whole[..n]);
     }
 
     // --- signatures ---------------------------------------------------------
