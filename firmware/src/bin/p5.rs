@@ -1040,10 +1040,10 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                     None => true,
                     Some(at) => boot_ms().saturating_sub(at) >= SYNC_ANSWER_PERIOD_MS,
                 });
-                if due && let Some(len) = announce_frame(out) {
+                if due && let Some(len) = announce_rsr_frame(out) {
                     SYNC_ANSWERED_AT.with(|last| *last = Some(boot_ms()));
                     p5!(
-                        "sync: peer asked for a sync (0x21), answering with our announce ({} bytes)",
+                        "sync: peer asked for a sync (0x21), answering with our announce as RSR ({} bytes, ttl=0, flag 0x10)",
                         len
                     );
                     return Action::Reply(len);
@@ -2388,6 +2388,23 @@ fn log_central_event(event: ConnectionEvent) {
 /// The signing preimage is a 2 KB scratch buffer and it is only touched here, so it lives in
 /// this function's frame instead of in a role task's future. `unwrap_or(0)` at the call sites
 /// turns a failure into "no announce", which the log then says out loud.
+/// Our announce as a sync *response*: `isRSR` set, `ttl = 0`, or a stock peer rejects it.
+fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
+    let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
+    let now_ms = wall_ms();
+    match node(|n| n.announce_rsr(now_ms, &mut preimage, out)) {
+        Some(Ok(len)) => Some(len),
+        Some(Err(e)) => {
+            p5!("sync: the RSR announce could not be built: {:?}", e);
+            None
+        }
+        None => {
+            p5!("sync: the node is not initialised");
+            None
+        }
+    }
+}
+
 fn announce_frame(out: &mut [u8]) -> Option<usize> {
     let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
     // The peer's time, not our uptime: `research/03` §7 point 9 has a stock peer drop stamps

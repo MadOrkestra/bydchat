@@ -185,6 +185,35 @@ impl Node {
         preimage: &mut [u8],
         out: &mut [u8],
     ) -> Result<usize, Error> {
+        self.announce_with(timestamp, DEFAULT_TTL, 0, preimage, out)
+    }
+
+    /// An announce as a *reply to a sync request*, which is a different frame on the wire.
+    ///
+    /// Upstream's `RequestSyncManager` only accepts a response that is marked `isRSR` (flag
+    /// `0x10`) and carries `ttl = 0`; an unsolicited or unmarked one is rejected
+    /// (`docs/REQUEST_SYNC_MANAGER.md`: "Unsolicited RSR packets are rejected"). Without this,
+    /// every answer we give a peer's `requestSync` is discarded and the peer simply asks again —
+    /// one `p5` run logged 26 of them. The signature is unaffected: the signing preimage clears
+    /// both `HAS_SIGNATURE` and `IS_RSR` (`bitchat_proto::signing::unsigned_frame`), which is
+    /// exactly why a relay may re-mark a frame without breaking it.
+    pub fn announce_rsr(
+        &mut self,
+        timestamp: u64,
+        preimage: &mut [u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.announce_with(timestamp, 0, Flags::IS_RSR, preimage, out)
+    }
+
+    fn announce_with(
+        &mut self,
+        timestamp: u64,
+        ttl: u8,
+        flags: u8,
+        preimage: &mut [u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
         let noise_public = self.identity.noise_public();
         let signing_public = self.identity.signing.public_key().as_bytes();
         let mut nickname = [0u8; MAX_NICKNAME];
@@ -200,9 +229,9 @@ impl Node {
         let unsigned = Frame {
             version: 1,
             kind: mesh::TYPE_ANNOUNCE,
-            ttl: DEFAULT_TTL,
+            ttl,
             timestamp,
-            flags: 0,
+            flags,
             sender: &id,
             recipient: None,
             route: None,
