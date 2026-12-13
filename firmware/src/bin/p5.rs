@@ -597,6 +597,10 @@ macro_rules! p5 {
 /// peer cannot bury the log in a single line.
 const TEXT_LOG: usize = 96;
 
+/// Payload bytes printed when the node refuses a frame. Sixteen is enough to recognise a type
+/// by its first field and short enough that a stream of them stays readable.
+const IGNORED_HEAD: usize = 16;
+
 /// Copy at most `out.len()` bytes of `bytes`, replacing everything outside printable ASCII
 /// with a dot, and return the length copied.
 ///
@@ -640,6 +644,12 @@ const fn yes_no(value: bool) -> &'static str {
 // ---------------------------------------------------------------------------
 
 static CLOCK: NonReentrantMutex<Clock> = NonReentrantMutex::new(Clock::new());
+
+/// When we last opened a Noise handshake (boot ms), so a peer that announces every few seconds
+/// does not get one every time. See the `Event::Peer` handler.
+static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(None);
+/// Minimum gap between handshake attempts to the same peer.
+const HANDSHAKE_RETRY_MS: u64 = 15_000;
 
 /// Boot-relative milliseconds, the only time this board can measure on its own.
 fn boot_ms() -> u64 {
@@ -829,6 +839,35 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 yes_no(new),
                 sessions
             );
+            // Start an XX with a peer we have just met, and only then: a session is what a
+            // private message needs, the handshake is symmetric by design (research/03 §7
+            // point 8), and waiting for the phone to begin one means nothing happens until its
+            // owner does something. The first `p5` run showed the other side never initiates,
+            // so the only session this board would ever get is one it opens itself.
+            // Retried until a session exists, at most every HANDSHAKE_RETRY: the first attempt
+            // can be lost if the peer has not subscribed to notifications yet (our announce and
+            // the handshake are notifications), and an announce alone is not a reason to flood.
+            let due = HANDSHAKE_RETRY.with(|last| match *last {
+                None => true,
+                Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
+            });
+            if sessions == 0 && (new || due) {
+                let mut ephemeral = [0u8; 32];
+                Rng::new().read(&mut ephemeral);
+                match node(|n| n.begin_handshake(&peer, ephemeral, out)) {
+                    Some(Ok(len)) => {
+                        HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
+                        p5!(
+                            "noise: starting XX with {:02x?} ({} bytes of message 1)",
+                            peer,
+                            len
+                        );
+                        return Action::Reply(len);
+                    }
+                    Some(Err(e)) => p5!("noise: could not start XX with {:02x?}: {:?}", peer, e),
+                    None => p5!("noise: the node is not initialised"),
+                }
+            }
             Action::Nothing
         }
         Event::Left { peer } => {
@@ -848,15 +887,36 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             );
             Action::Relay(len)
         }
-        Event::Ignored => {
-            // `Event::Ignored` is deliberately uninformative: a duplicate, a fragment whose
-            // set is still assembling, a malformed frame or an unknown type, with the reason
-            // kept in the crate's own counters. Logged anyway, because a silent drop is what
-            // makes a bring-up run unreadable.
-            p5!(
-                "frame: ignored by the node (duplicate, fragment pending, malformed or unknown type) role={}",
-                role.as_str()
-            );
+        Event::Ignored { kind, reason } => {
+            // The reason comes from the mesh layer and the type byte from the header, because
+            // "ignored" on its own is not a fact anyone can act on: the first `p5` run logged
+            // 45 unidentified frames that way and could not say whether the phone was sending
+            // an unimplemented type, a duplicate or a fragment set. The head of the payload is
+            // hex for the same reason — a type we do not implement is recognisable by its
+            // first bytes (research/03 §4's table), and it is bounded so one peer cannot bury
+            // the log.
+            let head = frame::decode(frame).ok().map(|decoded| {
+                let n = core::cmp::min(decoded.payload.len(), IGNORED_HEAD);
+                let mut bytes = [0u8; IGNORED_HEAD];
+                bytes[..n].copy_from_slice(&decoded.payload[..n]);
+                (n, bytes)
+            });
+            match head {
+                Some((n, bytes)) => p5!(
+                    "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} role={}",
+                    kind.unwrap_or(0),
+                    reason,
+                    frame.len(),
+                    &bytes[..n],
+                    role.as_str()
+                ),
+                None => p5!(
+                    "frame: ignored kind=? reason={:?} len={} (header did not decode) role={}",
+                    reason,
+                    frame.len(),
+                    role.as_str()
+                ),
+            }
             Action::Nothing
         }
         Event::Unusable => {
@@ -1653,7 +1713,16 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                         // (handle 0x000a, len 2), which is also the moment our own announce can
                         // actually reach it — trouble-host's notify() reports success even when
                         // nobody is subscribed.
-                        let subscribed = len == 2 && frame[1] != 0;
+                        // The CCCD is a little-endian u16: 0x0001 (notify) arrives as
+                        // [0x01, 0x00], so the *first* byte is the one that carries the bit.
+                        // Reading `frame[1]` reported "subscribed=no" for a phone that had
+                        // just subscribed, which is what the first `p5` run logged.
+                        let bits = if len == 2 {
+                            u16::from_le_bytes([frame[0], frame[1]])
+                        } else {
+                            0
+                        };
+                        let subscribed = bits & 0x0001 != 0;
                         p5!(
                             "gatt: peer {:?} wrote the CCCD ({} bytes) subscribed={} (a subscription re-sends our announce)",
                             peer,

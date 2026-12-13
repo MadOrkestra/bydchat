@@ -268,6 +268,29 @@ after `.data` and `.bss`, `esp-rtos` runs the embassy executor *on that stack* (
 function-local array is stack, not future), and a value returned by value needs stack the
 size of the value. Build large statics first, and count the temporary.
 
+## 6d. Second P5 run — the stack fix works, and the node is talking (2026-12-13)
+
+Owner-flashed the fixed `p5`. Console: `logs/flash-p5-20261213T155855Z.log`. The boot that
+used to die now completes, and the firmware got further than any previous build:
+
+| Fact | Evidence |
+|---|---|
+| The stack fix holds | `P5 node: 9680 bytes of static RAM for the node`, then `radio: BLE controller up`, `host: trouble-host 0.8 up`, `gatt: … 512-byte value` — no guard panic |
+| The phone connects and settles at ATT MTU 251 | `link up: role=peripheral … mtu=23`, `link: data length updated … rx_octets=251`, `mtu: peripheral link negotiated att_mtu=251` |
+| Our 512-byte characteristic accepts the app's writes | `gatt: write handle=0x0009 … len=168 bitchat_char=yes` |
+| **Our announce reaches the phone's table** — not provable from this log, but our side is right | `announce: sending our signed announce … as a notification (163 bytes, att_mtu=251)` |
+| **The phone's announce verifies here** | `peer: [e0, ab, b1, 95, b8, fc, 21, 9b] new=yes (announce checked and tabled)` — a real signature from a stock app checked against its own key TLV |
+| The clock is learnt from it | `clock: adopted the peer's time, offset 1797177578508 ms` → `status … clock=synced` on every line after that |
+| Our public message goes out | `public: sending "hello from bitchat-cyd (P5)" … (113 bytes, att_mtu=251)` |
+| No handshake ever starts | zero `noise:` lines in 160 s: the phone does not open XX by itself, so this board has to |
+| Two bugs the log exposed | (1) the CCCD was read as `frame[1] != 0`, so a subscribed phone logged `subscribed=no` — a little-endian u16 has its bit in byte 0; (2) 45 dropped frames printed only "ignored", which cannot be acted on |
+| Still unknown at the time of this run | what those 45 frames were: 94–117-byte frames, no `unusable` lines, so not encrypted payloads. The next build prints `kind=0x.. reason=.. head=..` for each |
+
+What changed as a result: the CCCD parse, `Event::Ignored { kind, reason }` (the mesh's verdict
+now reaches the log), a 16-byte payload head on every dropped frame, and a Noise handshake this
+side opens with a peer it has just met (retried every 15 s while no session exists) — because the
+phone never initiates one, and without a session no private message can be decrypted.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

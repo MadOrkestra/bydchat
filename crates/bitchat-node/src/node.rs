@@ -56,9 +56,15 @@ pub const MAX_INNER: usize = 512;
 /// What [`Node::on_frame`] or one of the `send_*` methods did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
-    /// Nothing to do: malformed, duplicate, wrong type, expired TTL, a fragment still
-    /// assembling. [`Node::stats`] says which.
-    Ignored,
+    /// Nothing was delivered. `reason` is the mesh layer's own verdict, named so a transport
+    /// can say *why* in one log line instead of guessing — a run that only prints "ignored"
+    /// cannot tell a duplicate from an unimplemented frame type, which is exactly the
+    /// question the first `p5` run could not answer. `kind` is the frame's type byte when the
+    /// header decoded, `None` when even that failed.
+    Ignored {
+        kind: Option<u8>,
+        reason: mesh::Ignored,
+    },
     /// A peer announced itself.
     Peer { peer: [u8; PEER_ID_LEN], new: bool },
     /// A peer said goodbye.
@@ -316,11 +322,21 @@ impl Node {
             Some(frame) => frame,
             // A length past the buffer is the caller's error, not the peer's; either way it
             // is not a frame.
-            None => return Event::Ignored,
+            None => {
+                return Event::Ignored {
+                    kind: None,
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
         };
         let kind = match frame::decode(frame) {
             Ok(frame) => frame.kind,
-            Err(_) => return Event::Ignored,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: None,
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
         };
 
         match kind {
@@ -345,10 +361,18 @@ impl Node {
     ) -> Event {
         let frame = match buf.get_mut(..received) {
             Some(frame) => frame,
-            None => return Event::Ignored,
+            None => {
+                return Event::Ignored {
+                    kind: None,
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
         };
+        // The type byte is only for the caller's log line; the mesh decides, and a frame that
+        // does not decode is one it will reject anyway.
+        let kind = frame::decode(frame).ok().map(|decoded| decoded.kind);
         match self.mesh.on_frame(frame, now_ms, out) {
-            Outcome::Ignored(_) => Event::Ignored,
+            Outcome::Ignored(reason) => Event::Ignored { kind, reason },
             Outcome::Peer { from, change, .. } => Event::Peer {
                 peer: from,
                 new: matches!(change, Change::New),
@@ -441,7 +465,12 @@ impl Node {
     fn on_handshake(&mut self, buf: &mut [u8], ephemeral: [u8; 32], out: &mut [u8]) -> Event {
         let frame = match frame::decode(buf) {
             Ok(frame) => frame,
-            Err(_) => return Event::Ignored,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: None,
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
         };
         let mut sender = [0u8; PEER_ID_LEN];
         let n = core::cmp::min(frame.sender.len(), PEER_ID_LEN);
@@ -454,7 +483,12 @@ impl Node {
         if self.outgoing.is_some() {
             let pending = match self.outgoing.take() {
                 Some(pending) => pending,
-                None => return Event::Ignored,
+                None => {
+                    return Event::Ignored {
+                        kind: Some(mesh::TYPE_NOISE_HANDSHAKE),
+                        reason: mesh::Ignored::Malformed,
+                    };
+                }
             };
             if let Some(peer) = pending.peer
                 && peer != sender
@@ -531,7 +565,12 @@ impl Node {
     fn on_encrypted(&mut self, buf: &mut [u8], out: &mut [u8]) -> Event {
         let frame = match frame::decode(buf) {
             Ok(frame) => frame,
-            Err(_) => return Event::Ignored,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: None,
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
         };
         let mut sender = [0u8; PEER_ID_LEN];
         let n = core::cmp::min(frame.sender.len(), PEER_ID_LEN);

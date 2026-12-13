@@ -24,6 +24,20 @@ fn node(seed: u8, nickname: &str) -> Node {
     Node::new(Identity::new([seed; 32], &[seed ^ 0x5A; 32], nickname))
 }
 
+/// Whether an event is the node refusing to deliver. The reason is now carried in the event,
+/// so a test that cares names it; the ones that do not ask this.
+fn ignored(event: &Event) -> bool {
+    matches!(event, Event::Ignored { .. })
+}
+
+/// The `Ignored` reason, for the tests that assert *why*.
+fn ignored_reason(event: &Event) -> Option<bitchat_mesh::node::Ignored> {
+    match event {
+        Event::Ignored { reason, .. } => Some(*reason),
+        _ => None,
+    }
+}
+
 /// Feed `frame` into `node` and return its event plus whatever it wrote to `out`.
 ///
 /// The buffer is 576 bytes and `received` says how much of it the write filled, which is what
@@ -339,7 +353,13 @@ fn fragmented(frame: &[u8], chunk: usize, id: [u8; fragment::FRAGMENT_ID_LEN]) -
 /// Hand each fragment frame to `node` in order and return the last event plus what it wrote to
 /// `out` — the last fragment is the one that can complete the set.
 fn deliver_fragments(node: &mut Node, pieces: &[Vec<u8>], ephemeral: u8) -> (Event, Vec<u8>) {
-    let mut last = (Event::Ignored, Vec::new());
+    let mut last = (
+        Event::Ignored {
+            kind: None,
+            reason: bitchat_mesh::node::Ignored::Malformed,
+        },
+        Vec::new(),
+    );
     for piece in pieces {
         last = deliver(node, piece, ephemeral, &mut [0u8; 576]);
     }
@@ -365,9 +385,13 @@ fn a_fragmented_announce_is_tabled_exactly_once() {
     let mut bob = node(0x62, "bob");
     // Nothing is delivered until the set is whole.
     for piece in &pieces[..2] {
-        assert_eq!(
-            deliver(&mut bob, piece, 0xB2, &mut [0u8; 576]).0,
-            Event::Ignored
+        let event = deliver(&mut bob, piece, 0xB2, &mut [0u8; 576]).0;
+        assert!(
+            matches!(
+                ignored_reason(&event),
+                Some(bitchat_mesh::node::Ignored::FragmentPending)
+            ),
+            "an incomplete set is pending, not delivered: {event:?}"
         );
     }
     assert_eq!(
@@ -394,7 +418,16 @@ fn a_fragmented_announce_is_tabled_exactly_once() {
     // the rebuilt frame carries the same dedup key as the announce it is.
     let retry = fragmented(&whole, 64, [0xA2; 8]);
     let (event, _) = deliver_fragments(&mut bob, &retry, 0xB2);
-    assert_eq!(event, Event::Ignored, "a retry is a duplicate, not a peer");
+    assert!(
+        matches!(
+            event,
+            Event::Ignored {
+                reason: bitchat_mesh::node::Ignored::Duplicate,
+                ..
+            }
+        ),
+        "a retry is a duplicate, not a peer, got {event:?}"
+    );
     assert_eq!(bob.stats().reassembled, 2, "the set was rebuilt again");
     assert_eq!(
         bob.stats().announcements,
@@ -404,7 +437,7 @@ fn a_fragmented_announce_is_tabled_exactly_once() {
 
     // The same announce arriving whole afterwards is that same message too.
     let (event, _) = deliver(&mut bob, &whole, 0xB2, &mut [0u8; 576]);
-    assert_eq!(event, Event::Ignored);
+    assert!(ignored(&event), "expected an ignored event, got {event:?}");
     assert_eq!(bob.stats().announcements, 1);
 }
 
@@ -463,7 +496,16 @@ fn a_forged_reassembled_announce_is_dropped_and_not_relayed() {
     let mut bob = node(0x82, "bob");
     let pieces = fragmented(&forged, 64, [0xC1; 8]);
     let (event, _) = deliver_fragments(&mut bob, &pieces, 0xB2);
-    assert_eq!(event, Event::Ignored, "a forgery is not a peer");
+    assert!(
+        matches!(
+            event,
+            Event::Ignored {
+                reason: bitchat_mesh::node::Ignored::BadSignature,
+                ..
+            }
+        ),
+        "a forgery is not a peer, got {event:?}"
+    );
     assert_eq!(bob.stats().bad_signatures, 1);
     assert_eq!(bob.stats().verified, 0);
     assert_eq!(bob.stats().relayed, 0, "and it is not forwarded");
@@ -525,7 +567,7 @@ fn a_reassembled_frame_for_someone_else_is_relayed_once() {
     // forwarded a second time — which is what keeps a flood from becoming a storm.
     let retry = fragmented(&whole, 64, [0xD2; 8]);
     let (event, _) = deliver_fragments(&mut bob, &retry, 0xB2);
-    assert_eq!(event, Event::Ignored);
+    assert!(ignored(&event), "expected an ignored event, got {event:?}");
     assert_eq!(bob.stats().relayed, 1, "one relay for one message");
 }
 
@@ -557,18 +599,24 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     // 1. The scratch buffer cannot hold the rebuilt frame, so the reassembler refuses the set
     //    and releases its slot.
     let pieces = fragmented(&whole, 64, [0xE1; 8]);
-    let mut last = Event::Ignored;
+    let mut last = Event::Ignored {
+        kind: None,
+        reason: bitchat_mesh::node::Ignored::Malformed,
+    };
     for piece in &pieces {
         let mut buf = [0u8; 576];
         buf[..piece.len()].copy_from_slice(piece);
         last = bob.on_frame(&mut buf, piece.len(), 0, [0xB2; 32], &mut [0u8; 16]);
     }
-    assert_eq!(last, Event::Ignored, "neither truncated nor delivered");
+    assert!(ignored(&last), "neither truncated nor delivered: {last:?}");
 
     // 2. The scratch is big enough, but the receive buffer is not, so the node refuses to place
     //    the rebuilt frame at all.
     let pieces = fragmented(&whole, 64, [0xE2; 8]);
-    let mut last = Event::Ignored;
+    let mut last = Event::Ignored {
+        kind: None,
+        reason: bitchat_mesh::node::Ignored::Malformed,
+    };
     for piece in &pieces {
         let mut buf = piece.clone();
         let received = buf.len();
