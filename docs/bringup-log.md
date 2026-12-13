@@ -961,6 +961,90 @@ bound so dropping it cannot deconfigure TX, and give the RX half to the console 
 Cost of the console: image 607,664 → 634,192 bytes (15.36 %). Still unproven: a **c1↔c2** session
 — the two boards cannot find each other while the phone holds them (see §6za).
 
+## 6zc (fifth addendum). Two boards talking while the phone is in the room: the second peripheral slot (2026-12-13)
+
+Consoles: `/tmp/c1-v1.log` … `/tmp/c2-v5.log` (serial drivers on `/dev/ttyUSB0`/USB1, reset by an
+RTS pulse, commands through a fifo — `espflash monitor` works too but holds the port and its
+`--after no-reset` trap is §6za).
+
+**The blocker, measured, not guessed.** With the phone dialled into both boards as peripheral,
+c1 dialled c2 as central and the controller accepted the ACL — but c2's peripheral role was already
+serving the phone, so no GATT server was ever attached to the new connection and c1's ATT service
+discovery timed out ~20 s later:
+
+```
+c1: P5 link up: role=central peer=…[0,112,7,129,75,236] (c2) links=2
+c1: P5 gatt: service discovery failed on the central link: BleHost(Timeout)
+c2: (no "link up: role=peripheral" for that connection — its one slot was busy)
+```
+
+One serve slot per role meant a board could hold **one** peer, and with a phone on the peripheral
+slot, two boards could never link. That is the whole of the user's "my phone prevents c1 talking to
+c2" — it was never the phone, it was our single-slot accept loop. A second bug was visible in the
+same logs: `select(advertiser.accept(), 500 ms)` plus `if links_up() > 0` dropped the advertiser
+every 500 ms whenever *any* link was up (`adv: a link came up while advertising` ~1/s), so the board
+was only discoverable in the gaps and in-progress connections were cancelled mid-handshake.
+
+**The fix (this build).** `p5` now serves **two peripheral slots**: `LinkId { role, slot }` keys every
+per-link table (session peers, outbound queue, relay slot, MTU, link-up flags), the old inline serve
+body moved verbatim into `serve_peripheral_link(stack, server, link, connection)`, and the role is
+`accept slot 0 → join(serve(0), async { accept slot 1 → serve(1) })` with **one advertiser at a time**
+(BTDM has a single legacy adv set). Advertising is gated on a free connection slot
+(`links < CONNECTIONS_MAX`) and a free peripheral slot; a connection that arrives anyway is refused
+with a counter (`link_refused_full`). `#[gatt_server(connections_max = 2)]` turned out to be
+required, not cosmetic: the generated server defaults to a 1-entry CCCD table, so the second peer's
+`AttributeServer::connect` fails with `ConnectionLimitReached` — link up, no GATT, the same dead end.
+`AttributeServer::notify` walks *every* connection, so notifications now go through
+`notify_raw(conn, …)` on the link's own `GattConnection` (with two peripheral links the shared
+`notify` would have leaked a frame sealed for the phone to the other board).
+
+**Measured on the boards (2026-12-13, both flashed with the two-slot build):**
+
+- c2 held **both** peripheral links at once, minutes at a time, both with sessions:
+  `links=2 (peak=2) peripheral0=up(mtu=251) peripheral1=up(mtu=251) … sessions=2 … heap_used=14848/36864`,
+  `session peers peripheral0=Some([ed,13,…] c1) peripheral1=Some([e0,ab,…] phone)`, 479 GATT writes,
+  `disconnects=0`. That is three peers in one mesh: c1 —central→ c2 ←peripheral— phone.
+- c1↔c2 DM end to end over the direct link, no phone needed:
+  `dm ping from c1 to c2 over the direct link` → c2 `pm: from=[ed,13,…] text="ping from c1 to c2 …"` →
+  c2 answers → c1 `pm: from=[cb,52,…] text="ack: ping from c1 to c2 over the direct link"`.
+- **Delivered receipts (inner 0x03, body = the sender's message id)** are now sent for every text
+  DM, and inbound 0x02/0x03 are logged — this is what stops a stock app showing our answers as
+  unrelated pending messages (the "misaligned replies"). Observed matching ids both ways:
+  c1 sends id `…31…3d40`, c2 logs `delivered receipt … for message id [30,…,31,…,3d,40]`, and c1 logs
+  `from=[cb,52,…] delivered receipt for message id […3d40]`.
+- **Queued frames now leave on the next 200 ms tick**, not only when an inbound frame happens to
+  arrive on that link (a DM queued while the phone's link was quiet sat unsent for minutes before).
+- **Echo loop found and fixed:** both boards answering each other's `ack:` with another `ack:`
+  ping-ponged `ack: ack: ack: …` forever on the first two-slot run; a text that already carries the
+  `ack: ` prefix now gets the receipt only.
+- New console command `dmto <16-hex peer id> <text>` — seal to a peer that is not the last session
+  peer (the frame's recipient routes it; the relay target now prefers the other role but falls back
+  to the *other slot of the same role*, since both links can be peripheral).
+
+Host gates at this revision: 235 host tests green (incl. the 14 upstream golden vectors), `cargo +esp
+clippy --release --locked -- -D warnings` and `cargo +esp fmt --check` clean. Image ~9.77 MB ELF
+(15.4 % of 4 MB app slot). Still open: NVS identity; flooding policy for announces/public messages
+(deliberately not relayed, STATUS §4 decision 5).
+
+**Two more fixes from the same bench round (final build, 2026-12-13):**
+
+- **Session-initiation deadlock with a second peer.** Both XX-initiation sites required
+  `sessions == 0` — the *total* session count. With the phone's session already up, that never
+  holds again, so the board with the phone session never initiated with the other board, while
+  the tie-break (`should_dial`, lower peer id initiates) made the other board wait: the c1↔c2
+  link carried announces but no session, indefinitely. Both sites now test "no session with
+  *this* peer" (`Node::session(&peer).is_none()`). After the fix, c2 held sessions with c1
+  (`central0=Some([ed13…])`) **and** the phone (`peripheral0=Some([e0ab…])`) at once.
+- **`dmto` now leaves on the link that carries the addressed peer** (a DM for the phone goes out
+  on the phone's link, not on the board-to-board link where it would only be relayed). Verified
+  on air: c2 `dmto e0abb195b8fc219b …` → `console: sending a 164 byte frame on the peripheral1
+  link`, and the phone answered — a text DM back (`pm: from=[e0,ab,…] text="dm received, carry
+  on"`) **and a delivered receipt for our message id** (`pm: from=[e0,ab,…] delivered receipt for
+  message id [30,…]`), which is the board→phone update path working end to end, receipt included.
+- Also verified on this build: c1→c2 DM with the phone linked (`pm: … text="final build - c1 to
+  c2"` → receipt → `ack:` echo → receipt, ids matching both ways), and c2 at `links=2 … sessions=2
+  … disconnects=0` with both peripheral slots up.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

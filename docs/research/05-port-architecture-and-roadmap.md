@@ -221,10 +221,10 @@ unless it says host-only.
 | **P0.5 — Probe** | throwaway probe binary: `espflash board-info`, `lsusb`, I²C scan `0x08–0x77`, candidate panel inits, backlight pin sweep, XPT2046 presence | `docs/bringup-log.md` §1–§4b is filled in and the winning pins are recorded with evidence | **done** — pin map in §4b, touch identified as XPT2046 |
 | **P1 — Display** | `cyd-board` with the confirmed pin map; solid colour fills, text, a 5×7 font | colours correct (no BGR swap), full-screen fill, clean text at the clock used | **done** — six bars in the right order, font readable, 10 MHz |
 | **P2 — Touch** | XPT2046 driver (resistive, own SPI bus), rail filter + median, calibration derived from four corner taps | tap coordinates map to drawn buttons within tolerance; multi-touch ignored cleanly | **done** — 12/12 buttons, worst offset 13 px on 64 px targets |
-| **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID, both roles live at once | the bitchat app on a phone sees the service and connects; the negotiated ATT MTU is logged | **run once on the board (2026-12-13)** — app connected as peripheral, ATT MTU 251, real packets received (`docs/bringup-log.md` §6b); two links at once is untestable with one peer |
-| **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments, Ed25519 sign/verify; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; a fuzz target runs on host | **done except the compressed-payload decision** — 80 host tests, gate green; no fuzz target yet |
-| **P5 — Identity & Noise** | `bitchat-noise` (XX + transport), X25519 static key in NVS, **Ed25519 signing** (not started), announce build/parse, Noise XX as initiator and responder | handshake completes against the stock app on the phone | **crate written, not wired** — 17 host tests reproduce upstream's `NoiseTestVectors.json` byte for byte |
-| **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM | a stock iPhone running bitchat sees us in the peer list and messages round-trip with it. Relay across three nodes is out of reach: one board, one phone | not started (`bitchat-mesh` holds the host-tested policy half) |
+| **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID, both roles live at once | the bitchat app on a phone sees the service and connects; the negotiated ATT MTU is logged | **done on the board (2026-12-13)** — app connected as peripheral, ATT MTU 251, real packets received (`bringup-log.md` §6b); **two simultaneous links proven 2026-12-13** — two peripheral slots served at once, one to c1 and one to the phone (§6zc) |
+| **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments, Ed25519 sign/verify; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; a fuzz target runs on host | **done 2026-12-13** — 110 unit + 14 golden-vector tests, gate green; inflate on receive, never compress on send (decision recorded in `frame.rs`/`inflate.rs`), and the `0x21`/`0x04`/`0x23` payload codecs implemented and pinned to upstream `669d5ea1`; no fuzz target yet |
+| **P5 — Identity & Noise** | `bitchat-noise` (XX + transport), X25519 static key in NVS, **Ed25519 signing** (not started), announce build/parse, Noise XX as initiator and responder | handshake completes against the stock app on the phone | **wired and proven on the board** — XX completes with the stock app and with the second board; DMs round-trip board↔board and board↔phone with delivered receipts; two peripheral slots at once (§6zc). Open: NVS identity, flooding policy, relay traffic |
+| **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM; **channel selection** and **group chats** (owner requirement, 2026-12-13) | a stock iPhone running bitchat sees us in the peer list and messages round-trip with it. Channel selection: a public post carries its channel as a hashtag in the (raw UTF-8, signed) message text — `mesh #bluetooth` is the local mesh (`03` §6) — so sending means choosing the hashtag and receiving means parsing it out of the body to attribute the message to a channel; the app filters its chat by that hashtag. Group chats: `0x25 groupMessage` frames (cleartext group ID + ChaCha20-Poly1305 body, sender signature inside the ciphertext, `03` §6 [S35]) with the group key distributed over sessions as inner `0x06` invite / `0x07` key update; needs a ChaCha20-Poly1305 codec (reusable from `bitchat-noise`) and a small group-key table. Acceptance: a stock app in a shared group reads our group post, and our board posts into — and receives from — a hashtag channel the app has selected | in progress: public messages round-trip with the phone on the wire (`bringup-log.md` §6c–§6z); relay now testable with two boards; channels/groups not started |
 | **P7 — UI** | screens: peer list, chat, compose, settings (nick, stealth, TTL), dissector view | usable with touch only, no serial console required | not started |
 | **P8 — Hardening** | rate limits, malformed-packet fuzzing, persistence (nick, identity, favourites), power measurement | fuzzer clean for a fixed corpus; idle current measured and documented | not started |
 
@@ -234,8 +234,9 @@ bins in another (green on GitHub as of `6dbe968`). It cannot flash; flashing sta
 human action on a desk with a board.
 
 Deliberately deferred: Nostr (needs TLS + TCP + a lot of flash), courier
-envelopes, prekey bundles, groups, file transfer, voice frames, geohash board
-posts. The phase-4 codec should still *parse* unknown types and drop them.
+envelopes, prekey bundles, file transfer, voice frames, geohash board
+posts. Groups moved into P6 by owner requirement (2026-12-13). The phase-4
+codec should still *parse* unknown types and drop them.
 
 ## 4. Interoperability plan
 
@@ -276,19 +277,21 @@ invalidate signatures.
 State as of 2026-12-13; `docs/STATUS.md` keeps the same list with the day-to-day
 detail, and a decision moves here only once someone has to code around it.
 
-1. **BLE dual role on the classic ESP32 controller (open, blocks P5/P6).** bitchat is
-   peer *and* scanner at once; BLE 4.2 link count and simultaneous-role behaviour are
-   unmeasured. `firmware/src/bin/p3.rs` is the spike that settles it (`08` §4); if it
-   fails, role time-slicing is the wire-compatible fallback.
+1. **BLE dual role on the classic ESP32 controller — answered 2026-12-13.** The controller
+   allows 2 ACLs; `p5` advertises and scans at once and now serves two peripheral connections
+   simultaneously (one to c2, one to the phone), both with Noise sessions (`bringup-log.md`
+   §6zc). Role time-slicing is not needed.
 2. **Persistence** — NVS partition layout for identity, nickname, favourites, and the
    last N messages, on 4 MB of flash shared with the app.
 3. **Ed25519** — which crate (`ed25519-dalek` with `no_std`, or RustCrypto `ed25519`)
    and where the static signing key lives. Nothing signs yet (§2); the preimage is
    already built and tested.
-4. **Compressed payloads** — upstream sets a "compressed" flag and uses raw DEFLATE.
-   Deciding whether to inflate at all (an `no_std` inflater is a real dependency) or to
-   refuse compressed frames (and lose those peers) is P4's last open item; see
-   `crates/bitchat-proto/README.md`, "What is next".
+4. **Compressed payloads — answered 2026-12-13, both directions.** Decode yes
+   (`crates/bitchat-proto/src/inflate.rs`, pinned by real zlib vectors): a stock app sends
+   compressed handshake fragments. Emit no: the receiver must accept uncompressed frames
+   anyway, and a compressor costs RAM the CYD does not have. Recorded in `frame.rs` /
+   `inflate.rs`. The `0x21`/`0x04`/`0x23` payload codecs are implemented too (`STATUS.md` §4
+   item 6).
 5. **License files** — MIT/Apache-2.0 dual for our code; the C reference is
    BSD-3-Clause and upstream bitchat is Unlicense, so no copying obligation beyond
    attribution hygiene. Still no `LICENSE` in a repo that now has code.

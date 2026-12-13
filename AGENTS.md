@@ -10,12 +10,15 @@ ESP32 CYD** with a 240×320 SPI touchscreen — not the ESP32-S3 the first resea
 assumed (`docs/research/08` holds the retarget; `docs/bringup-log.md` §4b is the
 only authority for pin numbers).
 
-**The hardware is one board plus a phone.** One classic-ESP32 CYD (MAC
-`6c:c8:40:5c:54:fc`, the touch unit) and a phone running the official bitchat app;
-that phone is the only peer and the only reference implementation. There is no
-second board, so a relay, two simultaneous links, or any test needing two of our
-own nodes cannot be run — do not plan around one, and do not write acceptance
-criteria that assume it.
+**The hardware is two boards plus a phone.** Two classic-ESP32 CYD boards behind CH340
+bridges — c1 (MAC `6c:c8:40:5c:54:fc`, `/dev/ttyUSB0`) and c2 (MAC `00:70:07:81:4b:ec`,
+`/dev/ttyUSB1`, mapped as `ESPFLASH_PORT_2` in `compose.yaml`) — plus a phone running the
+official bitchat app, which remains the reference implementation. The two boards run the same
+`p5` binary with different build-time identities (`BITCHAT_IDENTITY_GEN` 3/4, `BITCHAT_NICKNAME`
+`c1`/`c2`; see `docs/bringup-log.md` §6za). Two simultaneous links per board are proven on
+hardware (two peripheral slots, §6zc), so a relay test with our own nodes is now possible —
+but there is still no third board, so three-hop relays stay untestable; do not write acceptance
+criteria that assume one.
 
 Five crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
 the XX handshake, `bitchat-mesh` the mesh rules above them, `bitchat-node` the glue that

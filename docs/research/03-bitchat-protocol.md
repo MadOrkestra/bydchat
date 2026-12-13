@@ -315,7 +315,7 @@ of these is a decode rule a peer can hit; the reason to list them is that "skip 
 | private message | unknown tag ⇒ the whole payload is rejected (upstream returns nil); a duplicate tag ⇒ rejected; extended content (0x02) is capped at 16,000 B *before* the slice; a trailing byte too short for a TLV header **stops parsing cleanly**, because real senders have emitted one |
 | file | at least one `0x04` content byte is required; `0x02` must be 4 or 8 bytes; repeated content accumulates and the total is capped at 1 MiB; unknown tags skipped on read and never emitted |
 | authenticated peer state | version byte must be 1; both tags are required; duplicates rejected; capabilities must be the **shortest** encoding (re-encode and compare), so two byte strings cannot mean the same state; unknown tags *are* skipped here (forward compatibility), the opposite of the private-message rule |
-| request sync / courier / board | not implemented in this port yet; when they are, they use 2-byte lengths |
+| request sync / courier / board | implemented 2026-12-13 in `crates/bitchat-proto` (`src/request_sync.rs`, `src/courier.rs`, `src/board.rs`); all use 2-byte lengths, formats pinned from `669d5ea1` (cited per module) |
 
 **Frame types and inner (Noise) types are different tables.** `0x20` is a *fragment* in a frame
 header and a *private file* inside an established session; `0x22` is a *file transfer* frame and a

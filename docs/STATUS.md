@@ -27,6 +27,15 @@ Stale-session recovery added since: after a phone-side link drop the app re-hand
 session whose message 3 can be lost to us; we now drop our stale session on `DecryptFailed` and
 re-open XX (throttled), so backlogged DMs decrypt and get answered once the sessions converge.
 All suites, `cargo +esp build`, clippy `-D warnings`, fmt green (2026-12-13).
+**Update, late 2026-12-13 (§6zc):** the mesh is no longer one-link-per-role — `p5` serves two
+peripheral slots, c1↔c2 DMs work with the phone connected, every text DM is answered with a
+delivered receipt (inner `0x03`, body = the sender's message id) so pending messages stop
+misaligning in the app, queued frames leave on the next 200 ms tick, and the `0x21`/`0x04`/`0x23`
+payload codecs are implemented in `bitchat-proto` (30 new host tests; 235 host tests total, golden
+vectors untouched). **Next action:** with the app in the foreground, send a DM from a board to the
+phone (`dmto e0abb195b8fc219b …` on a board that has a session with it) and confirm the message
+and its receipt in the app; then the P6 items — channel selection and group chats (`05` §3 P6 row,
+§4 item 6 below).
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
@@ -114,8 +123,12 @@ peer, and the only reference implementation we can talk to. Plan of record:
   built at link-up, before any frame arrived, so its stamp was our uptime (~1970) and the app
   dropped it; the 30 s refresh that would have corrected it usually never ran, because the phone
   ends central-role links at 25–30 s. `p5` now re-announces on the tick that follows the clock
-  being adopted — both boards appear in the app after that. Still unproven: a **c1↔c2** link,
-  which needs the phone out of the picture (a live link makes `p5` drop its advertiser).
+  being adopted — both boards appear in the app after that. **Proven since (2026-12-13, §6zc): a
+  c1↔c2 link *with the phone in the room*** — `p5` serves two peripheral slots at once, c2 held
+  `peripheral0` (c1) and `peripheral1` (phone) simultaneously with `sessions=2`, and a console DM
+  from c1 reached c2 over the direct link and was answered. Delivered receipts (inner `0x03`) are
+  now sent for every text DM, so a stock app no longer shows our answers as unrelated pending
+  messages.
 - **Touch quality is not the risk it looks like.** 15.3 counts/px horizontally and
   11.1 vertically means the controller resolves ~1/15 of a pixel, so the fingertip is the
   only error source; 64 px buttons are comfortable. Freehand drawing was dropped from the
@@ -159,9 +172,12 @@ peer, and the only reference implementation we can talk to. Plan of record:
    **ATT MTU of 251**. The run's negative signal was a spike bug, not a controller limit:
    BLE allows one ACL per peer and the scan side was dialling the phone it was already
    connected to (`Connection Already Exists`); `p3` now remembers its linked peers.
-   **Two simultaneous links are untestable here** — one board plus one phone is one link —
-   so treat "relay between two peers" as an unverified feature and never design a path that
-   *requires* two links. Fallback if it ever matters: role time-slicing.
+   **Two simultaneous links are now proven on hardware (2026-12-13, §6zc):** the controller
+   allows 2 ACLs and `p5` serves two peripheral slots concurrently — c2 held a link to c1 *and*
+   a link to the phone at the same time, both with Noise sessions (`links=2 … sessions=2`,
+   `disconnects=0` for minutes). Relay between two links still has no traffic to carry (the
+   flooding policy is §4 decision 5), so "relay works" stays unverified, but nothing in the
+   design requires two links any more.
 1. **Noise implementation — resolved.** Hand-rolled `no_std` XX in `crates/bitchat-noise`
    (RustCrypto primitives, no allocator, ephemerals injected by the caller). The tie-breaker
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
@@ -220,6 +236,30 @@ peer, and the only reference implementation we can talk to. Plan of record:
    `a_forged_announce_in_fragments_is_dropped_and_not_relayed`,
    `a_rebuilt_frame_loses_exactly_one_hop`, `a_rebuilt_frame_that_is_itself_a_fragment_is_refused`)
    and `crates/bitchat-node/tests/loopback.rs` (five `fragment`/`reassembl` cases).
+
+6. **The last three P4 payloads are implemented (2026-12-13).** `0x21 requestSync`
+   (`crates/bitchat-proto/src/request_sync.rs`), `0x04 courierEnvelope` (`src/courier.rs`) and
+   `0x23 boardPost` (`src/board.rs`), all 2-byte-length TLVs, formats pinned from upstream
+   `669d5ea1` and cited per module. Behaviours are deliberately *not* "fixed", and said out loud
+   in the module docs: duplicates are **not** rejected (upstream lets the later value win, in all
+   three codecs — rejecting would drop traffic a stock peer accepts), and unknown tags are
+
+7. **P6 scope — channel selection and group chats are in P6** (owner requirement,
+   2026-12-13; recorded in `docs/research/05` §3 P6 row). Public messages (`0x02`) are raw
+   UTF-8 text, signed, with **no channel field in the payload** (`03` §7 [S35]) — the channel
+   is a hashtag *in the text* (`mesh #bluetooth` is the local mesh, `03` §6), so channel
+   selection = choosing the hashtag a post carries, and receiving = parsing it out of the body
+   to attribute the message to a channel. Group chats are `0x25 groupMessage` frames
+   (cleartext group ID + ChaCha20-Poly1305 body, sender Ed25519 signature inside the
+   ciphertext, `03` §6 [S35]) with keys handed out over sessions as inner `0x06`/`0x07`;
+   the port needs a ChaCha20-Poly1305 codec (reusable from `bitchat-noise`) and a group-key
+   table before that works. Until then, boards keep posting **digests only** on public
+   channels (owner rule, 2026-12-13).
+
+8. **P4 sender-side compression: never emitted, by decision (2026-12-13).** We decode
+   `IS_COMPRESSED` because a stock peer sends it (§4 item 4); we never set it because the
+   receiver must accept uncompressed frames anyway and a compressor costs RAM the CYD does not
+   have. Recorded at the top of `frame.rs` and in `inflate.rs`.
 
 ## 5. Immediate next actions
 
@@ -286,10 +326,14 @@ peer, and the only reference implementation we can talk to. Plan of record:
    handshake, keeps the sessions, and routes frames into the mesh; two nodes complete XX and
    exchange private messages *on the host* (`tests/loopback.rs`), which is P6 minus the
    radio. What remains for P6 is the transport and persistence, below.
-4. **P4 remainder** (`crates/bitchat-proto`, no hardware): the compressed-payload path
-   (decision 4) and `requestSync`/courier/board payloads if the roadmap needs them before
-   the UI. The `noise` crate is no longer part of this item — it exists and passes.
-5. **P6** (board ↔ the bitchat app on the phone) — after 3, per `05` §3 and `08` §7.
+4. **~~P4 remainder~~ — done 2026-12-13.** The three remaining payloads (`0x21 requestSync`,
+   `0x04 courierEnvelope`, `0x23 boardPost`) are implemented and host-tested in
+   `crates/bitchat-proto` (§4 item 6); the compressed-payload decision is closed both ways
+   (decode yes, emit no — §4 item 8).
+5. **P6** — the transport half is proven on the board (two boards messaging each other and the
+   phone at once, §6zc; receipts sent and logged). What P6 still owes, per `05` §3: **channel
+   selection** (hashtag in the public text) and **group chats** (`0x25` + inner `0x06`/`0x07`),
+   plus the flooding policy for announces/public messages and persistence (NVS identity).
 6. **Link stability + proactive XX, done 2026-12-13** (`bringup-log.md` §6z): the phone was
    recycling our central-role link every ~15–30 s because we kept advertising while linked and
    its scheduler answers a re-discovered peer with `cancelStaleConnection`; the peripheral role
