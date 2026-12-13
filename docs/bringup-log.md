@@ -572,6 +572,35 @@ no second buffer is needed — and a test pins both halves: message 1 leaves as 
 **not** padded yet: they can exceed the 1088-byte buffers, and 1280-byte padding would not fit;
 that is a separate change with its own buffer budget.
 
+## 6o. Tenth P5 run — reassembly is fine, padded frames are not (2026-12-13)
+
+Console: `logs/flash-p5-20261213T165642Z.log`, identity generation 2 (`cyd2`), handshake frames
+sent padded to 256. The instrumentation from §6n answered its question on the first try:
+
+```text
+FragmentPending { id: [253,25,169,253,180,15,61,73], index: 0, total: 2, original_type: 16, chunk: 205 }
+noise: handshake role=peripheral step=1 in_len=32 reply_len=256 established=no sessions=0
+```
+
+| Measurement | What it settles |
+|---|---|
+| six `index: 0, total: 2, original_type: 16` fragments, each followed by a completed handshake | **Reassembly works.** Every parked fragment is a first half; its second half completes the set and produces the `step=1` line right after. The earlier "lone fragments" reading was wrong — a completing fragment is not logged as pending |
+| `chunk: 205` on a frame whose payload is 86 | The chunk comes from the *inflated* frame: `[00 da]` says 218, minus the 13-byte header leaves 205. 205 + 51 = 256, i.e. the app's XX message 1 is a **256-byte frame**, padded, then fragmented |
+| **0 of 4** of our XX message 1s answered (`starting XX` 4, `step=2|3` 0) | Padded frames are the problem, not the fix. In every earlier unpadded run the app answered our message 1 — twice as `step=2 established=yes` (§6i, §6j) — and with padding it answered none |
+
+So the app writes padded frames but does not accept them: its receiver does not strip a PKCS#7
+tail the way its sender writes one, and a padded frame is the only shape it has ever ignored
+outright. `encode_handshake` is back to a bare frame and a test pins 62 bytes, not 256.
+
+What remains, unchanged from §6i: the app answers our message 1 (unpadded) and then discards
+our message 2, and it ignores our message 2 when it is the one that sent message 1. Both
+directions fail at the same point — the first message that carries an encrypted token — with no
+`0x11` frame in ten flashes. Our crypto is byte-exact against the cacophony and snow vectors and
+our own two nodes complete XX on the host, so the open question is what the app checks besides
+the bytes: identity binding, session ownership, its queue of undelivered messages for this peer,
+or a handshake policy that hangs the link up when it expires. That is being researched against
+the Swift source rather than guessed at further.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
