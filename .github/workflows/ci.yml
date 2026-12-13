@@ -141,9 +141,9 @@ jobs:
         run: |
           . "$HOME/export-esp.sh"
           cargo +esp build --release --locked
-          # Every bin is part of the acceptance story (skeleton, probe, P1, P2, P3, P4);
+          # Every bin is part of the acceptance story (skeleton, probe, P1, P2, P3, P4, P5);
           # naming them makes a missing one fail loudly instead of vanishing silently.
-          ls -l /tmp/target/xtensa-esp32-none-elf/release/{bitchat-cyd,probe,p1,p2,p3,p4}
+          ls -l /tmp/target/xtensa-esp32-none-elf/release/{bitchat-cyd,probe,p1,p2,p3,p4,p5}
 
       - name: cargo clippy
         run: |

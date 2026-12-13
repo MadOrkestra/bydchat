@@ -245,9 +245,55 @@ usually enough to tell an endianness bug from a wrong constant without a debugge
 so the residual risk is target-only width and endianness. That run is the next thing that
 needs the owner and the board.
 
+## The P5 node (`src/bin/p5.rs`) — a bitchat peer, not a demo
+
+The first binary that is a **peer**: `p3`'s BLE stack wired to `crates/bitchat-node`, so a
+stock bitchat app on the phone can announce to us, we announce to it, the Noise `XX`
+handshake can complete and a private message can arrive. It keeps `p3`'s initialisation
+order, its logging helpers and its 10-second status line, and adds exactly three things:
+
+* **the real GATT shape at the real size** — service `f47b5e2d-…4B5C`, characteristic
+  `a1b2c3d4-…4C5D`, read/write/write-without-response/notify, with a **512-byte value**
+  instead of `p3`'s 32. 512 is upstream's `bleMaxMTU` planning constant and a 512-byte ATT
+  MTU gives a 509-byte value (research/03 §8); `p3`'s 32-byte value was smaller than one
+  announce, and the phone wrote 168-byte values into it anyway;
+* **one node, shared by both roles** — identity, peer table and Noise sessions have to be one
+  instance or the same phone appears twice and no session matches. It sits in a static
+  (22,936 bytes of RAM) filled by `main` before either role task starts, because `Node::new`
+  is not a `const fn`;
+* **frames, not bytes** — every write on the peripheral link and every notification on the
+  central link is exactly one bitchat frame, handed to `Node::on_frame`; the `Event` decides
+  what leaves. A frame too big for one ATT write is split with `bitchat_proto::fragment` at
+  `limit − 43` per chunk (research/03 §7 point 10).
+
+```sh
+ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh
+```
+
+What to read in the log (every line starts with `P5 `):
+
+| Line | Means |
+|---|---|
+| `announce: sending our signed announce …` | our announce left, as a notification (we are the peripheral) or a write (we are the central) |
+| `announce: waiting for the ATT MTU exchange` | the link is still at ATT MTU 23, where 20 value bytes fit and the announce is ~169 — wait for the peer's exchange |
+| `rx: … bytes from … (peripheral link)` | one frame arrived as a write and went to the node |
+| `noise: handshake step … established=yes sessions=1` | the Noise `XX` handshake finished and a session exists |
+| `peer: … new=yes` | an announce verified and entered the peer table |
+| `pm: from=… kind=0x01 len=… text="…"` | a decrypted private message, body as text (`kind` 0x01 only; every other inner type is logged by kind and length) |
+| `public: from=… ts=… text="…"` | a public message for us, read out of the frame the mesh left in the buffer |
+| `frame: ignored …` / `unusable: …` | the node dropped something; `unusable` also covers the known gap below |
+| `relay: no central/peripheral link …` | the mesh wanted a forward and there is no second link (always true with one phone) |
+| `status t=…s …` | every 10 s: links, per-role MTU, transport counters and the node's `frames`/`verified`/`bad_signatures`/`unverified` |
+
+Known gaps, stated rather than worked around: a **reassembled** fragment set arrives as
+`Event::Unusable`, so a peer that fragments its announce is understood and then dropped (that
+is `bitchat-node`'s layer, `docs/STATUS.md` §5); the two identity secrets are compiled-in
+constants (NVS is the next step); and the announce timestamp is boot-relative milliseconds,
+which a stock peer's ±120 s freshness window may reject. Two links are still untestable here.
+
 ## Build, flash, monitor
 
-All six binaries, each with the command that flashes it:
+All seven binaries, each with the command that flashes it:
 
 | Binary | Proves | Flash |
 |---|---|---|
@@ -257,6 +303,7 @@ All six binaries, each with the command that flashes it:
 | `p2` | P2: corners, tolerance, 12 buttons | `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
 | `p3` | P3: both BLE roles at once, and the MTU each link negotiates | `ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh` |
 | `p4` | P4: the board's codec equals the host's | `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh` |
+| `p5` | P5: a real bitchat peer — 512-byte GATT value, signed announce, fragmented transport, node events on the log | `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh` |
 
 The build happens in the dev container; flashing happens on the host, because Docker on macOS
 cannot pass the USB serial device into a container:
@@ -312,8 +359,9 @@ suites for `cyd-board`, `bitchat-proto` (with `selftest`), `bitchat-mesh` and
 ## Verified, and not
 
 Verified in the sandbox (no board), 2026-12-13: `cargo +esp build --release --locked` builds
-all six binaries — `bitchat-cyd`, `probe`, `p1`, `p2`, `p3`, `p4` — for
-`xtensa-esp32-none-elf`; `cargo +esp clippy --release -- -D warnings` is clean; the ELFs are
+all seven binaries — `bitchat-cyd`, `probe`, `p1`, `p2`, `p3`, `p4`, `p5` — for
+`xtensa-esp32-none-elf`; `cargo +esp fmt --all --check` is clean and `cargo +esp clippy
+--release --locked -- -D warnings` is clean; the ELFs are
 `Tensilica Xtensa` binaries and `espflash save-image --chip esp32 --flash-size 4mb` accepts
 them (measured on the `p1` ELF: 95,568 bytes, 2.31 % of a 4 MB app partition). CI's *esp32
 firmware build* job runs the same build and clippy and asserts all six binaries; it was last
@@ -325,5 +373,15 @@ the board through the CH340 bridge and its tick line appeared on UART0 at 115200
 `espflash monitor` (`docs/bringup-log.md` §6), with the GPIO4 heartbeat blinking.
 P1 and P2 passed on the same board the same day (§2, §3).
 
-Not verified: `p4` on target (host-green only), `p3` on anything at all, and the panel
-*controller* model — no ID register has been read and nothing needs it.
+`p5`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
+reports **599,584 / 4,128,768 bytes (14.52 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
+the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition. DRAM is the
+tight resource on this chip, not flash: `dram_seg` is 128 KB and holds `.data`, `.bss` **and**
+the main stack, and the node's static tables (22,936 bytes) plus the larger `#[esp_hal::main]`
+future (11,424) overflowed it at `p3`'s 72 KiB heap — the `p5` heap is 48 KiB, which leaves
+23,968 bytes of main stack (`llvm-size -A`), 48 bytes of region spare, and 3.3× `p3`'s
+measured live heap use. Nothing about `p5`'s BLE behaviour is verified: it has never been
+flashed.
+
+Not verified: `p4` on target (host-green only), `p3` and `p5` on anything at all, and the
+panel *controller* model — no ID register has been read and nothing needs it.

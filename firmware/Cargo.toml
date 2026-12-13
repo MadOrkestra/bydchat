@@ -39,6 +39,11 @@ cyd-board = { path = "../crates/cyd-board", features = ["hardware"] }
 # The wire format itself. `no_std`, so it links; p4 uses it to replay upstream's vectors
 # on the board (host tests in that crate are the authority, target runs are the check).
 bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest"] }
+# The node: identity, mesh tables and Noise sessions, i.e. everything that turns a byte
+# string into a conversation (`src/bin/p5.rs` is its first user on target). `no_std` and
+# allocator-free like the crates above, so it is inert for the bins that do not mention it —
+# unused crates are compiled, not linked — and it needs no feature gate of its own.
+bitchat-node = { path = "../crates/bitchat-node" }
 
 # ---------------------------------------------------------------------------
 # Phase P3: BLE bring-up spike (`src/bin/p3.rs`).

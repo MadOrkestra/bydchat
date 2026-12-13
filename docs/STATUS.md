@@ -3,10 +3,14 @@
 **Last updated:** 2026-12-13. P0/P0.5/P1/P2 passed on hardware. The hardware-free stack
 is built and host-tested: wire format (P4, minus compressed payloads), Noise XX (P5), and
 the mesh node (dedup, fragments, peers, relay policy). P3 (BLE) has now run on the board:
-advertise + scan + one link, ATT MTU 251. CI is green on GitHub.
-**Next action for a fresh agent:** §5, in order. Items 1 and 3 are host work; item 2 needs
-the owner to flash `p4`. The dev setup is **one board plus a phone running the bitchat
-app** — that is the only peer there is, so no plan may assume a second board.
+advertise + scan + one link, ATT MTU 251. `p5` — the first firmware that is a bitchat peer
+(BLE transport + `bitchat-node`) — builds and its size is measured, but it has **never been
+flashed**. CI is green on GitHub.
+**Next action:** the owner flashes `p5`
+(`ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`) with the bitchat app
+open on the phone, and the log lands in `logs/`. Then §5 in order. The dev setup is **one
+board plus a phone running the bitchat app** — that is the only peer there is, so no plan
+may assume a second board.
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
@@ -44,6 +48,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
 | `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
+| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **sandbox-only so far**: 106 `P5 ` log sites, a 599,584-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
@@ -155,6 +160,19 @@ peer, and the only reference implementation we can talk to. Plan of record:
    characteristic value plus notifications (the app writes 168 bytes to our 32-byte value
    today), 247-byte payloads as the unit of transmission, and a node loop that assumes **one
    link at a time** — a relay between two peers is not testable with one board and a phone.
+
+   **`p5` is that binary and it exists** (`firmware/src/bin/p5.rs`, `firmware/README.md`
+   "The P5 node"): 512-byte value, signed announce on link-up (notification when we are the
+   peripheral, write when we are the central), one frame per write/notification into
+   `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the
+   10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
+   builds, `fmt`/`clippy -D warnings` are clean, the image is 599,584 of 4,128,768 bytes and
+   **nothing has run on hardware**. To flash it:
+   `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`, then look for
+   `P5 announce: sending our signed announce`, `P5 rx: … (peripheral link)`,
+   `P5 peer: … new=yes` and `P5 noise: handshake step …`; the known gaps (a reassembled
+   fragment set arrives as `Event::Unusable`, compiled-in identity secrets, boot-relative
+   announce timestamps) are listed in the bin's module docs and the README.
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
