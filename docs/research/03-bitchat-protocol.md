@@ -176,6 +176,15 @@ that the Swift source leaves implicit:
 0x05–0x0F are burned (0x05 was recycled twice: announce → bulkTransferResponse → fragmentStart, so
 old peers would misparse it); 0x2A/0x2B are reserved for courier spray-acks [S22].
 
+Two notes this port acts on (2026-12-13). **There is no delete or retraction type anywhere in
+this table** — a message posted to the public channel cannot be withdrawn from a peer's chat, so
+anything the board posts is permanent. And `0x21 requestSync` is what a stock app sends at us when
+it wants its neighbourhood to identify itself; `p5` answers it with an announce
+(`sync: peer asked for a sync …`). That the announce is the expected answer is **UNVERIFIED** —
+it is the only reading of "link-local sync request" that the type table supports, and the app
+did not complain, but nobody has decoded the frame's payload (the third `p5` run printed it
+through a bug that read the whole receive buffer, fixed afterwards).
+
 **Correction to the brief.** "0x01 message, 0x02 delivery ack, 0x03 read receipt" matches no current
 build. Delivery and read acks are `noiseEncrypted` payloads whose first decrypted byte is 0x03/0x02,
 not packet types. The initial July 2025 commit was JSON with `handshake 0x01, message 0x02, ack 0x03,

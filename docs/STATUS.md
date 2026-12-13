@@ -199,7 +199,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    peripheral, write when we are the central), one frame per write/notification into
    `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the
    10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
-   builds, `fmt`/`clippy -D warnings` are clean, the image is 592,656 of 4,128,768 bytes and
+   builds, `fmt`/`clippy -D warnings` are clean, the image is 591,056 of 4,128,768 bytes and
    **flashed once, fixed**: the first run died before the radio because the node's own
    construction needed a 22.9 KB stack temporary (`bringup-log.md` §6c). The node is now
    9,688 bytes, it is built first in `main`, and a host test guards the budget. To flash it:

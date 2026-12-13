@@ -597,6 +597,9 @@ macro_rules! p5 {
 /// peer cannot bury the log in a single line.
 const TEXT_LOG: usize = 96;
 
+/// `requestSync` — link-local, unimplemented in the node, answered here (`research/03` §3.2).
+const TYPE_REQUEST_SYNC: u8 = 0x21;
+
 /// Payload bytes printed when the node refuses a frame. Sixteen is enough to recognise a type
 /// by its first field and short enough that a stream of them stays readable.
 const IGNORED_HEAD: usize = 16;
@@ -644,6 +647,10 @@ const fn yes_no(value: bool) -> &'static str {
 // ---------------------------------------------------------------------------
 
 static CLOCK: NonReentrantMutex<Clock> = NonReentrantMutex::new(Clock::new());
+
+/// Whether the one-shot public hello has been posted since boot. A `static` rather than a loop
+/// local so a reconnect cannot post a second one (`POST_HELLO`).
+static HELLO_SENT: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 
 /// When we last opened a Noise handshake (boot ms), so a peer that announces every few seconds
 /// does not get one every time. See the `Event::Peer` handler.
@@ -891,6 +898,20 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             Action::Relay(len)
         }
         Event::Ignored { kind, reason } => {
+            // `0x21` is `requestSync`, which is link-local and asks exactly one thing: "tell me
+            // who you are" (research/03 §3.2). It is the only neighbourly answer to give, and
+            // it is also why a peer that re-syncs does not need us to be announcing blindly
+            // every ten seconds to stay visible. Answered before the log line so the reason
+            // (`UnknownType(33)`) is not mistaken for something actionable.
+            if kind == Some(TYPE_REQUEST_SYNC)
+                && let Some(len) = announce_frame(out)
+            {
+                p5!(
+                    "sync: peer asked for a sync (0x21), answering with our announce ({} bytes)",
+                    len
+                );
+                return Action::Reply(len);
+            }
             // The reason comes from the mesh layer and the type byte from the header, because
             // "ignored" on its own is not a fact anyone can act on: the first `p5` run logged
             // 45 unidentified frames that way and could not say whether the phone was sending
@@ -1518,8 +1539,6 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         let mut announce_pending = announce_len > 0;
         let mut announce_waiting_logged = false;
         let mut since_ms: u32 = 0;
-        // The hello is sent once per link, when the clock is known (see `HELLO`).
-        let mut hello_sent = false;
 
         let mut mtu_seen = conn.raw().att_mtu();
 
@@ -1590,11 +1609,14 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                     since_ms += POLL_PERIOD.as_millis() as u32;
                     if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
                         since_ms = 0;
-                        // Once, and only after the peer has stamped a frame for the clock: one
-                        // message is the evidence that the phone's public chat accepts our
-                        // text, and a stamp outside its ±120 s window would hide that.
-                        if !hello_sent && CLOCK.with(|clock| clock.synced()) {
-                            hello_sent = true;
+                        // Once **per boot** (not per link: a reconnect is not a reason to post
+                        // again) and only after the peer has stamped a frame, so the stamp is
+                        // inside its ±120 s window. `POST_HELLO` is off by default — see there.
+                        if POST_HELLO
+                            && !HELLO_SENT.with(|sent| *sent)
+                            && CLOCK.with(|clock| clock.synced())
+                        {
+                            HELLO_SENT.with(|sent| *sent = true);
                             match public_hello(&mut out) {
                                 Some(len) if len <= write_limit(mtu) => {
                                     p5!(
@@ -1612,7 +1634,7 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                                     write_limit(mtu),
                                     mtu
                                 ),
-                                None => hello_sent = false,
+                                None => HELLO_SENT.with(|sent| *sent = false),
                             }
                         }
                         match announce_frame(&mut announce) {
@@ -2048,8 +2070,6 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
     let mut out = [0u8; OUT_BUF];
     // Reused for the announce cadence (see `ANNOUNCE_PERIOD`), so a refresh costs no new future.
     let mut since_ms: u32 = 0;
-    // The hello is sent once per link, when the clock is known (see `HELLO`).
-    let mut hello_sent = false;
 
     // The client's `task()` is what routes GATT PDUs, notifications included, so it has to be
     // polled alongside the frame loop. `join` needs both to finish: `task()` returns when the
@@ -2148,8 +2168,11 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     since_ms += POLL_PERIOD.as_millis() as u32;
                     if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
                         since_ms = 0;
-                        if !hello_sent && CLOCK.with(|clock| clock.synced()) {
-                            hello_sent = true;
+                        if POST_HELLO
+                            && !HELLO_SENT.with(|sent| *sent)
+                            && CLOCK.with(|clock| clock.synced())
+                        {
+                            HELLO_SENT.with(|sent| *sent = true);
                             match public_hello(&mut out) {
                                 Some(len) if len <= write_limit(mtu) => {
                                     p5!(
@@ -2167,7 +2190,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                                     write_limit(mtu),
                                     mtu
                                 ),
-                                None => hello_sent = false,
+                                None => HELLO_SENT.with(|sent| *sent = false),
                             }
                         }
                         match announce_frame(&mut announce) {
@@ -2254,9 +2277,19 @@ fn announce_frame(out: &mut [u8]) -> Option<usize> {
     }
 }
 
-/// What we post once the clock is synced, so the phone's public chat shows a message from the
-/// board rather than only a peer in a list. Kept short: it also fits the first ATT write without
-/// fragmentation at any negotiated MTU above 40.
+/// Whether to post [`HELLO`] unprompted. **Off**, and it stays off unless someone is proving
+/// the public-chat path on purpose.
+///
+/// It did its job: the third `p5` run put this text in a stock app's public chat, which is P6's
+/// acceptance criterion for the send direction (`docs/bringup-log.md` §6e). But a public message
+/// is not a probe, it is a message in a channel other people read, and bitchat has **no delete**
+/// — `docs/research/03` §3.2's type table has no unsend or retraction of any kind, so a posted
+/// message cannot be taken back from a peer's chat. One hello per flash is still a hello per
+/// flash, and flashing is what we do all day.
+const POST_HELLO: bool = false;
+
+/// What we post if [`POST_HELLO`] is on. Kept short: it fits one ATT write without fragmentation
+/// at any negotiated MTU above 40.
 const HELLO: &[u8] = b"hello from bitchat-cyd (P5)";
 
 /// Build our public hello into `out`, returning its length.
