@@ -98,6 +98,7 @@ use esp_alloc as _;
 use esp_hal::clock::{ClockConfig, CpuClock, ll::BleLpClkConfig};
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal::uart::{Config as UartConfig, Uart, UartRx};
 use esp_radio::ble::controller::BleConnector;
 use esp_sync::NonReentrantMutex;
 use trouble_host::prelude::*;
@@ -465,7 +466,7 @@ fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
 
 /// The two BLE roles. Also the direction a frame is sent in, which is why the relay slot is
 /// keyed on it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LinkRole {
     Central,
     Peripheral,
@@ -856,6 +857,56 @@ static SESSION_JUST_UP: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 /// the window at its cause rather than racing a timer against the peer's patience.
 static ANNOUNCE_AFTER_SYNC: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 
+/// The peer of the most recent established session, and which link role carries it.
+///
+/// A board with no input path can only ever *answer* a message — which makes it half a client,
+/// and leaves two boards on a bench unable to start a conversation at all. The console is the
+/// missing half: `dm <text>` on UART0 seals a private message to this peer and hands it to the
+/// role loop that owns the link, so the frame leaves through the same `plan_outbound` → fragment
+/// → notify/write path an answer takes. A DM is sealed to one peer and never broadcast, so the
+/// digest rule for *public* traffic (AGENTS.md §4) does not apply: only the session peer reads it.
+static LAST_SESSION: NonReentrantMutex<Option<([u8; 8], LinkRole)>> = NonReentrantMutex::new(None);
+
+/// A frame the console queued, waiting for the role loop that owns its link.
+struct Outbound {
+    bytes: [u8; OUT_BUF],
+    len: usize,
+    role: LinkRole,
+}
+
+/// One queued frame at most: the console is a human typing, not a producer, and a deeper queue
+/// would need a policy about what to drop when it fills.
+static OUTBOUND: NonReentrantMutex<Option<alloc::boxed::Box<Outbound>>> =
+    NonReentrantMutex::new(None);
+
+/// Hand `frame` to the role loop for `role`. False when one is already queued.
+fn queue_outbound(role: LinkRole, frame: &[u8]) -> bool {
+    if frame.len() > OUT_BUF {
+        return false;
+    }
+    OUTBOUND.with(|slot| {
+        if slot.is_some() {
+            return false;
+        }
+        let mut outbound = alloc::boxed::Box::new(Outbound {
+            bytes: [0u8; OUT_BUF],
+            len: frame.len(),
+            role,
+        });
+        outbound.bytes[..frame.len()].copy_from_slice(frame);
+        *slot = Some(outbound);
+        true
+    })
+}
+
+/// Take the queued frame if it belongs to `role`.
+fn take_outbound(role: LinkRole) -> Option<alloc::boxed::Box<Outbound>> {
+    OUTBOUND.with(|slot| match slot {
+        Some(outbound) if outbound.role == role => slot.take(),
+        _ => None,
+    })
+}
+
 /// Retry every parked encrypted frame through the node now that a session exists, sending any
 /// reply through the `$send` expression (which sees the reply as `$reply`). Inlined at each role
 /// loop because the send path (`send_peripheral`/`send_central`) borrows that loop's state, and a
@@ -1041,6 +1092,63 @@ impl FrameSnapshot {
 /// its fragments); `out` receives a handshake reply, a decrypted body or a delivered public
 /// payload. The two roles differ in how bytes arrive and how they leave, not in what the bytes
 /// mean, so this is shared and the caller acts on the returned [`Action`].
+/// The next private-message id: 16 lowercase-hex bytes.
+///
+/// The id is a UTF-8 string on the wire — upstream uses a UUID and the app's
+/// `PrivateMessagePacket.decode` does `String(data:encoding:.utf8)` — so a raw binary id makes
+/// the peer drop a perfectly decrypted message silently (`docs/bringup-log.md` §6w).
+fn next_message_id() -> [u8; 16] {
+    let seq = REPLY_SEQ.with(|s| {
+        let next = s.wrapping_add(1);
+        *s = next;
+        next
+    });
+    let mut msg_id = [0u8; 16];
+    let hex = b"0123456789abcdef";
+    let a = seq.to_be_bytes();
+    let b = (boot_ms() as u32).to_be_bytes();
+    for (i, byte) in a.iter().chain(b.iter()).enumerate() {
+        msg_id[2 * i] = hex[(byte >> 4) as usize];
+        msg_id[2 * i + 1] = hex[(byte & 0x0f) as usize];
+    }
+    msg_id
+}
+
+/// Seal `text` as a text private message to `peer`, into `out`.
+///
+/// One implementation for both directions we send in: the echo of a received message and the
+/// [`TEST_DM`] the bench uses to originate one. The frame it produces is a whole `0x11`; whether
+/// it fits one ATT write or needs fragments is the transport's business (`plan_outbound`), not
+/// this function's.
+fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitchat_node::Error> {
+    let msg_id = next_message_id();
+    let reply = private_message::PrivateMessage {
+        message_id: &msg_id,
+        content: text,
+        extended: false,
+    };
+    let mut tlv = [0u8; 2 + 8 + 2 + private_message::MAX_CONTENT];
+    let tlv_len = match reply.encode(&mut tlv) {
+        Ok(len) => len,
+        // Encoding only fails when the content is longer than the TLV can hold, which the
+        // callers bound before getting here.
+        Err(_) => return Err(bitchat_node::Error::BufferTooSmall),
+    };
+    match node(|node| {
+        node.send_private(
+            peer,
+            inner::TYPE_PRIVATE_MESSAGE,
+            &tlv[..tlv_len],
+            7,
+            wall_ms(),
+            out,
+        )
+    }) {
+        Some(result) => result,
+        None => Err(bitchat_node::Error::BufferTooSmall),
+    }
+}
+
 fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRole) -> Action {
     // A fresh ephemeral per call: `bitchat-node` injects it rather than generating one (the
     // TRNG is the caller's job) and only uses it to answer a handshake's first message. The
@@ -1121,6 +1229,10 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 // A session exists now: parked encrypted frames get one retry through the node
                 // (the role loop runs `drain_stash` once it sees this flag).
                 SESSION_JUST_UP.with(|f| *f = true);
+                // Remember who we can talk to, so the console's `dm` has a destination.
+                if let Some(peer_id) = peer {
+                    LAST_SESSION.with(|slot| *slot = Some((peer_id, role)));
+                }
             }
             if len > 0 {
                 Action::Reply(len)
@@ -1184,55 +1296,17 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             let mut content = [0u8; private_message::MAX_CONTENT];
             content[..prefix.len()].copy_from_slice(prefix);
             content[prefix.len()..prefix.len() + echo_len].copy_from_slice(&text[..echo_len]);
-            // The message id is a UTF-8 string on the wire: upstream uses a UUID and the
-            // app's PrivateMessagePacket.decode does String(data:encoding:.utf8) — raw
-            // binary ids (invalid UTF-8) make it return nil and drop the message silently,
-            // which is exactly how a perfectly decrypted reply can never appear (§6w).
-            let seq = REPLY_SEQ.with(|s| {
-                let next = s.wrapping_add(1);
-                *s = next;
-                next
-            });
-            let mut msg_id = [0u8; 16];
-            let hex = b"0123456789abcdef";
-            let a = seq.to_be_bytes();
-            let b = (boot_ms() as u32).to_be_bytes();
-            for (i, byte) in a.iter().chain(b.iter()).enumerate() {
-                msg_id[2 * i] = hex[(byte >> 4) as usize];
-                msg_id[2 * i + 1] = hex[(byte & 0x0f) as usize];
-            }
-            let reply = private_message::PrivateMessage {
-                message_id: &msg_id,
-                content: &content[..prefix.len() + echo_len],
-                extended: false,
-            };
-            let mut tlv = [0u8; 2 + 8 + 2 + private_message::MAX_CONTENT];
-            match reply.encode(&mut tlv) {
-                Ok(tlv_len) => {
-                    match node(|node| {
-                        node.send_private(
-                            &from,
-                            inner::TYPE_PRIVATE_MESSAGE,
-                            &tlv[..tlv_len],
-                            7,
-                            wall_ms(),
-                            out,
-                        )
-                    }) {
-                        Some(Ok(frame_len)) => {
-                            p5!(
-                                "pm: replying to {:02x?} ({} byte 0x11 frame, text=\"ack: {}\")",
-                                from,
-                                frame_len,
-                                ascii(&text[..echo_len])
-                            );
-                            return Action::Reply(frame_len);
-                        }
-                        Some(Err(e)) => p5!("pm: could not seal the reply: {:?}", e),
-                        None => p5!("pm: the node is not initialised"),
-                    }
+            match seal_text(&from, &content[..prefix.len() + echo_len], out) {
+                Ok(frame_len) => {
+                    p5!(
+                        "pm: replying to {:02x?} ({} byte 0x11 frame, text=\"ack: {}\")",
+                        from,
+                        frame_len,
+                        ascii(&text[..echo_len])
+                    );
+                    return Action::Reply(frame_len);
                 }
-                Err(e) => p5!("pm: could not encode the reply: {:?}", e),
+                Err(e) => p5!("pm: could not seal the reply: {:?}", e),
             }
             Action::Nothing
         }
@@ -1844,6 +1918,26 @@ async fn main(_spawner: Spawner) {
     clock.ble_lp_clk = Some(BleLpClkConfig::Xtal);
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(clock));
 
+    // UART0 **before the first log line**, and that order is load-bearing.
+    //
+    // On this chip `esp_println` writes through the ROM's tx-one-char routine, which inherits
+    // whatever divider and clock this init programs — it does no configuring of its own. So
+    // configuring UART0 later resets the peripheral under a half-drained FIFO: the line being
+    // printed is truncated mid-word and every line after it is lost (observed 2026-12-13, the
+    // log stopped at `P5 hint: o`). Configure first, log second.
+    //
+    // Both halves are kept: the RX half below becomes the console, and the TX half is bound so
+    // dropping it cannot deconfigure TX out from under `esp_println`.
+    let (console_rx, uart_tx) = match Uart::new(peripherals.UART0, UartConfig::default()) {
+        Ok(uart) => uart
+            .with_tx(peripherals.GPIO1)
+            .with_rx(peripherals.GPIO3)
+            .split(),
+        // Nothing to log with: the logger *is* the thing that failed.
+        Err(_) => halt().await,
+    };
+    let _uart_tx = uart_tx;
+
     // Printed before the heap, the scheduler and the radio: if this line is missing from the
     // monitor, nothing below it ran and the problem is the console, not BLE.
     p5!("boot: esp-hal init ok (cpu 240MHz, ble_lp_clk=Xtal)");
@@ -1943,12 +2037,21 @@ async fn main(_spawner: Spawner) {
         "hint: open the bitchat app on the phone — the board advertises as a bitchat peer, accepts its link, and answers with a signed announce"
     );
 
-    // 7. Runner + both roles + status line, all forever.
+    // 7. The console: the RX half configured at the top of `main`, so this board can originate a
+    //    message and not only answer one. Its interrupts are what `into_async` installs; TX stays
+    //    with `esp_println`, one owner per direction.
+    let console_rx = console_rx.into_async();
+    p5!("console: ready on UART0 at 115200 — type help and press enter");
+
+    // 8. Runner + both roles + status line + console, all forever.
     let _ = join(
         runner.run_with_handler(&EVENTS),
         join(
             peripheral_role(&stack),
-            join(central_role(&stack), status_loop()),
+            join(
+                central_role(&stack),
+                join(status_loop(), console_loop(console_rx)),
+            ),
         ),
     )
     .await;
@@ -1956,6 +2059,134 @@ async fn main(_spawner: Spawner) {
     // Unreachable: every branch above loops forever.
     p5!("fatal: the host runner stopped; BLE is down");
     halt().await
+}
+
+/// Longest console line accepted. `dm` text is bounded by the message TLV, not by this.
+const CONSOLE_LINE: usize = 320;
+
+/// The serial console: the half of a client the board was missing.
+///
+/// Reads UART0 RX (GPIO3, the CH340's TX) asynchronously — `read_async` yields to the executor
+/// instead of blocking it, which a polling read would do to both role loops — and turns each line
+/// into a command. Commands are deliberately few: this is a bench interface, and every command is
+/// another way to break a running experiment.
+///
+/// ```text
+///   dm <text>   seal a private message to the peer of the last established session
+///   status      links, MTUs, session count, clock state, who we last sessioned with
+///   announce    ask both role loops to re-announce on their next tick
+///   help        this list
+/// ```
+async fn console_loop(mut rx: UartRx<'static, esp_hal::Async>) {
+    let mut line = [0u8; CONSOLE_LINE];
+    let mut len = 0usize;
+    let mut chunk = [0u8; 32];
+    loop {
+        let read = match rx.read_async(&mut chunk).await {
+            Ok(0) => continue,
+            Ok(read) => read,
+            Err(e) => {
+                p5!("console: rx error {:?}", e);
+                continue;
+            }
+        };
+        for &byte in &chunk[..read] {
+            match byte {
+                // `\r\n` from a terminal, `\n` from a pipe: both end a line.
+                b'\r' => {}
+                b'\n' => {
+                    if len > 0 {
+                        match core::str::from_utf8(&line[..len]) {
+                            Ok(text) => console_command(text),
+                            Err(_) => p5!("console: dropped a line that was not utf-8"),
+                        }
+                    }
+                    len = 0;
+                }
+                _ => {
+                    if len < line.len() {
+                        line[len] = byte;
+                        len += 1;
+                    } else {
+                        // Resynchronise on a newline rather than running the tail of a long line
+                        // as a command.
+                        p5!("console: line longer than {} bytes, dropped", CONSOLE_LINE);
+                        len = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn console_command(text: &str) {
+    let command = text.trim();
+    match command {
+        "" => {}
+        "help" => p5!("console: dm <text> | status | announce | help"),
+        "status" => console_status(),
+        "announce" => {
+            ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
+            p5!("console: announce requested — it goes out on the next tick of a live link");
+        }
+        _ => match command.strip_prefix("dm ") {
+            Some(body) if !body.trim().is_empty() => console_dm(body),
+            _ => p5!("console: unknown command {command:?} (try help)"),
+        },
+    }
+}
+
+fn console_status() {
+    let sessions = node(|n| n.session_count()).unwrap_or(0);
+    let session = LAST_SESSION.with(|slot| *slot);
+    stats(|st| {
+        p5!(
+            "console: links central={} peripheral={} mtu={}/{} sessions={} clock={} session={:?}",
+            st.central_up,
+            st.peripheral_up,
+            st.central_mtu,
+            st.peripheral_mtu,
+            sessions,
+            clock_state(),
+            session
+        )
+    });
+}
+
+/// `dm <text>`: seal a text message to the last session peer and queue it for its link.
+fn console_dm(body: &str) {
+    let Some((peer, role)) = LAST_SESSION.with(|slot| *slot) else {
+        p5!("console: no session yet — dm needs one (watch for SESSION UP)");
+        return;
+    };
+    // Bound to what one content TLV carries, on a character boundary so the text stays UTF-8.
+    let mut end = core::cmp::min(body.len(), private_message::MAX_CONTENT);
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < body.len() {
+        p5!(
+            "console: text truncated to {} bytes (a content TLV holds {})",
+            end,
+            private_message::MAX_CONTENT
+        );
+    }
+    let mut frame = [0u8; OUT_BUF];
+    match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
+        Ok(len) => {
+            if queue_outbound(role, &frame[..len]) {
+                p5!(
+                    "console: queued a {} byte DM to {:02x?} on the {:?} link; it leaves on the next tick",
+                    len,
+                    peer,
+                    role
+                );
+            } else {
+                p5!("console: a frame is already queued — wait for it to leave");
+            }
+        }
+        Err(e) => p5!("console: could not seal the DM: {:?}", e),
+    }
 }
 
 /// Wait forever. Used where a failure leaves nothing sensible to do; the log line printed just
@@ -2273,6 +2504,15 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                                     LinkRole::Peripheral,
                                     reply = send_peripheral(&server, stack, mtu, reply)
                                 );
+                            }
+                            // A frame the console queued for this link.
+                            if let Some(out) = take_outbound(LinkRole::Peripheral) {
+                                p5!(
+                                    "console: sending a {} byte frame on the peripheral link",
+                                    out.len
+                                );
+                                let _ = send_peripheral(&server, stack, mtu, &out.bytes[..out.len])
+                                    .await;
                             }
                         }
                     } else if handle == cccd_handle {
@@ -2746,6 +2986,14 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                                 LinkRole::Central,
                                 reply = send_central(&client, handle, mtu, reply)
                             );
+                        }
+                        // A frame the console queued for this link.
+                        if let Some(out) = take_outbound(LinkRole::Central) {
+                            p5!(
+                                "console: sending a {} byte frame on the central link",
+                                out.len
+                            );
+                            let _ = send_central(&client, handle, mtu, &out.bytes[..out.len]).await;
                         }
                     }
                 }

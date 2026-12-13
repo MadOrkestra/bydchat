@@ -930,6 +930,37 @@ that, not a dead firmware. And with a link up, `p5` drops its advertiser (§ "ad
 so the phone does not recycle the link"), so two boards cannot discover each other while the
 phone holds both: a c1↔c2 test needs the app out of the picture.
 
+## 6zb (fourth addendum). `p5` gets a console, so a board can start a conversation (2026-12-13)
+
+Console: `logs/console-v2-20261213.log`. `p5` only ever **answered** a message: there was no
+input path at all (no touch UI, no buttons, no console), so two boards on the bench could not say
+anything to each other — each could only echo what a phone sent it. `p5` now reads **UART0 RX**
+(GPIO3, the CH340's TX) asynchronously and takes four commands:
+
+| command | effect |
+|---|---|
+| `dm <text>` | seal a text DM to the peer of the last established session, queue it for the role loop that owns that link |
+| `status` | links, MTUs, session count, clock state, last session peer |
+| `announce` | re-announce on the next tick of a live link |
+| `help` | the list |
+
+Verified on c1 by typing at the board through `espflash monitor` (2026-12-13): `help` answered,
+`status` answered (`links central=true peripheral=false mtu=23/0 sessions=0 clock=unsynced`), and
+the boot log is complete. The frame leaves through the same `plan_outbound` → fragment →
+notify/write path an answer takes, so a console DM exercises the real transport.
+
+**Trap, and it cost two flashes:** configure UART0 **before the first log line**. On this chip
+`esp_println` writes through the ROM's tx-one-char routine and does no configuring of its own, so
+it inherits whatever divider the init programs. Configuring UART0 later resets the peripheral
+under a half-drained FIFO: the line in flight is truncated mid-word and **every line after it is
+lost** — the log stopped dead at `P5 hint: o`, twice, which looks like a hang and is not. Fix:
+`Uart::new(UART0, ..).with_tx(GPIO1).with_rx(GPIO3).split()` at the top of `main`, keep the TX half
+bound so dropping it cannot deconfigure TX, and give the RX half to the console via `into_async`.
+`esp_hal::pac` is `pub(crate)`, so reading the RX FIFO behind esp-hal's back is not an option.
+
+Cost of the console: image 607,664 → 634,192 bytes (15.36 %). Still unproven: a **c1↔c2** session
+— the two boards cannot find each other while the phone holds them (see §6za).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
