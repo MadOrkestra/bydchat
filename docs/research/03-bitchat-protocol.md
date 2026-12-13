@@ -510,6 +510,20 @@ boot_ms` from the stamps on received frames (one announce is enough) and shifts 
 peer's ±120 s window; unsynced it reports so instead of pretending. The argument and its tests are
 in `crates/bitchat-node/src/clock.rs`.
 
+Point 8's second half was the missing piece for private messages, found 2026-12-13 after twelve board
+flashes that completed XX on our side but never saw a single `0x11` decrypt: the official
+Noise vectors prove the *handshake* and the *spec* transport, but a stock app frames every
+`noiseEncrypted` payload as `[4-byte BE nonce][ciphertext][16-byte tag]` and reads the nonce back
+from the payload behind a 1,024-message replay window (`NoiseCipherState` with
+`useExtractedNonce: true`, set by `NoiseSession.completeHandshake` →
+`getTransportCiphers(useExtractedNonce: true)`; present at pinned commit `669d5ea1` **and** in
+released tag `v2.2.1`, and `NoiseSecurityConstants.transportCiphertextOverhead == 20`). Plain
+spec transport — implicit nonces, `ciphertext || tag` only — can never decrypt such a payload, in
+either direction. Implemented as `HandshakeState::into_transport_bitchat` in `bitchat-noise`
+(used by `bitchat-node`'s session), pinned by `bitchat_transport_is_the_vector_ciphertext_with_a_nonce_prefix`:
+against the cacophony transcript, every bitchat-mode message is `BE32(nonce) ++ <the vector's
+spec ciphertext>`, byte for byte.
+
 ---
 
 ## 8. Gotchas for non-Apple implementations

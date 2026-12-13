@@ -694,6 +694,157 @@ Expected strings and what each means: `Per-peer handshake rate limit exceeded` (
 `readMessage` failure (crypto, which would contradict §6r's table), or **nothing at all** (the
 frames are not reaching its handler — then the fault is in the BLE layer, not the protocol).
 
+**Postscript (2026-12-13, from source, not from the board):** the reason no `0x11` payload could
+ever have decrypted here is found — a stock app frames every `noiseEncrypted` payload as
+`[4-byte BE nonce][ciphertext][16-byte tag]` with a 1,024-message replay window
+(`useExtractedNonce: true`, upstream `NoiseSession.swift:127` / `NoiseProtocol.swift:476,749` at
+`669d5ea1` and in tag `v2.2.1`), while this port's `bitchat-noise` transport implemented only the
+spec's implicit-nonce framing. The handshake churn above may still have an app-side component, but
+the `pm:` path was broken by our framing regardless. Fixed as `into_transport_bitchat()`
+(host-pinned against the cacophony vector; `docs/research/03` §7 point 8, `docs/STATUS.md`).
+
+## 6s. Thirteenth P5 run — the app never even received our message 2 (2026-12-13)
+
+Console: `logs/flash-p5-20261213T175307Z.log`. Same symptom as §6r (app stuck on
+"establishing encryption", sends message 1 as a padded 256-byte frame in two fragments, we answer
+`step=1 reply_len=126`, then the app hangs up without ever sending message 3; `sessions=0`
+throughout). Reading `p5`'s own outbound path against upstream's `BLEOutboundFragmentPlanner.swift`
+found why: **our fragments were not frames**. `build_fragments` staged only the 13-byte fragment
+header + chunk (`fragment::write`) and wrote that raw to the characteristic — no version/type
+`0x20`/sender/recipient header — so the app's decoder read the fragment ID's first byte as the
+protocol version and discarded every fragment; the message-2 set never assembled. Two more
+latent bugs in the same path: `chunk_limit` sized from the MTU instead of the write limit
+(`mtu − 43` = 208 instead of `write_limit − 43` = 205 — the app's own observed chunk at MTU
+251 — so a properly framed fragment would have been 251 bytes and silently truncated to 248
+by the host), and fragment envelopes did not carry the recipient ID (upstream's
+`makeFragmentPacket` preserves it on every fragment of a directed packet).
+
+Fixed: `fragment::write_frame` in `bitchat-proto` builds a complete `0x20` frame copying the
+original's sender/recipient/timestamp/TTL (host-tested: decodes as a frame, keeps the recipient,
+payload round-trips through `parse`), `p5` uses it, `chunk_limit` is `write_limit(mtu) − 43`, and
+the pad-to-256 handshake experiment is reverted — at MTU 251 a bare 126-byte message 2 fits one
+248-byte write, and a bare message 1 is the one shape the app has twice answered (§6i/§6j).
+`cargo +esp build`/`clippy -D warnings` and the host suites pass (2026-12-13).
+
+## 6t. Fourteenth P5 run — message 2 was well-framed but stamped 1970 (2026-12-13)
+
+Console: `logs/flash-p5-20261213T180301Z.log`. With §6s's framing fixes in, our message-2
+reply left as one bare 126-byte `0x10` frame (`step=1 reply_len=126`, `fragments=0`) — and the
+app *still* never sent message 3 (`sessions=0` throughout, repeated fresh message 1s, link hang-ups).
+Reading `p5`'s clock plumbing against the app's ingress checks found the last gate: `p5`'s
+`node_on_frame` passed `Instant::now().as_millis()` — **boot-relative uptime, ~70 000 ms, i.e.
+January 1970** — as `now_ms` to `Node::on_frame`, and `encode_handshake` stamps the reply with
+exactly that value. The app's `BLEIngressLinkRegistry.validatePayload` drops any frame whose
+stamp is more than ±120 s from its own clock, silently ("Packet timestamp skewed by …ms"). That
+is the whole asymmetry the logs had been showing: our announces and `begin_handshake` message 1
+were stamped `wall_ms()` (peer-synced) and *were* accepted — the app answered our message 1 in
+§6i/§6j — while every `on_frame` reply (message 2/3) carried uptime and was discarded before
+crypto. One-line fix: `node_on_frame` now passes `wall_ms()` (`firmware/src/bin/p5.rs`);
+`expire_peers` keeps `boot_ms()` (monotonic is all expiry needs). `bitchat-node` already pins
+"replies carry the caller's clock" (`handshake_and_private_frames_carry_the_callers_clock`), so
+the node layer was never the suspect — the transport fed it the wrong clock.
+`cargo +esp build`/`clippy -D warnings` pass (2026-12-13).
+
+## 6u. Fifteenth P5 run — the app is encrypted, we are not: fragment-flood eviction (2026-12-13)
+
+Console: `logs/flash-p5-20261213T181313Z.log`. Big change: the phone's chat now shows as
+**encrypted** — the timestamp fix (§6t) worked, the app completed XX as initiator and flooded its
+queued ciphertexts (105 `0x11` fragments). But `sessions=0` on our side the whole run: we answered
+message 1 (`step=1 reply_len=126`), the app sent message 3 as a padded 256-byte frame in two
+fragments — only the first (`id=[201,194,…]`, `original_type: 16`) arrived; its second never
+did — and then ~73 encrypted fragment sets poured in. Our reassembler holds
+[`MAX_CONCURRENT = 4`](crates/bitchat-mesh/src/reassembly.rs) slots and evicted the **oldest**
+set on every new one, so the half-parked handshake set was evicted before its second fragment
+could land (32 `0x11` second fragments logged `FragmentPending` because their sets were already
+gone; 5 completed sets were dropped `NoSession`). The app never resends message 3, so we sat at
+`sessions=0` while the phone believed the session was up.
+
+Fixed two ways: (1) eviction now prefers the oldest **non-handshake** set — a `0x10` set is
+evicted only if every slot holds one (host test
+`a_handshake_set_is_not_evicted_by_a_flood_of_encrypted_sets`); (2) `p5` now answers the app's
+own recovery rule — a `0x11` that fails with `NoSession` means the peer has a session and we
+don't, so we open XX ourselves, throttled by the existing retry timer
+(`BLENoisePacketHandler`: "without session; initiating handshake"). Also pinned the app's
+acceptance gates against our frames in `bitchat-node` loopback
+(`a_stock_apps_gates_accept_our_handshake_reply_and_dm_wire_shape`: recipient, ±120 s stamp,
+96-byte message 2, `[BE nonce][ct][tag]` on `0x11`). All host suites, `cargo +esp build`,
+clippy `-D warnings`, fmt pass (2026-12-13).
+
+## 6v. Sixteenth P5 run — the self-heal trigger read a mutated buffer (2026-12-13)
+
+Console: `logs/flash-p5-20261213T183018Z.log`. The app again completed XX on its side and sent
+`0x11` fragments (`NoSession` here, `sessions=0` throughout), but our §6u self-heal ("start XX
+on a `0x11` with `NoSession`") did **not** fire, unlike the previous run. Cause: the trigger
+decoded the sender from `frame[..received]` *after* `Node::on_frame` had rebuilt the
+reassembled frame into that buffer in place, so the slice was a truncated mix of fragment and
+rebuilt frame, `frame::decode` failed, and the sender came back `None`. Fixed by capturing the
+sender before the node runs (`sender_id` in `node_on_frame`). `cargo +esp build`, clippy
+`-D warnings`, fmt, host suites all green (2026-12-13).
+
+## 6w. Seventeenth P5 run — board fully works; the reply's message id was not UTF-8 (2026-12-13)
+
+Console: `logs/flash-p5-20261213T184632Z.log`. Complete success on the board: `step=2 …
+established=yes sessions=1`, two `SESSION UP` (the app sent inner 0x21 — it established and
+authenticated us), `pm: … text="yolo"` decrypted, and `pm: replying … (72 byte 0x11 frame)` sent
+without panic. The phone still showed nothing. Cause found in the app's parser:
+`PrivateMessagePacket.decode` does `String(data: value, encoding: .utf8)` for the message ID and
+returns nil (dropping the message) on invalid UTF-8; our auto-reply used raw binary id bytes.
+Upstream uses `UUID().uuidString`. Fixed: the reply id is now 16 ASCII hex chars. `cargo +esp
+build`, clippy `-D warnings`, fmt green (2026-12-13).
+
+## 6x. Eighteenth P5 run — reply sorted above the sent message: stale stamps moved our clock (2026-12-13)
+
+Console: `logs/flash-p5-20261213T184632Z.log` (session + `pm:` + `ack` reply all worked). The
+phone showed the reply **above** the message it answered, i.e. our reply's frame timestamp was
+older than the sent message's. Cause: the app re-sends *stored* packets with their **original**
+timestamps (`GossipSyncManager._handleRequestSync` resends the stored packet with only
+`ttl`/`isRSR` changed; queued DMs likewise keep their send-time stamp), and `p5` fed every
+foreign frame's stamp into `Clock::observe` — a stale sample differed from the running offset by
+more than `RESYNC_MS` and was adopted, dragging our offset backward, so our reply was stamped in
+the past. Fix in `bitchat-node::Clock`: a sample may only move the offset **forward** (or within
+jitter); backward jumps are stale frames and are ignored (a real clock never runs backward).
+Host test `a_stale_resent_frame_never_drags_the_offset_backward` pins it. All suites, `cargo +esp
+build`, clippy `-D warnings`, fmt green (2026-12-13).
+
+## 6y. Eighteenth P5 run — pending messages after a link drop: stale-session recovery (2026-12-13)
+
+Console: `logs/flash-p5-20261213T185516Z.log`. First full loop on the board: `step=3
+established=yes sessions=1`, `SESSION UP`, `pm: text="hey"` → `pm: replying … "ack: hey"` → the
+app's delivered receipt (`kind=0x03`) came back, twice (`hey`, `boop`). The remaining gap the
+owner reported: after the phone drops the link (it does every ~15–50 s) and reconnects with a
+pending message, the app re-initiates XX and — as initiator — establishes by *writing* message 3,
+which can be lost to us; we then hold the OLD session while it holds the NEW one, so its pending
+DM fails here with `DecryptFailed` (line 413) and our replies are sealed under keys it no longer
+has — "message gets sent, no message back". Fix, mirroring the app's own recovery
+(`BLENoisePacketHandler`: "Failed to decrypt … clearing session and re-initiating handshake"):
+`Node::drop_session` (new, host-tested) and `p5` now drop the stale session on `DecryptFailed` and
+treat both `NoSession` and `DecryptFailed` on a `0x11` as the trigger to re-open XX (throttled
+5 s). The app resends its queued DMs on each reconnect, so once the sessions converge the backlog
+decrypts and is answered. All suites, `cargo +esp build`, clippy `-D warnings`, fmt green
+(2026-12-13).
+
+## 6z. Nineteenth P5 run — stop the phone recycling our central link; initiate XX ourselves (2026-12-13)
+
+Console: `logs/flash-p5-20261213T190115Z.log` (short run: link cycled, one NoSession trigger at
+line 214, no session established before the window closed). Two changes from the log correlation
+across all runs to date: peripheral-role links (phone connects to us) were **never** dropped in
+any run; central-role links (we dial the phone) were terminated by the phone 5–9 times per run,
+every ~15–30 s. Cause: while our central link is up we keep advertising, so the phone's scanner
+re-discovers us as a peripheral candidate, and its connection scheduler answers a re-discovered
+already-connected peer with `cancelStaleConnection` (upstream
+`BLEConnectionScheduler.swift:138`) — it recycles the link. Fix 1: the peripheral role now
+advertises only while `links == 0`, and while waiting in `accept()` it re-checks the link count
+twice a second; if the central side brought a link up, the accept future (which owns the
+advertiser) is dropped and advertising stops for the life of that link (trouble-host 0.8
+`Advertiser::drop` cancels advertising). Fix 2: `INITIATE_XX` is back on — on meeting a peer with
+no session we now send XX message 1 ourselves instead of waiting for the app's queued DMs to
+drive it, because on a short link window the app's message 1 can be lost and the window closes
+first (the 19:01 run). The crossed-initiation case is safe: the app's arbiter keeps the lower
+peer ID as initiator (`e0ab…` < our `fad8…`), so while its own handshake is in flight it
+ignores our message 1 and we answer its message 1 instead — both paths converge on one session.
+The NoSession/DecryptFailed → drop-session + re-open-XX trigger stays as the backstop. All
+suites, `cargo +esp build`, clippy `-D warnings`, fmt green (2026-12-13).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

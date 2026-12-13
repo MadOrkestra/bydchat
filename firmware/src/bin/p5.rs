@@ -241,6 +241,10 @@ const FRAGMENT_MAX: usize = 4;
 /// Raising the pool MTU means raising this constant with it.
 const FRAGMENT_MAX_CHUNK: usize = 208;
 
+/// Largest one staged fragment can occupy: a directed v1 frame's envelope (30 bytes:
+/// 14 header + 8 sender + 8 recipient) + the 13-byte fragment header + the chunk.
+const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT_MAX_CHUNK;
+
 // ---------------------------------------------------------------------------
 // Identity. DEVELOPMENT CONSTANTS — see the module docs.
 // ---------------------------------------------------------------------------
@@ -485,6 +489,11 @@ fn set_mtu(role: LinkRole, mtu: u16) {
     });
 }
 
+/// How many links are currently up (0, 1 or 2).
+fn links_up() -> u8 {
+    stats(|s| s.links())
+}
+
 /// Snapshot of the counters the status line needs, taken in one lock so the line is
 /// consistent and the UART write does not happen while the lock is held.
 struct Snapshot {
@@ -638,8 +647,8 @@ const TEXT_LOG: usize = 96;
 
 /// `requestSync` — link-local, unimplemented in the node, answered here (`research/03` §3.2).
 const TYPE_REQUEST_SYNC: u8 = 0x21;
-/// `noiseHandshake`: the only other frame type besides `noiseEncrypted` that a stock peer pads.
-const TYPE_NOISE_HANDSHAKE: u8 = 0x10;
+/// `noiseEncrypted`: an encrypted frame we cannot open is the trigger for a fresh XX above.
+const TYPE_NOISE_ENCRYPTED: u8 = 0x11;
 
 /// Payload bytes printed when the node refuses a frame. Sixteen is enough to recognise a type
 /// by its first field and short enough that a stream of them stays readable.
@@ -692,8 +701,14 @@ static CLOCK: NonReentrantMutex<Clock> = NonReentrantMutex::new(Clock::new());
 /// When we last opened a Noise handshake (boot ms), so a peer that announces every few seconds
 /// does not get one every time. See the `Event::Peer` handler.
 static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(None);
-/// Minimum gap between handshake attempts to the same peer.
-const HANDSHAKE_RETRY_MS: u64 = 15_000;
+
+/// Sequence number for the message ids of our auto-replies, so each reply is its own message.
+static REPLY_SEQ: NonReentrantMutex<u32> = NonReentrantMutex::new(0);
+/// Minimum gap between handshake attempts to the same peer. The app drops and re-establishes
+/// the link every ~15–30 s on its own, so a NoSession-triggered XX that lands just before a
+/// disconnect must be re-armed quickly on the next one — 5 s still keeps a flood of `0x11`s from
+/// minting a handshake per frame (`docs/bringup-log.md` §6v).
+const HANDSHAKE_RETRY_MS: u64 = 5_000;
 
 /// How often a `requestSync` may be answered with an announce.
 ///
@@ -707,15 +722,15 @@ static SYNC_ANSWERED_AT: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new
 
 /// Whether this node opens a Noise handshake of its own when it meets a peer.
 ///
-/// Off, and that is an experiment with a mechanism behind it. A stock app opens XX when it has
-/// something to send — an undelivered private message is enough — so with this node *also*
-/// opening one, the peer holds an outgoing handshake of its own while it answers ours. Two
-/// simultaneous XX handshakes per peer, two sessions derived from different ephemerals, and the
-/// app's UI sitting on "establishing encryption" is what that looks like from the outside
-/// (`docs/bringup-log.md` §6p). A peer that only ever answers cannot collide with the peer that
-/// drives the handshake, and the app has three queued messages for this board, so it will
-/// drive it.
-const INITIATE_XX: bool = false;
+/// On. A stock app opens XX when it has something to send, but on a short link window its
+/// message 1 can be lost and the window closes before it retries (`docs/bringup-log.md` §6y:
+/// the 19:01 run lost exactly that race), so this node also opens one as soon as it meets a
+/// peer and no session exists. The crossed-initiation case is safe: the app's arbiter keeps
+/// the lower peer ID as initiator (its `e0ab…` sorts before our `fad8…`), so while its own
+/// handshake is in flight it ignores our message 1 and we answer its message 1 instead —
+/// both paths converge on one session. The NoSession/DecryptFailed trigger in the `0x11`
+/// handler remains as the backstop (`docs/bringup-log.md` §6v).
+const INITIATE_XX: bool = true;
 
 /// Boot-relative milliseconds, the only time this board can measure on its own.
 fn boot_ms() -> u64 {
@@ -834,12 +849,30 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
     // module docs).
     let mut ephemeral = [0u8; 32];
     Rng::new().read(&mut ephemeral);
-    let now_ms = Instant::now().as_millis();
+    // `wall_ms()`, not `Instant::now()`: everything the node *answers* with (handshake
+    // replies above all) is stamped with this value, and a stock peer silently drops a
+    // frame whose stamp is more than ±120 s from its own clock
+    // (`BLEIngressLinkRegistry.validatePayload`). Raw uptime is ~1970 and was exactly why
+    // the app answered our `begin_handshake` message 1 (stamped `wall_ms()`) but never our
+    // message 2/3 replies (`docs/bringup-log.md` §6t). `clock_observe` above has already
+    // run for this frame, so the offset is fresh. Mesh expiry keeps `boot_ms()` — monotonic
+    // is all it needs.
+    let now_ms = wall_ms();
 
     // Learn the peer's clock from its stamp before the node reads the frame, so anything we
     // send in this wake-up (a handshake reply, our next announce) is already stamped in its
     // window. `frame::decode` is a header parse with no allocation; the node decodes again
     // because it owns the policy, and this copy is only for the timestamp.
+    // The sender of the frame as it arrived, captured before the node touches the buffer: a
+    // reassembled frame replaces its fragments in place, so decoding `frame` after `on_frame`
+    // reads the rebuilt frame, not the one that arrived (§6u — that is why the NoSession
+    // handshake trigger once read a truncated buffer and never fired).
+    let sender_id = frame::decode(&frame[..received]).ok().map(|header| {
+        let mut id = [0u8; 8];
+        let n = core::cmp::min(header.sender.len(), 8);
+        id[..n].copy_from_slice(&header.sender[..n]);
+        id
+    });
     if let Ok(header) = frame::decode(&frame[..received])
         && header.sender != node(|n| n.peer_id()).unwrap_or([0u8; 8])
     {
@@ -937,6 +970,66 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 len,
                 ascii(&text[..n])
             );
+            // Answer a text DM with a text DM, so the send path is exercised over the air and
+            // the phone's chat shows a message from us (it cannot reply to what it never got).
+            // The reply is its own PrivateMessagePacket: TLV 0x00 = message id (fresh, from the
+            // boot counter), TLV 0x01 = content ("ack: <their text>", capped at 255 bytes).
+            let prefix = b"ack: ";
+            let room = private_message::MAX_CONTENT.saturating_sub(prefix.len());
+            let echo_len = core::cmp::min(n, room);
+            let mut content = [0u8; private_message::MAX_CONTENT];
+            content[..prefix.len()].copy_from_slice(prefix);
+            content[prefix.len()..prefix.len() + echo_len].copy_from_slice(&text[..echo_len]);
+            // The message id is a UTF-8 string on the wire: upstream uses a UUID and the
+            // app's PrivateMessagePacket.decode does String(data:encoding:.utf8) — raw
+            // binary ids (invalid UTF-8) make it return nil and drop the message silently,
+            // which is exactly how a perfectly decrypted reply can never appear (§6w).
+            let seq = REPLY_SEQ.with(|s| {
+                let next = s.wrapping_add(1);
+                *s = next;
+                next
+            });
+            let mut msg_id = [0u8; 16];
+            let hex = b"0123456789abcdef";
+            let a = seq.to_be_bytes();
+            let b = (boot_ms() as u32).to_be_bytes();
+            for (i, byte) in a.iter().chain(b.iter()).enumerate() {
+                msg_id[2 * i] = hex[(byte >> 4) as usize];
+                msg_id[2 * i + 1] = hex[(byte & 0x0f) as usize];
+            }
+            let reply = private_message::PrivateMessage {
+                message_id: &msg_id,
+                content: &content[..prefix.len() + echo_len],
+                extended: false,
+            };
+            let mut tlv = [0u8; 2 + 8 + 2 + private_message::MAX_CONTENT];
+            match reply.encode(&mut tlv) {
+                Ok(tlv_len) => {
+                    match node(|node| {
+                        node.send_private(
+                            &from,
+                            inner::TYPE_PRIVATE_MESSAGE,
+                            &tlv[..tlv_len],
+                            7,
+                            wall_ms(),
+                            out,
+                        )
+                    }) {
+                        Some(Ok(frame_len)) => {
+                            p5!(
+                                "pm: replying to {:02x?} ({} byte 0x11 frame, text=\"ack: {}\")",
+                                from,
+                                frame_len,
+                                ascii(&text[..echo_len])
+                            );
+                            return Action::Reply(frame_len);
+                        }
+                        Some(Err(e)) => p5!("pm: could not seal the reply: {:?}", e),
+                        None => p5!("pm: the node is not initialised"),
+                    }
+                }
+                Err(e) => p5!("pm: could not encode the reply: {:?}", e),
+            }
             Action::Nothing
         }
         Event::Public {
@@ -1084,6 +1177,59 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                     &frame[..core::cmp::min(received, IGNORED_HEAD)],
                 );
             }
+            // An encrypted frame we cannot open — no session, or a session whose keys no longer
+            // match — means the peer's half of XX completed into a *different* session than
+            // ours: after a link drop the app re-handshakes and, as initiator, establishes by
+            // *writing* message 3, which can be lost to us, leaving us on the stale session
+            // (`DecryptFailed`, §6y). The stock app answers exactly this by clearing the
+            // session and re-initiating ("Failed to decrypt … clearing session and
+            // re-initiating handshake", `BLENoisePacketHandler.handleEncrypted`), so we do too:
+            // drop the stale session, then open XX ourselves (the app is established, not
+            // handshaking, so its crossed-initiation arbiter does not ignore our message 1).
+            // Throttled by the retry timer so a flood mints one handshake, not fifty.
+            if kind == Some(TYPE_NOISE_ENCRYPTED)
+                && matches!(
+                    reason,
+                    bitchat_node::Ignored::NoSession | bitchat_node::Ignored::DecryptFailed
+                )
+            {
+                let sender = sender_id;
+                if matches!(reason, bitchat_node::Ignored::DecryptFailed)
+                    && let Some(peer) = sender
+                {
+                    let dropped = node(|n| n.drop_session(&peer)).unwrap_or(false);
+                    if dropped {
+                        p5!(
+                            "noise: dropped stale session with {:02x?} after DecryptFailed",
+                            peer
+                        );
+                    }
+                }
+                let sessions = node(|n| n.session_count()).unwrap_or(0);
+                let due = HANDSHAKE_RETRY.with(|last| match *last {
+                    None => true,
+                    Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
+                });
+                if let (Some(peer), true) = (sender, sessions == 0 && due) {
+                    let mut ephemeral = [0u8; 32];
+                    Rng::new().read(&mut ephemeral);
+                    match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
+                        Some(Ok(len)) => {
+                            HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
+                            p5!(
+                                "noise: peer sent 0x11 with no session — starting XX with {:02x?} ({} byte frame, XX message 1)",
+                                peer,
+                                len
+                            );
+                            return Action::Reply(len);
+                        }
+                        Some(Err(e)) => {
+                            p5!("noise: could not start XX with {:02x?}: {:?}", peer, e)
+                        }
+                        None => p5!("noise: the node is not initialised"),
+                    }
+                }
+            }
             Action::Nothing
         }
         Event::Unusable => {
@@ -1116,13 +1262,17 @@ const fn write_limit(mtu: u16) -> usize {
 }
 
 /// Fragment chunk size at this MTU: `limit − 43` (research/03 §7 point 10 — the figure that
-/// leaves room for a fragment's own frame: 22-byte v1 header + 13-byte fragment header).
+/// leaves room for a fragment's own frame: v1 header + sender + optional recipient + 13-byte
+/// fragment header; at MTU 251 with a directed recipient that is 30 + 13, so the chunk is
+/// 248 − 43 = 205 — exactly the chunk size the app itself used on the wire, §6n).
 ///
+/// The limit is the *write* limit (`mtu − 3` for the ATT PDU), not the MTU: sizing from the
+/// MTU puts three bytes too many in each fragment and the host silently truncates the PDU.
 /// Clamped to [`FRAGMENT_MAX_CHUNK`] so the staging buffer is bounded, and floored at 1 so a
 /// nonsense MTU cannot divide by zero; a frame that then needs more than [`FRAGMENT_MAX`]
 /// fragments is refused by [`plan_outbound`], with a log line.
 const fn chunk_limit(mtu: u16) -> usize {
-    let chunk = (mtu as usize).saturating_sub(43);
+    let chunk = write_limit(mtu).saturating_sub(43);
     let chunk = if chunk > FRAGMENT_MAX_CHUNK {
         FRAGMENT_MAX_CHUNK
     } else {
@@ -1146,9 +1296,12 @@ fn next_frag_id() -> [u8; fragment::FRAGMENT_ID_LEN] {
 /// Build the fragments of one frame into `staging`, recording each fragment's
 /// `(offset, len)` in `marks`, and return how many were written.
 ///
-/// Sync on purpose: `fragment::split` takes a callback and each fragment has to be *sent*
-/// before the next is built, which a callback cannot do. The 13-byte header, the
-/// index/total arithmetic and the bounds checks all come from `bitchat_proto::fragment`.
+/// Every fragment is a **complete `0x20` frame** (`fragment::write_frame`), copying the
+/// original frame's sender/recipient/timestamp/TTL — a bare 13-byte fragment payload is
+/// not a frame, the peer's decoder reads its first byte as the protocol version and
+/// drops the set (`docs/bringup-log.md` §6s). Sync on purpose: `fragment::split` takes a
+/// callback and each fragment has to be *sent* before the next is built, which a
+/// callback cannot do.
 fn build_fragments(
     bytes: &[u8],
     chunk: usize,
@@ -1157,12 +1310,15 @@ fn build_fragments(
     marks: &mut [(usize, usize); FRAGMENT_MAX],
 ) -> Result<usize, fragment::Error> {
     // The fragment header carries the frame type of what is being rebuilt, so the frame has
-    // to decode before it can be split at all.
-    let original_type = match frame::decode(bytes) {
-        Ok(decoded) => decoded.kind,
+    // to decode before it can be split at all; its envelope fields ride on every fragment.
+    let original = match frame::decode(bytes) {
+        Ok(decoded) => decoded,
         Err(_) => return Err(fragment::Error::Truncated),
     };
-    let stride = fragment::FRAGMENT_HEADER_LEN + chunk;
+    // A directed frame's envelope is 8 bytes wider, and the stride has to leave room for
+    // it, so size the stride from the frame we actually emit, not from a bare payload.
+    let stride =
+        original.encoded_len() - original.payload.len() + fragment::FRAGMENT_HEADER_LEN + chunk;
     let mut written = 0usize;
     fragment::split(bytes, chunk, |index, total, piece| {
         if written >= FRAGMENT_MAX {
@@ -1173,12 +1329,12 @@ fn build_fragments(
         if end > staging.len() {
             return Err(fragment::Error::BufferTooSmall);
         }
-        let len = fragment::write(
+        let len = fragment::write_frame(
             &mut staging[offset..end],
+            &original,
             id,
             index,
             total,
-            original_type,
             piece,
         )?;
         marks[written] = (offset, len);
@@ -1201,43 +1357,13 @@ enum Plan {
 /// Decide how `bytes` leaves, and stage the fragments if it needs more than one write.
 ///
 /// Shared by both roles so the two directions cannot drift apart in chunk size or in what
-/// they refuse.
-/// Largest padded frame this will produce: one 256-byte bucket.
-const HANDSHAKE_PADDED_MAX: usize = 256;
-
-/// Pad a `noiseHandshake` frame to the wire bucket, into `out`, and return its length.
-///
-/// This is the shape the app's own handshake frames have — PKCS#7 tail out to 256, then split
-/// across writes — and it is the one shape that had never been on the wire in either direction
-/// from us. Padding alone was tried and produced nothing, for a reason that had nothing to do
-/// with the app: a padded handshake frame is 256 bytes and the write limit here is 248, so
-/// those frames were never transmitted at all. `WHITEPAPER.md` §4 is explicit that
-/// `noiseHandshake` and `noiseEncrypted` are the only padded types, PKCS#7 with the pad length
-/// as the byte value, on a 256-byte stride, and the peer's decoder strips a valid tail before
-/// falling back to the raw length. What was missing is that the result must be fragmented the
-/// way the app fragments its own (`docs/bringup-log.md` §6r).
-fn pad_handshake(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
-    if bytes.len() < 2 || bytes[1] != TYPE_NOISE_HANDSHAKE {
-        return None;
-    }
-    let target = bitchat_proto::padding::wire_block_size(bytes.len());
-    if target <= bytes.len() || target > out.len() {
-        return None;
-    }
-    out[..bytes.len()].copy_from_slice(bytes);
-    let needed = target - bytes.len();
-    for byte in &mut out[bytes.len()..target] {
-        *byte = needed as u8;
-    }
-    p5!(
-        "tx: padding the handshake frame {} -> {} bytes (PKCS#7 tail of 0x{:02x}), then fragmenting",
-        bytes.len(),
-        target,
-        needed
-    );
-    Some(target)
-}
-
+/// they refuse. Frames go out **bare** (no PKCS#7 pad): at ATT MTU 251 every frame this
+/// node originates fits one 248-byte write, and a bare `noiseHandshake` is what the app
+/// has twice answered (`docs/bringup-log.md` §6i/§6j); the padded variant only ever
+/// produced frames that had to be fragmented, which is how the missing fragment envelope
+/// hid (§6s). Padding may be re-added for `noiseEncrypted` once fragmentation is proven
+/// on the wire — `WHITEPAPER.md` §4 pads those two types, and the peer's decoder strips a
+/// valid tail leniently, so bare remains acceptable.
 fn plan_outbound(
     bytes: &[u8],
     mtu: u16,
@@ -1280,13 +1406,8 @@ fn plan_outbound(
 /// only visible as the peer answering.
 async fn send_peripheral(server: &Server<'_>, stack: &BtStack<'_>, mtu: u16, bytes: &[u8]) -> bool {
     let handle = server.bitchat.packet.handle;
-    let mut staging = [0u8; FRAGMENT_MAX * (fragment::FRAGMENT_HEADER_LEN + FRAGMENT_MAX_CHUNK)];
+    let mut staging = [0u8; FRAGMENT_MAX * FRAGMENT_STRIDE_MAX];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
-    let mut padded = [0u8; HANDSHAKE_PADDED_MAX];
-    let bytes = match pad_handshake(bytes, &mut padded) {
-        Some(len) => &padded[..len],
-        None => bytes,
-    };
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
         Plan::Single => notify_peripheral(server, stack, handle, bytes).await,
         Plan::Fragmented { count } => {
@@ -1310,13 +1431,8 @@ async fn send_peripheral(server: &Server<'_>, stack: &BtStack<'_>, mtu: u16, byt
 /// (`write_handle_without_response`, an ATT command) exists in trouble-host 0.8 and is the
 /// switch to flip when a file transfer needs the throughput.
 async fn send_central(client: &Client<'_>, handle: u16, mtu: u16, bytes: &[u8]) -> bool {
-    let mut staging = [0u8; FRAGMENT_MAX * (fragment::FRAGMENT_HEADER_LEN + FRAGMENT_MAX_CHUNK)];
+    let mut staging = [0u8; FRAGMENT_MAX * FRAGMENT_STRIDE_MAX];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
-    let mut padded = [0u8; HANDSHAKE_PADDED_MAX];
-    let bytes = match pad_handshake(bytes, &mut padded) {
-        Some(len) => &padded[..len],
-        None => bytes,
-    };
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
         Plan::Single => write_central(client, handle, bytes).await,
         Plan::Fragmented { count } => {
@@ -1677,6 +1793,17 @@ async fn peripheral_role(stack: &BtStack<'_>) {
     let cccd_handle = packet_handle + 1;
 
     loop {
+        // Advertise only while no link is up. While the central role holds a link to the
+        // phone, our advertisement makes the phone's scanner re-discover us as a peripheral
+        // candidate, and its connection scheduler answers a re-discovered, already-connected
+        // peer with `cancelStaleConnection` (upstream BLEConnectionScheduler.swift:138), which
+        // recycles the central link every ~15-30 s (bring-up log §6y: peripheral-role links
+        // were never dropped, central-role links were terminated 5-9 times per run). Not
+        // advertising while linked keeps the link stable.
+        while links_up() > 0 {
+            Timer::after(Duration::from_millis(500)).await;
+        }
+
         let advertiser = match peripheral
             .advertise(
                 &AdvertisementParameters::default(),
@@ -1696,10 +1823,27 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         };
         p5!("adv: advertising, connectable (PEER: this board is discoverable now)");
 
-        let connection = match advertiser.accept().await {
-            Ok(connection) => connection,
-            Err(e) => {
+        // Wait for a connection, re-checking the link count twice a second: if the central
+        // side dials the phone while we are advertising, the timer branch wins, the accept
+        // future is dropped and with it the advertiser (`accept` consumes it and `Drop`
+        // cancels advertising), so we stop being discoverable for the life of that link.
+        let connection = match select(
+            advertiser.accept(),
+            Timer::after(Duration::from_millis(500)),
+        )
+        .await
+        {
+            Either::First(Ok(connection)) => connection,
+            Either::First(Err(e)) => {
                 p5!("adv: accept ended: {:?}; re-advertising", e);
+                continue;
+            }
+            Either::Second(_) => {
+                if links_up() > 0 {
+                    p5!(
+                        "adv: a link came up while advertising — advertiser dropped so the phone does not recycle the link"
+                    );
+                }
                 continue;
             }
         };

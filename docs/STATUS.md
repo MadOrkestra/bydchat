@@ -1,24 +1,32 @@
 # STATUS — read this first
 
-**Last updated:** 2026-12-13. P0/P0.5/P1/P2/P3/P4 pass on hardware. `p5` — the first
-firmware that is a real bitchat peer (BLE transport + `bitchat-node`) — has now been flashed
-**seven times** and it works: it finds the phone, links, syncs the clock from the app's
-frames, advertises and announces, and it received a stock app's public messages. Two things
-are now proven over the air: **Noise XX completes with the stock app** (`step=2
-established=yes`, and the session needed the DEFLATE decoder), and the app's announces,
-`requestSync` and public messages are all accepted. What is *not* yet observed is the last
-step: **a private message decrypted on the board** (`pm:` line). The earlier cause of the
-handshake churn is fixed (`§6j`), so that is the one open question before the UI.
-CI is green on GitHub.
-**Next action:** the DM handshake does not complete with the stock app and twelve flashes
-have exhausted the hypotheses that can be tested from the board (`bringup-log.md` §6c–§6r).
-Everything on our side is proven correct — XX is byte-exact against the cacophony/snow vectors,
-framing and addressing match what the app's own parser computes, the announce is accepted, and
-reassembly works — so the next step is **the app's own log**, which names the gate:
-`log stream --device-name "iPhone" --predicate 'subsystem == "chat.bitchat"'` (or Console.app)
-while the board connects. §6r lists the strings to look for and what each one means. Do not
-change firmware again until that log exists; public chat, display, touch and the transport are
-all working and any further blind variation costs a flash for no information.
+**Last updated:** 2026-12-13 (late session). P0/P0.5/P1/P2/P3/P4 pass on hardware; `p5` is a real
+bitchat peer over BLE: it links to the phone, syncs the clock, announces, answers
+`requestSync`, receives public messages, and **Noise XX completes with the stock app**
+(`established=yes`). The one missing piece — a private message decrypted on the board (`pm:`
+line) — has now been **root-caused from source, not from the board**: a stock app does not use
+plain Noise transport framing for `0x11` packets. Its post-handshake ciphers run with
+`useExtractedNonce: true` (`NoiseSession.completeHandshake` → `getTransportCiphers(useExtractedNonce:
+true)`, upstream `bitchat/Noise/NoiseSession.swift:127` / `NoiseProtocol.swift:476,749` at pinned
+commit `669d5ea1`, also in released tag `v2.2.1`), so every `noiseEncrypted` payload is
+`[4-byte big-endian nonce][ciphertext][16-byte tag]` (20 bytes overhead) with empty AD, and the
+receiver reads the nonce from the payload behind a 1,024-message replay window. Our
+`bitchat-noise` transport implemented only the spec framing (implicit nonce), which the official
+cacophony/snow vectors prove — so no `0x11` payload from the app could ever decrypt here, and ours
+could never decrypt on the app. **Fixed**: `HandshakeState::into_transport_bitchat()`
+(`crates/bitchat-noise/src/transport.rs`), used by `bitchat-node`'s sessions; host-pinned against
+the cacophony transcript (`bitchat_transport_is_the_vector_ciphertext_with_a_nonce_prefix`:
+bitchat message = `BE32(nonce) ++` the vector's spec ciphertext, byte for byte) plus replay-window
+and out-of-order tests; all 223 host tests, `fmt`, clippy `-D warnings` and
+`cargo +esp build --release --locked` pass (2026-12-13). CI is green on GitHub.
+**Next action:** reflash `p5` (`ELF_REL=/target/xtensa-esp32-none-elf/release/p5
+./flash-host.sh`, app open, capture > 90 s) and send a private message from the app — including the
+pending-message case: leave a message queued while the board is off, then boot it. The full loop
+works on the board (§6y run: `pm: text="hey"` → `ack: hey` → the app's delivered receipt back).
+Stale-session recovery added since: after a phone-side link drop the app re-handshakes into a new
+session whose message 3 can be lost to us; we now drop our stale session on `DecryptFailed` and
+re-open XX (throttled), so backlogged DMs decrypt and get answered once the sessions converge.
+All suites, `cargo +esp build`, clippy `-D warnings`, fmt green (2026-12-13).
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
@@ -46,7 +54,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `AGENTS.md` | standing rules for agents (layers, codec, sources, secrets, commits) |
 | `docs/` | `README.md` index, `STATUS.md` (this file), `bringup-log.md` (§1 identity, §2 display, §3 touch, §4a candidates, §4b **confirmed pin map**, §6 sequence log), `research/01`–`08` |
 | `crates/cyd-board` | board support: confirmed pin map, `geom` (host-tested), `font` (5×7, const-fn compiled), `display` (chunked, no framebuffer — 153.6 KB does not fit), `touch` (host-tested rail filter, median, calibration), `xpt2046` (hardware feature) |
-| `crates/bitchat-noise` | `#![no_std]`, `forbid(unsafe_code)`, no allocator: Noise `XX_25519_ChaChaPoly_SHA256` per spec §5.2/§5.3 — symmetric state, handshake with prologue and transactional rollback, `Split()` transport with per-direction nonces and AD, typed errors only. 17 host tests, including upstream's own `NoiseTestVectors.json` cases (cacophony and snow transcripts) reproduced byte for byte and handshake lengths 32/96/64. Ephemeral keys are injected, not generated: the TRNG is the caller's job |
+| `crates/bitchat-noise` | `#![no_std]`, `forbid(unsafe_code)`, no allocator: Noise `XX_25519_ChaChaPoly_SHA256` per spec §5.2/§5.3 — symmetric state, handshake with prologue and transactional rollback, typed errors only. Two transport framings: `into_transport()` is the bare spec (implicit nonce; what the official vectors prove) and `into_transport_bitchat()` is what a stock app speaks — `[4-byte BE nonce][ciphertext][16-byte tag]`, empty AD, 1,024-message sliding replay window on receive (`useExtractedNonce: true`; see `docs/research/03` §7 point 8). 25 host tests, including upstream's own `NoiseTestVectors.json` cases (cacophony and snow transcripts) reproduced byte for byte, handshake lengths 32/96/64, and a cross-check that a bitchat-mode message is `BE32(nonce) ++` the vector's spec ciphertext. Ephemeral keys are injected, not generated: the TRNG is the caller's job |
 | `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 1 KB ceiling — twice the largest frame a 512-byte GATT value can carry), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → signature check → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). **Signature enforcement lives here**: an announce is verified against the key it carries, other types against the author's key from the table, and a forgery is dropped and *not* relayed. 45 host tests; the golden fragment split reassembles byte-identically, a rebuilt frame is refused if it is itself a fragment (one level of reassembly, §4 decision 5), and a fragment index/total beyond the buffer is a typed error |
 | `crates/bitchat-node` | the glue, `no_std` and allocator-free: `identity` (X25519 static + Ed25519 seed + nickname → the two public keys and the peer ID), `session` (one established Noise session: `seal`/`open`, peer ID from the authenticated static key), `node` (frame router: announce → mesh, `0x10` → one XX step, `0x11` → decrypt → inner type, everything else → mesh; 2 handshake slots, 4 sessions; a frame the mesh rebuilt from fragments goes back through the router, so it is verified, tabled, decrypted and delivered like a whole one). 11 unit + 9 `tests/loopback.rs` host tests, including **two nodes completing XX and exchanging private messages on the host** and a fragmented announce, private message and relay each landing exactly once |
 | `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing` (the preimage), `ed25519` (sign and verify, two dependencies: `sha2`, `ed25519-dalek`), `selftest`. 80 host tests including the upstream conformance gate; see its README |
@@ -56,7 +64,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
 | `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
-| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **flashed six times** (2026-12-13). The first run panicked before the radio — the node's own construction overflowed the stack (`bringup-log.md` §6c: node 22,936 → 9,688 bytes, stack 23,968 → 37,024). The second run booted, took the phone's link at ATT MTU 251, tabled its verified announce and learnt the clock from it (`§6d`); what is still missing is a session, so `p5` now opens the Noise handshake itself. 592,432-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
+| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment::write_frame` for frames bigger than one ATT write (complete `0x20` frames with the recipient preserved — §6s), node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **flashed thirteen times** (2026-12-13, §6c–§6s). Sessions use the bitchat extracted-nonce transport (`into_transport_bitchat`); handshake frames go out bare. Image ~600 KB, and DRAM is the constraint (heap 36 KiB, 46,624-byte main stack) |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
@@ -111,7 +119,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
   --locked -- -D warnings` is clean for the whole workspace. `cargo
   +stable test` is green for all five host crates: `cyd-board` 38, `bitchat-proto` 80
   (`--features selftest` adds the on-target case, 81), `bitchat-mesh` 45, `bitchat-noise`
-  17, `bitchat-node` 28 (11 unit + 17 loopback) — 218 cases in total.
+  25, `bitchat-node` 30 (11 unit + 19 loopback).
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -241,11 +249,15 @@ peer, and the only reference implementation we can talk to. Plan of record:
       same thing when the *app* opens the handshake and we answer; `step=1` means we answered
       its message 1 and are waiting for message 3.
    4. `P5 peer: … new=yes` — *their* announce verified here (the phone's log is its own).
-   5. Send a private message from the app → `P5 pm: from=… kind=0x01 len=… text="…"`. That is
-      the last unproven path; the public chat was proven on an earlier flash.
-   6. If an encrypted frame arrives and does not open, the log now names the step:
+   5. Send a private message from the app → `P5 pm: from=… kind=0x01 len=… text="…"`. The `0x11`
+      payload is `[4-byte BE nonce][ciphertext][16-byte tag]` — the extracted-nonce transport
+      framing a stock app uses (`useExtractedNonce: true`, upstream `NoiseProtocol.swift` at
+      `669d5ea1` and in tag `v2.2.1`); `bitchat-noise` implements it as `into_transport_bitchat`
+      since 2026-12-13, so this path is now expected to work. The public chat was proven on an
+      earlier flash.
+   6. If an encrypted frame arrives and does not open, the log names the step:
       `reason=NoSession` (no session for that sender), `reason=DecryptFailed` (the ciphertext
-      will not open — a key-direction problem), `reason=BadInner` (opened, but the inside is
+      will not open — key, direction or framing), `reason=BadInner` (opened, but the inside is
       not an inner payload). Anything else: `P5 gatt: write handle=… bitchat_char=yes|no` and
       the CCCD line (`subscribed=yes`) say whether the app reached us at all.
 
@@ -269,6 +281,14 @@ peer, and the only reference implementation we can talk to. Plan of record:
    (decision 4) and `requestSync`/courier/board payloads if the roadmap needs them before
    the UI. The `noise` crate is no longer part of this item — it exists and passes.
 5. **P6** (board ↔ the bitchat app on the phone) — after 3, per `05` §3 and `08` §7.
+6. **Link stability + proactive XX, done 2026-12-13** (`bringup-log.md` §6z): the phone was
+   recycling our central-role link every ~15–30 s because we kept advertising while linked and
+   its scheduler answers a re-discovered peer with `cancelStaleConnection`; the peripheral role
+   now advertises only while `links == 0` (the accept wait drops the advertiser within 500 ms
+   of a link coming up). `INITIATE_XX` is on again so we send XX message 1 as soon as we meet a
+   peer with no session — the app's initiator ID (`e0ab…`) sorts below ours (`fad8…`), so a
+   crossed initiation is arbitrated by the app and both paths converge on one session. Next
+   flash should show a stable link and `sessions=1` within the first seconds of each window.
 
 ## 6. Traps already paid for (do not rediscover)
 
