@@ -201,18 +201,23 @@ peer, and the only reference implementation we can talk to. Plan of record:
    10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
    builds, `fmt`/`clippy -D warnings` are clean, the image is 603,312 of 4,128,768 bytes and
    **nothing has run on hardware**. To flash it:
-   `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`, then look for
-   `P5 announce: sending our signed announce`, `P5 rx: … (peripheral link)`,
-   `P5 peer: … new=yes` and `P5 noise: handshake step …`; the known gaps (compiled-in
-   identity secrets, boot-relative announce timestamps, one link so a relay is dropped) are
-   listed in the bin's module docs and the README.
+   `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`, with the bitchat app
+   open on the phone. Then read, in this order:
 
-   ```sh
-   ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
-   ```
+   1. `P5 link up: role=peripheral …` and `P5 mtu: … att_mtu=251` — the phone connected.
+   2. `P5 announce: sending our signed announce …` then `P5 announce: refreshing ours …`
+      every 10 s — we are announcing and repeating.
+   3. `P5 clock: adopted the peer's time, offset … ms` — the phone stamped a frame and our
+      timestamps are now inside its ±120 s window (`clock=synced` in the status line).
+   4. `P5 peer: … new=yes` — our announce verified on the phone side is *their* log, not
+      ours; on ours this line means *their* announce verified here.
+   5. `P5 public: sending "hello from bitchat-cyd (P5)"` and, on the phone, that message in
+      the public chat **from the nickname `cyd`** — that is P6's acceptance criterion met.
+   6. Nothing at all after `link up` means the phone never wrote to the characteristic; check
+      `P5 gatt: write handle=… bitchat_char=yes|no` and the CCCD line (`subscribed=yes`).
 
-   `flash-host.sh` tees the console to `logs/flash-p3-<UTC>.log` (git-ignored), so a run is a
-   path rather than a paste.
+   The known gaps (compiled-in identity secrets, no WiFi so no real clock beyond the peer's,
+   one link so a relay is dropped) are listed in the bin's module docs and the README.
 
 2. **~~First target run of the codec self-test~~ — done 2026-12-13, 11/11 on the board.**
 
