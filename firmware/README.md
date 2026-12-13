@@ -276,6 +276,7 @@ What to read in the log (every line starts with `P5 `):
 |---|---|
 | `announce: sending our signed announce …` | our announce left, as a notification (we are the peripheral) or a write (we are the central) |
 | `announce: waiting for the ATT MTU exchange` | the link is still at ATT MTU 23, where 20 value bytes fit and the announce is ~169 — wait for the peer's exchange |
+| `announce: refreshing ours …` | the 10 s cadence: a stock peer expires peers it stops hearing, and the announce built at link-up may predate the clock sync |
 | `rx: … bytes from … (peripheral link)` | one frame arrived as a write and went to the node |
 | `noise: handshake step … established=yes sessions=1` | the Noise `XX` handshake finished and a session exists |
 | `peer: … new=yes` | an announce verified and entered the peer table |

@@ -154,6 +154,18 @@ const HCI_SLOTS: usize = 4;
 const HEAP_BYTES: usize = 48 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
+
+/// How often to repeat our announce while a link is up.
+///
+/// research/03 §7 point 7: upstream announces immediately, then every ~4 s while it hears
+/// nobody and every 15–30 s while connected. One announce at link-up is not enough for two
+/// reasons. A stock peer expires peers it has not heard from (`Node::expire_peers` exists
+/// here for the same rule), so a single announce means we fade out of the phone's list. And
+/// the announce built at link-up may carry our uptime as its timestamp, because no peer has
+/// stamped a frame yet for `bitchat_node::Clock` to learn from — the first repeat is the one
+/// the phone can place in its ±120 s window. 10 s sits inside the 15–30 s band and keeps one
+/// line per 10 s in the log, next to the status line.
+const ANNOUNCE_PERIOD: Duration = Duration::from_secs(10);
 /// Poll period: how often a role task re-reads the ATT MTU, retries a deferred announce and
 /// drains the relay slot. Also `p3`'s value.
 const POLL_PERIOD: Duration = Duration::from_millis(200);
@@ -1417,9 +1429,10 @@ async fn peripheral_role(stack: &BtStack<'_>) {
 
         // Our announce, built once per link (it carries a timestamp).
         let mut announce = [0u8; ANNOUNCE_BUF];
-        let announce_len = announce_frame(&mut announce).unwrap_or(0);
+        let mut announce_len = announce_frame(&mut announce).unwrap_or(0);
         let mut announce_pending = announce_len > 0;
         let mut announce_waiting_logged = false;
+        let mut since_ms: u32 = 0;
 
         let mut mtu_seen = conn.raw().att_mtu();
 
@@ -1484,7 +1497,28 @@ async fn peripheral_role(stack: &BtStack<'_>) {
             let event = select(conn.next(), Timer::after(POLL_PERIOD)).await;
             let event = match event {
                 Either::First(event) => event,
-                Either::Second(()) => continue,
+                // The tick is where the announce cadence lives: the link is idle otherwise, so
+                // a timer is the only thing that moves it (see `ANNOUNCE_PERIOD`).
+                Either::Second(()) => {
+                    since_ms += POLL_PERIOD.as_millis() as u32;
+                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
+                        since_ms = 0;
+                        match announce_frame(&mut announce) {
+                            Some(len) => {
+                                announce_len = len;
+                                announce_pending = true;
+                                announce_waiting_logged = false;
+                                p5!(
+                                    "announce: refreshing ours ({} bytes, every {} s while linked)",
+                                    len,
+                                    ANNOUNCE_PERIOD.as_secs()
+                                );
+                            }
+                            None => p5!("announce: refresh could not be built; will retry"),
+                        }
+                    }
+                    continue;
+                }
             };
 
             match event {
@@ -1891,6 +1925,8 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
 
     let mut frame = [0u8; FRAME_BUF];
     let mut out = [0u8; OUT_BUF];
+    // Reused for the announce cadence (see `ANNOUNCE_PERIOD`), so a refresh costs no new future.
+    let mut since_ms: u32 = 0;
 
     // The client's `task()` is what routes GATT PDUs, notifications included, so it has to be
     // polled alongside the frame loop. `join` needs both to finish: `task()` returns when the
@@ -1982,7 +2018,30 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                         }
                     }
                 }
-                Either3::Third(()) => continue,
+                // The tick: announce cadence, for the same reason as in the peripheral loop —
+                // a peer expires what it stops hearing, and the announce built before the
+                // first inbound stamp carries our uptime.
+                Either3::Third(()) => {
+                    since_ms += POLL_PERIOD.as_millis() as u32;
+                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
+                        since_ms = 0;
+                        match announce_frame(&mut announce) {
+                            Some(len) => {
+                                p5!(
+                                    "announce: refreshing ours to {:?} ({} bytes, every {} s while linked)",
+                                    peer,
+                                    len,
+                                    ANNOUNCE_PERIOD.as_secs()
+                                );
+                                if send_central(&client, handle, mtu, &announce[..len]).await {
+                                    stats(|s| s.announces += 1);
+                                }
+                            }
+                            None => p5!("announce: refresh could not be built; will retry"),
+                        }
+                    }
+                    continue;
+                }
             }
         }
     };
