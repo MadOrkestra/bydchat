@@ -8,10 +8,10 @@ because the board has 512 KB of DRAM and no PSRAM (`docs/research/08` §3).
 
 | Module | State |
 |---|---|
-| `dedup` | upstream's key `<sender>-<timestamp>-<type>-<SHA256(payload)[0:4]>` as a 16-byte struct; fixed 64-entry table, 300 s window, duplicates counted, evictions counted |
+| `dedup` | upstream's key `<sender>-<timestamp>-<type>-<SHA256(payload)[0:4]>` as one fixed-size `Key` (`sender` 8 bytes, `timestamp` 8, `type` 1, first four bytes of the payload hash); fixed 64-entry table, 300 s window, duplicates counted, evictions counted |
 | `reassembly` | fragment sets: 4 concurrent assemblies, 30 s timeout, 4 KB frame ceiling, `index < total` enforced, repeated fragments counted and ignored, chunks compacted into index order on completion |
 | `peer` | the announce-derived table: 8 slots, nickname truncated at 24 bytes, keys and capabilities copied in, and the one check that matters — the frame's sender must equal `SHA-256(noise key)[0..8]` or the announce is refused |
-| `node` | one frame in, one decision out: dedup, announce → table, message → deliver *and* flood, fragment → reassemble then re-enter, TTL decremented in place, unknown types counted and relayed. Counters for a single log line |
+| `node` | one frame in, one decision out: dedup, announce → table, leave (`0x03`) → drop the peer, message → deliver *and* flood, fragment → reassemble then re-enter, TTL decremented in place, unknown types counted and relayed. `Stats` counters for a single log line |
 
 ## Why the key is not the whole frame
 
@@ -35,9 +35,13 @@ be made to allocate.
 
 ## Tests
 
-`cargo +stable test -p bitchat-mesh --target <host>` — 12 tests, including the golden
-150-byte frame reassembling byte-identically from upstream's three fragment payloads, out
-of order, with a resend in the middle.
+`cargo +stable test -p bitchat-mesh --target <host>` (what `./dev.sh test` and CI run).
+**29 host tests** as of 2026-12-13, counted from the `test result:` line of that run:
+5 dedup, 9 node, 8 peer, 7 reassembly. They gate the golden 150-byte frame reassembling
+byte-identically from upstream's three fragment payloads (out of order, with a resend in the
+middle), a fragmented announce taking the same path as a whole one, the announce whose
+sender is not its own key being refused, TTL 1 stopping a frame, and the bounds
+(`TooLarge`, `Busy`, eviction, expiry).
 
 ## The shape of `node`
 
@@ -56,7 +60,10 @@ Two decisions worth knowing:
 
 ## What is next
 
-`noise`: the XX handshake and transport keys, which need `x25519-dalek`/`chacha20poly1305`
-(not in this sandbox's offline registry, so that crate starts where the network does).
-Everything below it — framing, dedup, fragments, peers, relay policy — is already
-host-tested and needs only a transport to become a mesh.
+`noise` exists now: `crates/bitchat-noise` is the XX handshake and transport
+(`Noise_XX_25519_ChaChaPoly_SHA256`, `no_std`, no allocator, 17 host tests). It is **not
+wired to this crate yet** — `node` still hands encrypted payloads out as
+`Outcome::Encrypted { sender, kind, len }` without a session to open them, and there is no
+session table or handshake driver here. That wiring is P5, and it needs the transport (P3)
+underneath to be a mesh end to end. Everything below the crypto — framing, dedup, fragments,
+peers, relay policy — is host-tested already.

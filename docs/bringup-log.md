@@ -13,7 +13,7 @@ in `Notes` with the URL, and move them to the confirmed table only after a test.
 
 | Field | Value | How confirmed |
 |---|---|---|
-| Chip / revision | **ESP32 (classic), revision v3.1** — both boards on the desk; 40 MHz crystal, dual core 240 MHz, WiFi + BT, BLE 4.2, no security features | `./flash-host.sh board` → `espflash board-info`, 2026-12-12 |
+| Chip / revision | **ESP32 (classic), revision v3.1** — all three boards on the desk; 40 MHz crystal, dual core 240 MHz, WiFi + BT, BLE 4.2, no security features | `./flash-host.sh board` → `espflash board-info`, 2026-12-12 |
 | Board A MAC | `ec:64:c9:90:f9:28` | same, 2026-12-12 |
 | Board B MAC | `00:70:07:81:4b:ec` | same, 2026-12-12 |
 | Board C MAC | `6c:c8:40:5c:54:fc` — **the touch unit**, owner reports a working touch panel | same, 2026-12-12 |
@@ -35,12 +35,13 @@ model. **Board C is the touch unit** and is therefore the development board for 
 onwards; the other two are the second and third mesh nodes (A↔B direct, A↔B↔C relay —
 the interop plan in `05` §4 asks for exactly that).
 
-`board-info` cannot say *which* touch controller board C has: a threaded panel is
-visible and the owner confirms touch works, but resistive XPT2046 (SPI) vs capacitive
-FT6x36/CST8xx (I²C) is decided by the P0.5 probe — press-test and bus scan. Practical trap that follows: both enumerate as `/dev/cu.usbserial-21440` (CH340
-clones share a USB serial string), so the port name cannot select a board. Flash and
-monitor **one board at a time**, or confirm the MAC with `board-info` after plugging.
-That rules out "two boards, two ports, flash both at once".
+`board-info` cannot say *which* touch controller board C has, and it does not need to
+any more: the P0.5 probe answered it — **resistive XPT2046 on SPI3**, no I²C device on
+16/17 or 22/23 (§3). Practical trap that follows: all three enumerate as
+`/dev/cu.usbserial-21440` (CH340 clones share a USB serial string), so the port name
+cannot select a board. Flash and monitor **one board at a time**, or confirm the MAC
+with `board-info` after plugging. That rules out "two boards, two ports, flash both at
+once".
 
 **This is not an ESP32-S3.** `board-info` reports `esp32`, 4 MB flash, no PSRAM,
 and the serial port is a bridge chip rather than the S3's native USB-Serial-JTAG.
@@ -58,8 +59,9 @@ re-spin. Two candidate wiring families were listed in §4 before that; candidate
 was an S3 map, so only candidate B (classic CYD numbering) is still live, and it is
 still unconfirmed electrically.
 
-Run the probe (roadmap P0.5): I²C scan for the touch controller, then the candidate
-B pin map — the display either initialises or it does not.
+**Closed 2026-12-12 by the P0.5 probe**: candidate B's LCD and touch numbering is the
+live one and is now electrically confirmed in §4b. The table below stays as provenance
+for how the question was settled.
 
 Discriminators, cheapest first:
 
@@ -158,7 +160,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 |---|---|---|
 | LCD SCLK | **14** | probe filled the panel magenta, owner-confirmed 2026-12-12 |
 | LCD MOSI | **13** | same |
-| LCD MISO | (not used yet — 12 assumed from candidate B, unverified) | |
+| LCD MISO | (never driven — 12 per candidate B; the panel is write-only, so this pin is untested and unused) | — |
 | LCD CS | **15** | same; held low across the whole init + fill |
 | LCD DC | **2** | same; command/data framing worked, so DC is right |
 | LCD RST | **none used** — software reset (0x01) was enough | probe never touched a reset line |
@@ -195,14 +197,14 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0 |
 | 2026-12-12 | P0 | GPIO4 heartbeat visibility | **passed**: the LED blinks at 1 Hz — first electrically confirmed pin (§4b) | owner-observed during the P0 run |
 | 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
-| 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **pending run** — v1 looped forever, so "which pass am I looking at" and "was it lit before?" were unanswerable | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
+| 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **run**: v1 looped forever, so the rewrite made every step one-shot and announced; the rows below are its results | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | 2026-12-12 | P0.5 | probe v2 steps 0–2 (backlight baseline, then 21, then 27) | **panel is GPIO-backlight-controlled**: it lights when driven and goes dark when released, so firmware must drive it | pin-level attribution (21 vs 27) not reported; §2 records 21 as inferred |
 | 2026-12-12 | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, a 10 s touch window, then PENIRQ polling | **passed**: X/Y track the finger (spread 2719 / 2753 counts) and PENIRQ moves (low 208, high 392 samples) | owner-run, probe steps 6–8; raw samples hit the rails, see §3 |
 | 2026-12-12 | P1 | `cyd-board` driver + `p1` demo: full-screen fills, 6 colour bars, border, 5×7 text, live counter | **passed**: bars in the correct order, font readable | owner-run; acceptance of `05` §3 P1. Smearing on the counter not reported — see the note in `firmware/README.md` about animated regions |
-| | P1 | display init, solid fills | | |
-| 2026-12-12 | P2 | `p2` demo: four-corner calibration, corner-error check, live dots | **calibration pass works**: all four corner taps registered. Tolerance numbers and the derived `swap`/`invert` values were not captured | owner-run; rerun and paste the `P2 calibration:` / `P2 check:` / `P2 tolerance:` lines to close §3 |
-| | P3 | BLE advertise + connect | | |
-| | P4 | codec vs upstream vectors | | |
+| 2026-12-12 | P2 | `p2` v1: four-corner calibration, corner-error check, live dots | **failed twice, both demo bugs**: corner taps mapped 32 px inward (inset crosshairs used as panel edges) and a later pass accepted taps aimed at the previous target (aiming lag) | fixed in `crates/cyd-board/src/touch.rs` (`d7490a5`) and in the demo (`2cbf396`); host tests added |
+| 2026-12-12 | P2 | `p2` v2 on board C: calibration, corner re-check, 3×4 grid of 64 px buttons | **passed**: calibration run 2 → `x_min=549 x_max=3519 y_min=495 y_max=3390 x_at=(216,24) y_at=(24,296) swap=false invert_x=true invert_y=false`; button phase **12/12 hit**, worst offset from centre 13 px; corner self-check worst error well inside the 40 px reject limit | owner-run; §3 now holds the transform, the spread and the accuracy numbers. `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
+| 2026-12-13 | P4 | `p4`: ten codec cases through `bitchat_proto::selftest` | **host only**: the same ten cases pass on the host (`cargo +stable test -p bitchat-proto --features selftest`); the image builds, but it has **not been flashed** | waiting on the owner: `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh`, expect `P4 RESULT: OK` |
+| 2026-12-13 | P3 | `p3`: BLE dual-role spike (advertise + scan + one link, logs MTU) | **written, not flashed**: answers open decision 0a (central and peripheral link at the same time, negotiated ATT MTU) | `firmware/src/bin/p3.rs`; needs the owner to flash it |
 
 ## 7. Notes and vendor claims (not yet verified)
 

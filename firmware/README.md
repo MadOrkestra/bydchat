@@ -2,7 +2,8 @@
 
 The binary crate for the board. `src/main.rs` is the deliberately boring **P0 skeleton**
 whose only job was to prove the build → flash → monitor loop on real hardware. Next to it
-sits one throwaway binary per phase (`probe`, `p1`, `p2`, `p4`, and the unfinished `p3`),
+sits one throwaway binary per phase (`probe`, `p1`, `p2`, `p4`, and the P3 BLE spike
+`p3`),
 each answering a question the host tests cannot: what does this panel do, where does a tap
 land, does the target agree with the host about bytes, can this chip hold two BLE roles.
 Acceptance criteria are the roadmap's (`docs/research/05` §3); the phase state is
@@ -151,32 +152,43 @@ Nobody should have to guess x from y here: if the axes come out transposed or mi
 the corner pass detects it and the printed line says so. Result: **P2 accepted on board C,
 2026-12-12** — `x_min=549 x_max=3519 y_min=495 y_max=3390`, `swap=false invert_x=true
 invert_y=false`, 12/12 buttons (`docs/bringup-log.md` §3). The maths is host-tested in
-`crates/cyd-board/src/touch.rs`, including the measured taps of that run, so rerun `p2`
-after touching the touch stack.
+`crates/cyd-board/src/touch.rs`, including board C's measured corner taps (the run-1 set:
+`x_min=585 x_max=3527 y_min=461 y_max=3476`), so rerun `p2` after touching the touch stack.
 
-## The P3 BLE spike (`src/bin/p3.rs`) — in progress
+## The P3 BLE spike (`src/bin/p3.rs`) — written, never run
 
 Answers the question that decides the architecture (decision 0a in `docs/STATUS.md` §4):
 **can the classic ESP32 controller hold a central link and a peripheral link at the same
-time?** It advertises bitchat's service UUID with one read/write/notify characteristic,
-scans for the same UUID, connects to the first peer that advertises it, and logs links,
-negotiated MTUs and free heap — the `P3 dual-role:` line only appears with both links up.
+time?** One `trouble_host::Stack` drives a peripheral role (advertising bitchat's service
+UUID with one read/write/notify characteristic) and a central role (scanning for the same
+UUID and connecting to the first peer that advertises it) at once. Every state change is a
+`P3 …` line, and a status line every 10 s (`STATUS_PERIOD`, `status_loop`) reports links,
+peak links, per-link MTU, connect/fail/disconnect counters, advertisements seen and matched,
+GATT writes, completed packets and heap use. The line that answers the question is
+`P3 dual-role:` — it only appears when both links are up at the same time.
 
-Status, 2026-12-13: **written, never flashed, never run on a board**, and therefore not
-part of any build path — CI builds the other five bins, and `./dev.sh build` skips `p3`
-because its dependencies are optional:
+Status, 2026-12-13: **written and building, never flashed, never run on a board** (commit
+`7c3ed2b`; `docs/STATUS.md` §3 keeps the honest list). It is a normal default bin, so the
+plain build produces it:
 
 ```sh
-cargo +esp build --release --bin p3 --features p3-ble -Z build-std=core,alloc
+cargo +esp build --release           # p3 is in the output like the other five
 ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
 ```
 
-`p3-ble` is load-bearing rather than cosmetic: the radio dependency set
-(`esp-radio` 1.0.0-rc.0, `esp-rtos` 0.5.0, `esp-alloc` 0.12.0, `trouble-host` 0.8.0,
-`bt-hci` 0.10.1) links `alloc`, and `.cargo/config.toml` rebuilds only `core` from source —
-so with the feature always on, every other build in this package would fail with
-`can't find crate for 'alloc'`. Treat the binary as in motion until `docs/STATUS.md` says
-otherwise.
+Two build details exist because of it, and both are load-bearing:
+
+* the BLE dependency set (`esp-radio` 1.0.0-rc.0, `esp-rtos` 0.5.0, `esp-alloc` 0.12.0,
+  `trouble-host` 0.8.0, `bt-hci` 0.10.1, embassy) is behind the **`p3-ble` feature, which is
+  on by default** (`firmware/Cargo.toml` `[features]`) so that `./dev.sh build` and
+  `./flash-host.sh` produce every acceptance binary with no extra flags. It adds no code to
+  the bins that do not mention it — unused crates are compiled, not linked — only build time;
+* `.cargo/config.toml` now rebuilds **`core` and `alloc`** from source (`build-std =
+  ["core", "alloc"]`), because the BLE stack links `alloc` for its queues and packet pool.
+  That is why no `-Z build-std` appears on any command line any more.
+
+`src/bin/p3.rs`'s module header documents the same two facts, so the bin, the manifest and
+`.cargo/config.toml` no longer disagree with each other.
 
 ## The P4 codec self-test (`src/bin/p4.rs`)
 
@@ -221,7 +233,7 @@ needs the owner and board C.
 
 ## Build, flash, monitor
 
-All five complete binaries, each with the command that flashes it:
+All six binaries, each with the command that flashes it:
 
 | Binary | Proves | Flash |
 |---|---|---|
@@ -229,11 +241,11 @@ All five complete binaries, each with the command that flashes it:
 | `probe` | P0.5: the pin map | `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | `p1` | P1: fills, bars, border, text, counter | `ELF_REL=/target/xtensa-esp32-none-elf/release/p1 ./flash-host.sh` |
 | `p2` | P2: corners, tolerance, 12 buttons | `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
+| `p3` | P3: both BLE roles at once, and the MTU each link negotiates | `ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh` |
 | `p4` | P4: the board's codec equals the host's | `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh` |
 
-`p3` is the sixth target and is built with its own features (previous section). The build
-happens in the dev container; flashing happens on the host, because Docker on macOS cannot
-pass the USB serial device into a container:
+The build happens in the dev container; flashing happens on the host, because Docker on macOS
+cannot pass the USB serial device into a container:
 
 ```sh
 ./flash-host.sh            # build in the container, copy ELF out, flash + monitor
@@ -258,7 +270,7 @@ suites for `cyd-board`, `bitchat-proto` (with `selftest`), `bitchat-mesh` and
 | `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux), or set `ESPFLASH_PORT`. All three boards answer to `/dev/cu.usbserial-21440`, so unplug the others |
 | `error: failed to create directory '…/target/release'` | a stale, root-owned `target-cache` volume from an image that used `/work/target`: `docker volume rm bitchat-cyd_target-cache`, then rebuild. `CARGO_TARGET_DIR` is `/target` now (outside the bind mount) exactly so this cannot happen |
 | `error: no such command: '+esp'` | a real `cargo` precedes rustup's shims on `PATH`; rebuild the image (`./dev.sh build`) — `docker/entrypoint.sh` now puts `/opt/cargo/bin` first and verifies it at startup |
-| `can't find crate for 'alloc'` | a bin that needs `alloc` was built without the allocator in `build-std`: only `p3-ble` does, and its documented command passes `-Z build-std=core,alloc` |
+| `can't find crate for 'alloc'` | `build-std` in `.cargo/config.toml` no longer lists `alloc` (the BLE stack links it); restore `build-std = ["core", "alloc"]` rather than adding `-Z` flags to one command |
 | garbage characters | baud mismatch: `espflash monitor` defaults to 115200, which matches |
 
 ## Build decisions worth knowing (2026-12-12)
@@ -277,21 +289,22 @@ suites for `cyd-board`, `bitchat-proto` (with `selftest`), `bitchat-mesh` and
   `Cargo.lock` is committed, as `docs/research/02` requires. The P3 set added on
   2026-12-13 is esp-radio 1.0.0-rc.0, esp-rtos 0.5.0, esp-alloc 0.12.0, bt-hci 0.10.1,
   bt-hci-transport 0.1.0, trouble-host 0.8.0, embassy-executor 0.10.0, embassy-time 0.5.0,
-  embassy-futures 0.1, esp-sync 0.4.0, static_cell 2.1.1 — every one of them optional
-  behind `p3-ble`.
+  embassy-futures 0.1, esp-sync 0.4.0, static_cell 2.1.1 — all behind the `p3-ble` feature,
+  which is a default feature.
 * **Two `bt-hci` versions coexist** (0.10.1 for our code, 0.9 through esp-radio's `ble`
   feature). That is a semver-range split, not a duplicate requirement, and cargo allows it;
   it is documented at the dependency site so the next reader does not "fix" it.
 
 ## Verified, and not
 
-Verified in the sandbox (no board), 2026-12-13: `cargo +esp build --release --bins` builds
-`bitchat-cyd`, `probe`, `p1`, `p2` and `p4` for `xtensa-esp32-none-elf`; `p3` builds with
-the feature command above; `cargo +esp clippy --release -- -D warnings` is clean; the ELFs
-are `Tensilica Xtensa` binaries and `espflash save-image --chip esp32 --flash-size 4mb`
-accepts them (measured 2026-12-13 on the `p1` ELF: 95,568 bytes, 2.31 % of a 4 MB app
-partition). CI's *esp32 firmware build* job does
-the build and clippy for the five default bins (green at `6dbe968`, 2026-12-13).
+Verified in the sandbox (no board), 2026-12-13: `cargo +esp build --release --locked` builds
+all six binaries — `bitchat-cyd`, `probe`, `p1`, `p2`, `p3`, `p4` — for
+`xtensa-esp32-none-elf`; `cargo +esp clippy --release -- -D warnings` is clean; the ELFs are
+`Tensilica Xtensa` binaries and `espflash save-image --chip esp32 --flash-size 4mb` accepts
+them (measured on the `p1` ELF: 95,568 bytes, 2.31 % of a 4 MB app partition). CI's *esp32
+firmware build* job runs the same build and clippy and asserts all six binaries; it was last
+green at `6dbe968`, and `7c3ed2b` (the `p3` commit) was verified the same way locally but has
+not been through CI yet.
 
 Verified on hardware too: **P0 passed on 2026-12-12** — this binary was flashed on
 board C through the CH340 bridge and its tick line appeared on UART0 at 115200 in

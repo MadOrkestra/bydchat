@@ -3,8 +3,9 @@
 //! `bitchat-proto` answers "what bytes are these". This crate answers the questions a node
 //! asks about them: have I seen this already, can I put these fragments back together, who
 //! is this peer, and should I relay it. It is `#![no_std]` and allocator-free on purpose —
-//! the board has 512 KB of DRAM and no PSRAM, so every store here has a fixed capacity
-//! that the caller can reason about.
+//! the board has 520 KB of SRAM, of which roughly 320 KB is usable DRAM after the radio
+//! and the firmware take theirs, and it has no PSRAM, so every store here has a fixed
+//! capacity that the caller can reason about.
 //!
 //! Sources for the numbers, so they can be re-checked rather than trusted:
 //!

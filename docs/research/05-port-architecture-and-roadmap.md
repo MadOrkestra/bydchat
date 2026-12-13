@@ -3,6 +3,13 @@
 This is the synthesis of `01`–`04`: what we build, on which board, against which
 wire format, in which order, and what we deliberately leave out.
 
+**State of the plan, 2026-12-13:** P0, P0.5, P1, P2 and the codec side of P4 are done
+and recorded in `docs/bringup-log.md` §6; P3 (BLE dual role) is in flight; the P5
+crate is written but not wired to the transport; P4's compressed-payload decision and
+everything from P6 on is open. §3 keeps the per-phase state, `docs/STATUS.md` is the
+day-to-day handoff, and `08` carries every classic-ESP32 delta from the S3 material
+this document was first written against.
+
 ---
 
 ## 1. The three decisions that shape everything
@@ -12,19 +19,28 @@ wire format, in which order, and what we deliberately leave out.
 **Resolved on hardware, 2026-12-12: classic ESP32 CYDs, no S3 — and this is the
 only target the project develops for** (owner, same day). The
 owner-confirmed "Sunton `ESP32-2432S028`-style board with an S3 module" was wrong;
-`espflash board-info` on both boards reports **`esp32` revision v3.1, 4 MB flash, no
+`espflash board-info` on all three boards reports **`esp32` revision v3.1, 4 MB flash, no
 PSRAM, USB-serial bridge**. The project therefore targets the classic ESP32 (owner
 decision, same day), and `08-classic-esp32-retarget.md` carries the consequences: no
-PSRAM framebuffers (stripes only), BLE 4.2 with dual role as the top risk, UART0 logs,
-4 MB flash. The S3 material below is kept as provenance only; it is not maintained.
+PSRAM framebuffers (chunked writes only), BLE 4.2 with dual role as the top risk, UART0
+logs, 4 MB flash. The S3 material below is kept as provenance only; it is not maintained.
 
-What remains is **identification** of the panel and touch controller, because the
-classic CYD label still covers ILI9341 vs ST7789 and XPT2046 vs an I²C capacitive
-controller, wired to different pins.
+What was left open by that decision — panel, touch controller, pin map — is **now
+measured** on board C (`docs/bringup-log.md` §2–§4b, 2026-12-12, owner-run):
 
-Procedure: `01-hardware-esp32s3-cyd-touch.md` §10 (eleven steps, no soldering,
-about an hour), results recorded in `docs/bringup-log.md`. Expected shape of an S3
-2.8" board in this class, useful as a checklist rather than as truth:
+- panel: 240×320 colour TFT on 4-wire SPI (SCLK 14, MOSI 13, CS 15, DC 2, no reset
+  line), driven by the generic init with INVOFF at **10 MHz**; primaries and the 5×7
+  font are correct (P1). The controller *model* (ILI9341 vs ST7789) is still
+  unidentified and nothing needs it yet.
+- touch: **XPT2046, resistive, on its own SPI bus** (SPI3: SCLK 25, MOSI 32, MISO 39,
+  CS 33, PENIRQ 36, no reset), not the capacitive I²C part the S3 variants use — no
+  I²C device answered on 16/17 or 22/23.
+- boards: three identical classic ESP32 units. **C is the only development target**
+  (MAC `6c:c8:40:5c:54:fc`); A and B are interop peers (`docs/bringup-log.md` §1).
+
+The table below is kept as provenance for the branch that did not happen, i.e. what
+"CYD with touch" means in the S3 family and the map to use *if* an S3 board ever
+arrives. It is not maintained:
 
 | Fact to confirm | Typical value | Reference design if it matches |
 |---|---|---|
@@ -33,14 +49,12 @@ about an hour), results recorded in `docs/bringup-log.md`. Expected shape of an 
 | touch | capacitive on I²C: FT6336 `0x38`, CST328 `0x1A`, CST820 `0x15` | LCDWiki/Freenove = FT6336; Waveshare = CST328 |
 | USB | native USB-Serial-JTAG (VID `303a`) or CH340/CP210x bridge | bridge changes reset timing, not the app |
 
-Two constraints survive identification and shape the code either way: 240×320
-RGB565 is 153.6 KB per full frame (see §2.1), and GPIO33–37 are unavailable on
-octal-PSRAM parts. If the board turns out to be the classic-ESP32 CYD rather than
-an S3 (4 MB flash, no PSRAM, BLE 4.2), the project still runs but loses the GUI
-headroom — that is the one case worth re-deciding the hardware.
-
-Consequence for the README: it describes "bitchat on a cheap touch terminal" and
-names the board as *identified on site*, not as a shopping recommendation.
+One constraint from identification still shapes the code: 240×320 RGB565 is 153.6 KB
+per full frame, more than this part can spare (§2.1, `08` §3). The GPIO33–37
+restriction in the S3 column only applies to octal-PSRAM parts and does not apply here.
+Nothing is left to re-decide about the hardware: the answer was "the board on the
+desk", so the README describes it as *identified on site*, not as a shopping
+recommendation.
 
 ### 1.2 Wire format: implement upstream v2.x, not the ESP32-C6 firmware's dialect
 
@@ -70,8 +84,12 @@ Decisions that follow, all testable against golden vectors:
    preimage (which excludes TTL so relays can decrement it).
 5. **Fragment format** follows upstream (`0x20`, fragment ID + index/total), not
    the C firmware's `{total_size, count, index, message_id}` struct.
-6. Conformance gate: `docs/wire-format-test-vectors.json` from upstream must
-   decode and re-encode byte-identically before any device work counts as done.
+6. Conformance gate: upstream's `docs/wire-format-test-vectors.json`, vendored as
+   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` so the gate runs
+   offline and cannot drift, must decode and re-encode byte-identically before any
+   device work counts as done. It does: `cargo test -p bitchat-proto --features
+   selftest` is 70 host tests including the gate, and the same vectors are replayed on
+   the board by `firmware/src/bin/p4.rs` (2026-12-13).
 
 Where the C firmware remains the better reference: GATT discover/subscribe order,
 MTU-508 rationale, connection-race tiebreak, stealth/monitor mode, cover traffic
@@ -81,13 +99,16 @@ and the shell-driven dissector (`04` §7).
 
 `02` establishes that only the `no_std` path gives BLE central **and** peripheral
 from one Rust codebase today, via `trouble-host` over the `esp-radio` HCI
-controller. GUI options were compared and none is a clean win:
+controller. The pinned set that actually builds for `xtensa-esp32-none-elf`
+(`Cargo.lock`, 2026-12-13): `esp-hal` 1.3.0, `esp-radio` 1.0.0-rc.0, `esp-rtos` 0.5.0,
+`esp-alloc` 0.12.0, `trouble-host` 0.8.0, `embassy-executor` 0.10.0. GUI options were
+compared and none is a clean win:
 
 | Option | State | Verdict |
 |---|---|---|
 | Slint MCU backend | real S3 ports, but pins `esp-hal ~1.1.1` | revisit when it tracks 1.3 |
 | LVGL via `lvgl` crate | binds LVGL 8.3.5, last release 2023 | usable but stale; not the first thing to debug |
-| Custom immediate-mode UI on `embedded-graphics` + `mipidsi` | boring, ours | **start here**: a chat list, a compose bar, a status line |
+| Custom immediate-mode UI on `embedded-graphics` + `mipidsi` | boring, ours | **what shipped**: `cyd-board` writes clipped rectangles and glyph runs straight to the panel. Neither `mipidsi` nor `embedded-graphics` is a dependency — a full-frame graphics API wants a framebuffer this part does not have (`08` §3) |
 
 A 240×320 chat screen does not need a UI toolkit; it needs dirty rectangles, a
 font, and predictable memory. Revisit a toolkit after BLE and protocol are solid.
@@ -97,26 +118,27 @@ font, and predictable memory. Revisit a toolkit after BLE and protocol are solid
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │ firmware (bin, no_std)                                       │
-│   UI (embedded-graphics)  ◄── input events ── touch driver    │
-│   app state machine (screens, unread, compose)                │
+│   UI (cyd-board::display + screens) ◄── touch driver         │
+│   app state machine (screens, unread, compose)               │
 └───────────────┬──────────────────────────────────────────────┘
                 │ typed events / commands (channels)
 ┌───────────────▼──────────────────────────────────────────────┐
-│ mesh engine                                                  │
+│ mesh engine (crates/bitchat-mesh)                            │
 │   peer table · dedupe LRU · TTL/relay policy · fragment      │
-│   reassembly · session manager (Noise XX per peer)            │
+│   reassembly · session manager (Noise XX per peer)           │
 └───────────────┬──────────────────────────────────────────────┘
                 │ framed packets (bytes)
 ┌───────────────▼──────────────────────────────────────────────┐
 │ transport (trouble-host over esp-radio HCI)                  │
-│   peripheral: advertise service UUID, accept writes+CCC       │
-│   central: scan for service UUID, connect, discover, notify   │
+│   peripheral: advertise service UUID, accept writes+CCC      │
+│   central: scan for service UUID, connect, discover, notify  │
 └──────────────────────────────────────────────────────────────┘
 
 ┌──────────────────────── crates (pure, host-tested) ──────────┐
-│ bitchat-proto: header/packet/TLV codec, padding, fragments    │
-│ bitchat-noise: Noise XX (X25519/ChaChaPoly/SHA-256) + Ed25519 │
-│ cyd-board:     pin map, display init, touch decode            │
+│ bitchat-proto: header/packet/TLV codec, padding, fragments   │
+│ bitchat-mesh:  dedup, reassembly, peer table, relay decision │
+│ bitchat-noise: XX handshake + transport (X25519/ChaChaPoly)  │
+│ cyd-board:     pin map, display init, touch decode           │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -125,8 +147,8 @@ Build decisions that constrain code (recorded so they are not relitigated):
 - **Target is `xtensa-esp32-none-elf`, not `xtensa-esp32s3-none-elf`**: the board on
   the desk reports `esp32` rev v3.1 (4 MB flash, no PSRAM, bridge-chip USB, logs over
   UART0 at 115200). Everything S3-specific in this document — PSRAM framebuffers,
-  BLE 5, USB-Serial-JTAG, the large memory budget — is hypothesis until an S3 board
-  exists (see `docs/STATUS.md` §4 decision 0).
+  BLE 5, USB-Serial-JTAG, the large memory budget — is retired; `08` records each one
+  and what replaces it, and `docs/STATUS.md` keeps the decision itself.
 - **Linker is `rust-lld`**, not the `xtensa-esp32-elf-gcc` driver the
   `esp-generate` scaffold assumes. rust-lld ships inside the esp toolchain (MabezDev
   LLVM fork) and links both Xtensa targets, so Xtensa binutils is not needed;
@@ -134,14 +156,24 @@ Build decisions that constrain code (recorded so they are not relitigated):
   Verified 2026-12-12: the P0 skeleton links and `espflash save-image` accepts the ELF.
 - **`esp-println` needs `default-features = false`**: exactly one backend (`auto` |
   `jtag-serial` | `uart` | `no-op`) may be enabled; its build script panics otherwise.
-- **`esp_hal::delay` is behind esp-hal's `unstable` feature** in 1.3.0, so P0
-  busy-waits on `Instant` rather than taking `unstable` this early.
+- **`esp_hal::delay` was avoided at P0** because it sits behind esp-hal's `unstable`
+  feature in 1.3.0. That feature is now on — not directly, but through the firmware's
+  default `p3-ble` feature, which forwards `esp-hal/requires-unstable` because
+  `esp-radio` 1.0.0-rc.0 gates the whole `BleConnector` API behind it. The P0/P1/P2
+  demos still busy-wait on `Instant` by choice, not by constraint.
 
 Rules that keep this debuggable:
 
-- `bitchat-proto` and `bitchat-noise` are `#![no_std]` but `cargo test`-able on
-  the host behind a `std` feature. All wire-format and crypto correctness is
-  proven off-target.
+- All four crates are `#![no_std]` and `cargo test`-able on the host
+  (`cyd-board` behind its `hardware` feature). All wire-format and crypto correctness
+  is proven off-target; `bitchat-mesh` is the same shape, one layer up.
+- **Ed25519 is the one protocol dependency not in the tree yet.**
+  `bitchat-proto::signing` builds the preimage a verifier must hash (TTL zeroed,
+  signature and RSR flag stripped, payload as received), but nothing signs or verifies
+  a signature, and `bitchat-mesh`'s node refuses to claim the signature flag on relay
+  for that reason (`node.rs` test comment). Choosing the crate (`ed25519-dalek`
+  `no_std`, or RustCrypto `ed25519` + `sha2`) and wiring it into announce + message
+  signing is P5 work.
 - The mesh engine owns *all* policy (dedupe, TTL, relay, rate limits); transports
   own none.
 - The UI never touches packets; it consumes `PeerEvent`/`MessageEvent` and emits
@@ -149,37 +181,56 @@ Rules that keep this debuggable:
 
 ### 2.1 Memory budget (classic ESP32: ~320 KB usable DRAM, **no PSRAM**)
 
+**Provenance, before the numbers:** this table was written when the plan assumed an
+S3 with 8 MB of octal PSRAM, and the left column still reads that way. The board on the
+desk has **no PSRAM at all** — `espflash board-info` lists no PSRAM line
+(`docs/bringup-log.md` §1) — so every row that would have spent PSRAM is void, and the
+numbers below are a ceiling to check against, not a budget to spend from. The arithmetic
+that actually governs the UI is in `08` §3; where the two disagree, `08` wins because it
+was written against this part.
+
 | Item | Budget | Note |
 |---|---|---|
 | Packet scratch buffers | 2 × 2048 B + 1 × 4096 B | TX serialise + RX reassembly; keep in internal RAM (DMA-friendly) |
 | Noise sessions | 4 × ~400 B | one per link, plus 1 spare for a handshake in flight |
-| Peer table | 16 × (8 + 32 + 32 + 32 + counters) ≈ 2 KB | nick, peer id, noise key, sign key |
-| Dedupe LRU | 256 × 32 B ≈ 8 KB | upstream uses 1000 entries/5 min on iOS; we start smaller |
-| Display buffers | 2 × 240×40 RGB565 = 38 KB | partial-stripe drawing; full frame is 153.6 KB and **cannot** be buffered on this part (`08` §3) |
-| Touch/UI state | < 4 KB | |
-| PSRAM | ~~framebuffer spares, fonts, history log~~ | **does not exist on this board**: fonts go in flash, history is a capped RAM ring |
+| Peer table | 8 slots (as implemented) ≈ 1 KB | nick ≤ 24 B, peer id, noise key, sign key, caps — `bitchat-mesh::peer`; upstream-scale 16 is the ceiling if DRAM allows |
+| Dedupe LRU | 64 × 16 B = 1 KB | `bitchat-mesh::dedup`, 300 s window; upstream runs 1000 entries/5 min on iOS |
+| Fragment reassembly | 4 concurrent, 4 KB frames | `bitchat-mesh::reassembly`; a peer claiming more gets `Error::TooLarge` before a byte is written |
+| Display buffers | **0 B**: one 128-byte chunk | `cyd-board::display` streams clipped rectangles in 64-px (128-byte) runs; there is no line or stripe buffer, let alone a frame (`08` §3) |
+| Touch/UI state | < 4 KB | 5-sample median per axis plus the calibration span |
+| PSRAM | ~~framebuffer spares, fonts, history log~~ | **does not exist on this board**: fonts are `const` in flash, history is a capped RAM ring |
 
-Full-frame 320×240 RGB565 over 40 MHz SPI is ~31 ms before overhead, ~28 fps
-(`02` §5.1). Stripe updates of a chat list change far less than that.
+The 153.6 KB full frame is why the driver is chunked rather than double-buffered;
+`08` §3 has the arithmetic. The "~31 ms, ~28 fps at 40 MHz" figure from `02` §5.1 is
+arithmetic for an S3-class bus: the driver that passed P1 and P2 on this board runs the
+LCD at **10 MHz** (`firmware/src/bin/p1.rs`, `p2.rs`), so treat 40 MHz as unmeasured
+headroom, not as the working clock.
 
 ## 3. Roadmap
 
 Each phase has a hard acceptance test; nothing moves forward on "it seemed to
 work". No durations: the risk profile (BLE stack churn, radio `unstable` feature)
-makes estimates dishonest.
+makes estimates dishonest. The last column is state, not a plan — it is what
+`docs/bringup-log.md` §6 records, and every "done" row there was run on board C
+unless it says host-only.
 
-| Phase | Deliverable | Done when |
-|---|---|---|
-| **P0 — Skeleton** | repo layout, `docker/` image builds, empty firmware blinks an LED and prints over USB-Serial-JTAG | `docker compose run --rm dev` builds and flashes a binary whose log appears in `espflash monitor` |
-| **P0.5 — Probe** | throwaway probe binary: `espflash board-info`, `lsusb`, I²C scan `0x08–0x77`, candidate A and B panel inits, backlight pin sweep | `docs/bringup-log.md` §1–§4 is filled in and the winning pin candidate is recorded with evidence |
-| **P1 — Display** | `cyd-board` with the confirmed pin map; solid colour fills, text, a 5×7 font | colours correct (no BGR swap), full-screen fill, no tearing at 40 MHz |
-| **P2 — Touch** | CST328/FT6336 driver, calibration if needed, tap→event | tap coordinates map to drawn buttons within tolerance; multi-touch ignored cleanly |
-| **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-…-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID | a phone shows the service; two boards connect to each other; MTU negotiation logged |
-| **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; fuzz target runs on host |
-| **P5 — Identity & Noise** | `bitchat-noise`, X25519 static key in NVS, Ed25519 signing, announce build/parse, Noise XX as initiator and responder | handshake completes against a second board and (ideally) against a stock app in monitor mode |
-| **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM | two boards exchange messages through a third as relay; a stock iPhone running bitchat sees us in the peer list |
-| **P7 — UI** | screens: peer list, chat, compose, settings (nick, stealth, TTL), dissector view | usable with touch only, no serial console required |
-| **P8 — Hardening** | rate limits, malformed-packet fuzzing, persistence (nick, identity, favourites), power measurement | fuzzer clean for a fixed corpus; idle current measured and documented |
+| Phase | Deliverable | Done when | State 2026-12-13 |
+|---|---|---|---|
+| **P0 — Skeleton** | repo layout, `docker/` image builds, empty firmware blinks an LED and prints over UART0 (there is no USB-Serial-JTAG on this part) | a build flashes and its log appears in `espflash monitor` | **done** — flashed through the CH340 bridge, tick visible at 115200 |
+| **P0.5 — Probe** | throwaway probe binary: `espflash board-info`, `lsusb`, I²C scan `0x08–0x77`, candidate panel inits, backlight pin sweep, XPT2046 presence | `docs/bringup-log.md` §1–§4b is filled in and the winning pins are recorded with evidence | **done** — pin map in §4b, touch identified as XPT2046 |
+| **P1 — Display** | `cyd-board` with the confirmed pin map; solid colour fills, text, a 5×7 font | colours correct (no BGR swap), full-screen fill, clean text at the clock used | **done** — six bars in the right order, font readable, 10 MHz |
+| **P2 — Touch** | XPT2046 driver (resistive, own SPI bus), rail filter + median, calibration derived from four corner taps | tap coordinates map to drawn buttons within tolerance; multi-touch ignored cleanly | **done** — 12/12 buttons, worst offset 13 px on 64 px targets |
+| **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID, holding both links at once | a phone shows the service; two boards connect to each other; MTU and simultaneous-link behaviour logged | **in flight** — `firmware/src/bin/p3.rs` builds (commit `7c3ed2b`), never run on hardware; dual role is open decision 0a |
+| **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; a fuzz target runs on host | **done except the compressed-payload decision** — 70 host tests, gate green; no fuzz target yet |
+| **P5 — Identity & Noise** | `bitchat-noise` (XX + transport), X25519 static key in NVS, **Ed25519 signing** (not started), announce build/parse, Noise XX as initiator and responder | handshake completes against a second board and (ideally) against a stock app in monitor mode | **crate written, not wired** — 17 host tests reproduce upstream's `NoiseTestVectors.json` byte for byte |
+| **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM | two boards exchange messages through a third as relay; a stock iPhone running bitchat sees us in the peer list | not started (`bitchat-mesh` holds the host-tested policy half) |
+| **P7 — UI** | screens: peer list, chat, compose, settings (nick, stealth, TTL), dissector view | usable with touch only, no serial console required | not started |
+| **P8 — Hardening** | rate limits, malformed-packet fuzzing, persistence (nick, identity, favourites), power measurement | fuzzer clean for a fixed corpus; idle current measured and documented | not started |
+
+Both halves of the build are checked without a board: `.github/workflows/ci.yml` runs
+the host tests and lints for the four crates in one job and builds + lints the ESP32
+bins in another (green on GitHub as of `6dbe968`). It cannot flash; flashing stays a
+human action on a desk with a board.
 
 Deliberately deferred: Nostr (needs TLS + TCP + a lot of flash), courier
 envelopes, prekey bundles, groups, file transfer, voice frames, geohash board
@@ -194,10 +245,12 @@ Interop is the whole point, so test it early and cheaply:
    before we transmit anything.
 2. **Golden vectors per PR.** Any change to the codec runs the upstream vectors
    plus our own captured frames.
-3. **Two boards minimum** in CI-adjacent manual runs: A↔B direct, A↔C↔B relay.
-   **Status 2026-12-12: two boards exist** — both classic ESP32 CYD (see
-   `docs/bringup-log.md` §1), so the direct-link case is testable as soon as P3 lands;
-   the three-node relay case needs a third board or a stock phone in monitor mode.
+3. **Three boards, one dev target** in manual runs: A↔B direct and A↔B↔C relay, with C
+   the only board that firmware is developed on. Status 2026-12-13: three identical classic
+   ESP32 CYDs exist (A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`, C
+   `6c:c8:40:5c:54:fc`; `docs/bringup-log.md` §1), so both the direct and the relay case
+   are testable as soon as P3 lands. All three enumerate as the same
+   `/dev/cu.usbserial-21440`, so only one can be flashed or monitored at a time.
 4. **A stock peer is the judge**, not our own firmware: if iOS does not render our
    message, we are wrong, whatever our logs say.
 
@@ -211,28 +264,41 @@ invalidate signatures.
 
 | # | Risk | Impact | Mitigation |
 |---|---|---|---|
-| R1 | `esp-radio` BLE is behind `unstable` at `1.0.0-rc.0` and can change | build breaks under us | pin exact versions + `Cargo.lock`; vendor-patch if needed; `esp-idf-svc` NimBLE as fallback |
-| R2 | `trouble-host` dual-role is young (maintainer-confirmed, few shipping users) | no simultaneous central+peripheral | prove P3 in week one before writing protocol code; fallback: peripheral-only "terminal" mode |
-| R3 | Two connections each with a Noise session + 2 KB buffers | SRAM pressure on 512 KB | budget in §2.1; keep buffers in internal RAM, everything else in PSRAM |
+| R1 | `esp-radio` BLE is behind `unstable` at `1.0.0-rc.0` and can change | build breaks under us | pin exact versions + `Cargo.lock`; the firmware already opts into `esp-hal/requires-unstable` for `BleConnector`; `esp-idf-svc` NimBLE as fallback |
+| R2 | `trouble-host` dual-role is young (maintainer-confirmed, few shipping users) | no simultaneous central+peripheral | settle it with the P3 spike *before* protocol work depends on it (decision 0a); fallback: peripheral-only "terminal" mode or role time-slicing |
+| R3 | Two connections, each with a Noise session and its buffers | DRAM pressure on a part with **no PSRAM** | budget in §2.1 checked against `08` §3; everything stays in internal RAM, and `esp-alloc`'s free heap is logged, not assumed |
 | R4 | Upstream protocol keeps changing (two breaking changes in 2026) | wasted work | codec crate isolated + vectors; version-detect from `version` byte and drop unknown types gracefully |
 | R5 | No maintained Rust GUI that tracks `esp-hal 1.3` | UI rework later | start with our own drawing layer; keep it behind a trait |
-| R6 | Mechanical/electrical variance between "identical" CYD clones | wrong pins on a buyer's board | pin map in `cyd-board` behind a feature flag per SKU; bring-up log per board |
-| R7 | Signature/Noise implementation bugs | silent non-interop, or worse | `snow` (alloc) cross-check in host tests, RustCrypto for the device build, differential tests against upstream vectors |
+| R6 | Mechanical/electrical variance between "identical" CYD clones | wrong pins on a buyer's board | pin map behind a per-SKU feature flag in `cyd-board`; a bring-up log per board; the panel model is still unidentified, so no panel-specific init is hard-coded |
+| R7 | Signature/Noise implementation bugs | silent non-interop, or worse | what exists: upstream's `NoiseTestVectors.json` plus cacophony/snow transcripts reproduced byte for byte in `bitchat-noise` host tests, and the upstream wire vectors in `bitchat-proto`. A `snow` differential cross-check is **still worth adding** — `snow` is not a dependency yet — and Ed25519 has no implementation at all (§2) |
 
 ## 6. Decisions still open
 
-1. **Board identity** — run `01` §10 against the board on hand and fill in
-   `docs/bringup-log.md`; the pin map ships as a per-SKU feature flag either way.
-   Until step 7 of the procedure (panel init) passes, no display code counts as
-   done.
-2. **Noise implementation** — `snow` (battle-tested, needs `alloc`) vs a hand-rolled
-   `no_std` state machine on RustCrypto (no alloc, more of our own bugs). Proposal:
-   `snow` behind `alloc` first, revisit only if memory forces it.
-3. **Persistence** — NVS partition layout for identity, nickname, favourites,
-   and the last N messages.
-4. **License** — MIT/Apache-2.0 dual for our code; note that the C reference is
-   BSD-3-Clause and upstream bitchat is Unlicense, so no copying obligation
-   beyond attribution hygiene.
+State as of 2026-12-13; `docs/STATUS.md` keeps the same list with the day-to-day
+detail, and a decision moves here only once someone has to code around it.
+
+1. **BLE dual role on the classic ESP32 controller (open, blocks P5/P6).** bitchat is
+   peer *and* scanner at once; BLE 4.2 link count and simultaneous-role behaviour are
+   unmeasured. `firmware/src/bin/p3.rs` is the spike that settles it (`08` §4); if it
+   fails, role time-slicing is the wire-compatible fallback.
+2. **Persistence** — NVS partition layout for identity, nickname, favourites, and the
+   last N messages, on 4 MB of flash shared with the app.
+3. **Ed25519** — which crate (`ed25519-dalek` with `no_std`, or RustCrypto `ed25519`)
+   and where the static signing key lives. Nothing signs yet (§2); the preimage is
+   already built and tested.
+4. **Compressed payloads** — upstream sets a "compressed" flag and uses raw DEFLATE.
+   Deciding whether to inflate at all (an `no_std` inflater is a real dependency) or to
+   refuse compressed frames (and lose those peers) is P4's last open item; see
+   `crates/bitchat-proto/README.md`, "What is next".
+5. **License files** — MIT/Apache-2.0 dual for our code; the C reference is
+   BSD-3-Clause and upstream bitchat is Unlicense, so no copying obligation beyond
+   attribution hygiene. Still no `LICENSE` in a repo that now has code.
+
+Decided, recorded so they are not reopened: hardware (classic ESP32 CYD only, `08`),
+wire format (upstream v2.x, §1.2), Noise implementation (hand-rolled `no_std` on
+RustCrypto, not `snow`: the crate needs no allocator and already reproduces upstream's
+vectors — `crates/bitchat-noise`), and the display path (chunked rectangles, no
+framebuffer, `08` §3).
 
 ## 7. Sources
 
@@ -243,3 +309,17 @@ Primary anchors used for this synthesis:
 - Reference C firmware: <https://github.com/hackerhouse-opensource/bitchat-esp32> (commit `db989cd`)
 - Hardware: <https://github.com/witnessmenow/ESP32-Cheap-Yellow-Display>, <https://www.waveshare.com/wiki/ESP32-S3-Touch-LCD-2.8>, <https://github.com/rzeldent/platformio-espressif32-sunton>
 - Rust stack: <https://github.com/esp-rs/esp-hal>, <https://github.com/embassy-rs/trouble>, <https://github.com/almindor/mipidsi>, <https://github.com/slint-ui/slint>
+
+What this document now also rests on, and where to re-check it:
+
+- Board facts (chip, flash, PSRAM, pin map, touch calibration): `docs/bringup-log.md`
+  §1–§4b, measured on board C 2026-12-12. It, not this file, is the authority.
+- Phase state and the test counts quoted above: `docs/STATUS.md` and the crates
+  themselves. The counts were re-measured on 2026-12-13 with
+  `cargo +stable test -p <crate> --target <host>` (23 `cyd-board`, 70
+  `bitchat-proto --features selftest`, 29 `bitchat-mesh`, 17 `bitchat-noise`).
+- Pinned versions in §1.3: `Cargo.lock` in the working tree, read 2026-12-13.
+- CI: `.github/workflows/ci.yml`, green on GitHub at `6dbe968`.
+- The Noise vectors `bitchat-noise` reproduces are embedded in upstream's
+  `bitchatTests/Noise/NoiseTestVectors.json`; the spec revision is Noise rev 34
+  (2018-07-11), <https://noiseprotocol.org/noise.html>, fetched 2026-12-13.

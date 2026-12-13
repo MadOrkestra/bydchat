@@ -1,12 +1,22 @@
 # Rust on the ESP32-S3: SPI TFT + touch, BLE dual role, small GUI
 
-> **Note (2026-12-12): the board on the desk is a classic ESP32, not an S3.** The stack
-> verdict below still holds for @@no_std@@ esp-hal, but PSRAM, BLE 5 and USB-JTAG
-> assumptions do not — see @@08-classic-esp32-retarget.md@@ and @@docs/bringup-log.md@@ §1.
+> **Scope note (2026-12-12, extended 2026-12-13): the board on the desk is a classic ESP32,
+> not an S3** — `espflash board-info`: `esp32` rev v3.1, 4 MB flash, **no PSRAM**, BLE 4.2,
+> CH340-class bridge ([bringup-log.md](../bringup-log.md) §1).
+>
+> **Still valid, and in use:** the `no_std` stack verdict (§0, §1.1), the toolchain model
+> (§2), `trouble-host` as the only dual-role host (§3.2–§3.3), and the crypto reasoning
+> (§6) — the Xtensa fork, `esp-hal` line and Noise primitives are chip-independent parts of
+> the same ecosystem. §2 now also records what the repository actually pins.
+>
+> **Not valid for this project:** PSRAM sizing and the 8-frame framebuffer arithmetic that
+> depends on it (§3.1, §5.1–§5.2), BLE 5 PHYs, native USB-Serial-JTAG debugging, the S3
+> part numbers and the `esp32s3` toolchain target strings. `08-classic-esp32-retarget.md`
+> carries the deltas; §5 keeps a short note on what the no-PSRAM case costs.
 
-Status as of **2026-12-12** (UTC). Versions were read from crates.io / upstream repos on that date. Unconfirmed claims are marked **UNVERIFIED** with the reason.
+Status as of **2026-12-12** (UTC). Versions were read from crates.io / upstream repos on that date. Unconfirmed claims are marked **UNVERIFIED** with the reason. Sections re-checked against the code on 2026-12-13 say so.
 
-Target: ESP32-S3 only — Xtensa LX7 dual-core @240 MHz, 512 KB SRAM, optional in-package octal PSRAM [S48].
+Target as written: ESP32-S3 only — Xtensa LX7 dual-core @240 MHz, 512 KB SRAM, optional in-package octal PSRAM [S48]. The target this project builds for is `xtensa-esp32-none-elf`, pinned in `.cargo/config.toml` (§2.2).
 
 ---
 
@@ -28,6 +38,7 @@ The `no_std` **esp-hal** stack is the only one where all three requirements fit 
 | `esp-rtos` (ex-`esp-hal-embassy`) | **0.5.0**, 2026-12-08, MSRV 1.100.0 | [S6][S7] |
 | `esp-hal-embassy` | **0.9.1** (2025-10-14) — final release, merged into `esp-rtos` | [S8][S9] |
 | S3 target | `xtensa-esp32s3-none-elf` (tier 3, Xtensa fork) | [S1][S10] |
+| This repo's target | `xtensa-esp32-none-elf`, `esp-hal` feature `esp32` — same fork, same `rust-lld` linker | `.cargo/config.toml`, `firmware/Cargo.toml`, verified by building |
 
 `esp-hal-embassy` and `esp-wifi` were merged/renamed: issue #4221 “Final release of esp-hal-embassy & esp-wifi” (2025-10-01) says the last release only points users at `esp-rtos` [S8]. `esp-rtos` is “an RTOS ... which provides the runtime necessary to run `async` code on top of esp-hal, and implements the necessary capabilities (threads, queues, etc.) required by esp-radio” [S7]. Do not start on `esp-hal-embassy 0.9.x`: it pins `esp-hal ^1.0.0-rc.0` and `embassy-executor 0.7`/`embassy-time 0.4`, two minor versions behind `esp-hal 1.3.0` (`embassy-executor 0.10`, `embassy-time 0.5`, `embassy-sync 0.9`) [S9][S4].
 
@@ -62,6 +73,9 @@ Debugging: `std` gives FreeRTOS task introspection, ESP-IDF's panic handler and 
 | TLS | no (RustCrypto/`snow`) | `esp-idf-svc::tls` (mbedTLS) [S21] |
 | OTA / Thread / A2DP / SPP | `esp-bootloader-esp-idf` / no / no / no | all present [S20] |
 
+On this board the PSRAM row is n/a (`psram_allocator!` would not link — there is no PSRAM), and
+the BLE row is what the P3 spike is testing rather than something already proven (`08` §3, §4).
+
 ---
 
 ## 2. Toolchain setup
@@ -78,7 +92,15 @@ cargo install probe-rs-tools --locked  # probe-rs 0.32.0 (2026-07-22, `probe-rs`
 cargo install esp-generate --locked    # scaffold: esp-generate --chip esp32s3 my-app
 ```
 
-Repo pin: `rust-toolchain.toml` with `channel = "esp"`. `espup` can pin the fork version (`espup install -v <ver> -t esp32s3`) [S17].
+For the classic ESP32 the only differences are `--chip esp32` / `--targets esp32`, and that
+`espflash` talks UART0 through a CH340-class bridge instead of native USB-Serial-JTAG — pin
+`espflash@4.7.0`, which is what `flash-host.sh` asserts on the host and what the toolchain
+image installs. `probe-rs` needs an external probe on this board: there is no USB-JTAG
+peripheral to find.
+
+Repo pin: `rust-toolchain.toml` with `channel = "esp"` — the fork's Rust **1.100.0**, which is
+`esp-hal 1.3.0`'s MSRV [S4]. `espup` can pin the fork version (`espup install -v <ver> -t
+esp32s3`) [S17].
 
 ### 2.1 Version-pinning pitfalls
 
@@ -91,6 +113,38 @@ Repo pin: `rust-toolchain.toml` with `channel = "esp"`. `espup` can pin the fork
 | `std` nightly pin | `esp-idf-template` pins `nightly-2026-10-19`: “newer nightlies cannot build `std` for ESP-IDF yet” (rust-lang/rust#164555) — relevant for RISC-V, S3 uses the fork | [S24] |
 | opt-level sensitivity | In 1.3.0, flash/sleep ops on C5/C6/C61/H2/H4/P4/S31 and PSRAM on C5/C61/H4 “need esp-hal built at `opt-level` 2 or 3”; 0/1 panic. S3 is not listed, but debug profiles are not automatically safe | [S2] |
 | Flash transport | S3 flashes over USB-Serial-JTAG **or** UART; USB-JTAG fails under WSL2. Default baud 115200 — set `ESPFLASH_BAUD`, e.g. `--baud 921600` | [S25] |
+
+### 2.2 What the repository pins today, and how to run what exists (checked 2026-12-13)
+
+Reading the files rather than trusting this document: `.cargo/config.toml` sets
+`target = "xtensa-esp32-none-elf"`, `linker = "rust-lld"` and `build-std = ["core", "alloc"]`;
+`rust-toolchain.toml` pins `channel = "esp"`. Two consequences bite anyone running a command
+from memory:
+
+- **`rust-toolchain.toml` applies to the whole workspace, including the host crates.** A
+  plain `cargo test -p bitchat-proto` tries to build for Xtensa. Host work needs
+  `RUSTUP_TOOLCHAIN=stable` (or `+stable`) *and* an explicit `--target <host triple>`, which
+  is exactly what `.github/workflows/ci.yml` does; `dev.sh test` bakes both in.
+- **`build-std` lists `alloc` as well as `core`.** The BLE spike links `alloc` through
+  `esp-radio`/`trouble-host`, so `alloc` is rebuilt from source too and no `-Z build-std`
+  appears on any command line. The BLE dependency set is the `p3-ble` feature, which is a
+  *default* feature (disable it with `--no-default-features` to build no BLE at all).
+
+The four host-testable crates and the command that runs them (all default-off features, no
+hardware):
+
+```sh
+export PATH=/opt/cargo/bin:$PATH RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=/tmp/agent-target
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+cargo test --locked -p cyd-board    --target "$HOST"                  # 23 tests
+cargo test --locked -p bitchat-proto --target "$HOST" --features selftest  # 70 tests
+cargo test --locked -p bitchat-mesh --target "$HOST"                  # 29 tests
+cargo test --locked -p bitchat-noise --target "$HOST"                 # 17 tests
+```
+
+Counts are from a run on 2026-12-13, not from a README. `CARGO_TARGET_DIR` must be set in a
+sandbox whose `target/` is root-owned (`docs/STATUS.md` §6). Per-crate detail lives in each
+crate's `README.md`; the phase state lives in `docs/STATUS.md`.
 
 ---
 
@@ -130,6 +184,19 @@ It works because `Host::new(controller, &mut HostResources<P, CONNS, CHANNELS, A
 
 For `esp-idf-svc`, NimBLE itself supports both roles at once, bounded by `BT_NIMBLE_MAX_CONNECTIONS` [S29]; I found no Rust example doing both in one binary — **UNVERIFIED** at wrapper level. The wrapper uses `'static` C callbacks, so you merge both event streams yourself [S35].
 
+**On the board we actually have (BLE 4.2, classic ESP32) this is the top open risk, not a
+solved question.** The dual-role capability above is a property of `trouble-host` + the
+`esp-radio` HCI controller; whether that controller can hold a central and a peripheral link
+at the same time on `esp32`, and how many links total, is untested
+(`docs/STATUS.md` decision 0a). The spike is written — `firmware/src/bin/p3.rs`, feature
+`p3-ble`, dependency set `esp-radio 1.0.0-rc.0` / `esp-rtos 0.5.0` / `trouble-host 0.8.0`, as
+recorded in `firmware/Cargo.toml` — and **it has not been run**, so nothing in this section
+should be read as evidence about the classic ESP32's controller. It **is** compiled by CI: the
+`firmware` job builds with `cargo +esp build --release --locked` and asserts six binaries
+(`bitchat-cyd`, `probe`, `p1`, `p2`, `p3`, `p4`), so the spike cannot rot silently — but
+compiling is all CI proves, and only the board can answer the dual-role question.
+Fallback if dual role fails is role time-slicing (`08` §4).
+
 Fallbacks if `esp-radio`+`trouble` proves too unstable for the ship date: (1) C/ESP-IDF NimBLE behind a Rust FFI shim — boring, documented, multi-role proven, but C; (2) Zephyr + Rust — dual-role host exists, Rust integration is thin, **UNVERIFIED** in this pass; (3) split roles across two chips — highest BOM, lowest software risk.
 
 ---
@@ -154,6 +221,17 @@ Versions and dates from crates.io metadata [S49]; “commit” = last commit on 
 
 No `esp-lcd` crate exists (crates.io 404). `esp-idf-hal` *does* have `lcd.rs`, but it is DSI-only — “available on ESP32-P4 and later chips” [S40] — useless for an S3 SPI panel. On `std` you either drive `mipidsi` over `esp-idf-hal` SPI, or call `esp_lcd_*` through `esp_idf_svc::sys`.
 
+**None of the crates in the table above ended up in the repo, and the reason is worth keeping.**
+`crates/cyd-board` drives the panel itself over `esp-hal` SPI in fixed chunks with no
+framebuffer (`display.rs`, `hardware` feature) and decodes the XPT2046 itself
+(`xpt2046.rs`, `touch.rs`). `mipidsi` would have brought its own `embedded-hal` SPI
+abstraction for a panel whose controller is still unidentified, and `xpt2046 0.3.0` is two
+years stale — "expect to fork" turned into "write the few hundred lines we can test": the
+crate's 23 host tests cover RGB565 packing and clipping, the font, the XPT2046 rail filter,
+the median, and the calibration/verification transform (including the measured taps from
+board C). `embedded-graphics` is not a dependency either: the UI is not written yet (P7),
+and drawing rectangles and 5×7 text into a stripe does not need it.
+
 ### 4.1 Slint on ESP32-S3: yes, with caveats
 
 Slint's README claims support down to “microcontrollers such as STM32, ESP32, and RP2040” [S41], and `mcu-board-support` (1.20.0, `publish = false`, git-only) has S3 features: `esp32-s3-box-3`, `esp32-s3-lcd-ev-board`, `esope-sld-c-w-s3`, `waveshare-esp32-s3-touch-amoled-1-8`, `m5stack-cores3`, `m5stack-stopwatch` [S26]. The BOX-3 port is a complete reference for our exact problem [S27]:
@@ -170,13 +248,13 @@ Slint's CHANGELOG still carries `esp-idf:` fixes through 1.19.x [S50]. Caveat: u
 
 `lvgl`/`lvgl-sys` 0.6.2 vendor LVGL **8.3.5** (verified in `vendor/lvgl/lvgl.h`: MAJOR 8, MINOR 3, PATCH 5) and build it with `cc` + `bindgen 0.65`, needing `lv_conf.h` via `DEP_LV_CONF_PATH` [S39]. It is `no_std`-capable and its `DrawBuffer`/`DisplayRefresh` types map onto an SPI flush callback, so it should build for `xtensa-esp32s3-none-elf` — but bindgen for a tier-3 target is the fragile step and the crate has had no release since LVGL 8.3. If you need LVGL, use LVGL 9 as an ESP-IDF C component (`esp_lvgl_port`) with a thin Rust shim.
 
-**Recommendation:** Slint (git) for declarative UI; `embedded-graphics` + `u8g2-fonts` for a handful of screens with zero extra deps; LVGL only if the design is already LVGL-shaped. Touch: I²C capacitive (GT911 / CST816S / CST328) — maintained crates, 2 pins; avoid XPT2046 unless you accept owning the driver.
+**Recommendation:** Slint (git) for declarative UI; `embedded-graphics` + `u8g2-fonts` for a handful of screens with zero extra deps; LVGL only if the design is already LVGL-shaped. Touch: I²C capacitive (GT911 / CST816S / CST328) — maintained crates, 2 pins; avoid XPT2046 unless you accept owning the driver. **On this board the XPT2046 is not optional** — it is what the hardware has — so that cost was paid up front instead of deferred, and it is the one row of this section that is settled by code rather than by opinion (`crates/cyd-board`, `docs/bringup-log.md` §3). The GUI question stayed open the other way: no toolkit is a dependency yet, because P7 (UI) has not started (`05` §3, `05` §1.3).
 
 ---
 
 ## 5. Performance and limits
 
-Datasheet v2.2: LX7 **dual-core up to 240 MHz**, **1329.92 CoreMark** at 240 MHz, **512 KB SRAM** + 16 KB RTC SRAM, 45 GPIOs, GDMA 5×TX/5×RX, in-package octal PSRAM 8 or 16 MB [S48]. Octal PSRAM: 80 MHz default, 120 MHz via `CONFIG_SPIRAM_SPEED` [S42].
+Datasheet v2.2: LX7 **dual-core up to 240 MHz**, **1329.92 CoreMark** at 240 MHz, **512 KB SRAM** + 16 KB RTC SRAM, 45 GPIOs, GDMA 5×TX/5×RX, in-package octal PSRAM 8 or 16 MB [S48]. Octal PSRAM: 80 MHz default, 120 MHz via `CONFIG_SPIRAM_SPEED` [S42]. None of that is the board in the repo: classic ESP32, no PSRAM, and the classic numbers are in `08` §2 (which marks them UNVERIFIED). The arithmetic below is still the right arithmetic — it is just the *no-PSRAM* column that matters now, §5.2.
 
 ### 5.1 Framebuffer arithmetic (derived, not measured)
 
@@ -194,12 +272,13 @@ Add fixed per-transaction overhead: ESP-IDF documents **20 + 8n/Fspi µs** per i
 
 | Strategy | RAM | Note |
 |---|---|---|
-| Full frame 320×240 RGB565 | 153.6 KB | only with PSRAM; competes with BLE heap |
-| Half frame ×2 (double buffer) | 76.8 KB each | render/flush overlap, needs DMA |
+| Full frame 320×240 RGB565 | 153.6 KB | only with PSRAM; competes with BLE heap — **unavailable on this board** |
+| Half frame ×2 (double buffer) | 76.8 KB each | render/flush overlap, needs DMA — no PSRAM to put it in |
 | **N-line buffer** (Slint) | 640 B per 320-px line | streaming, `RepaintBufferType::ReusedBuffer`, no tearing control |
 | LVGL-style ~1/10 screen | ~15 KB | comparable trade-off |
+| **Chunked writes, no buffer** (what `crates/cyd-board` does) | a 128-byte SPI chunk plus a stack scratch row | every operation is a clipped rectangle streamed through a window (`0x2A`/`0x2B`), RGB565 packed big-endian on the fly; a full-screen fill is therefore *visible as it is written*. The stripe budget in `08` §3 is the plan for scrolling |
 
-Published, reproducible FPS for Rust GUIs on S3 + ST7789: **UNVERIFIED** — none found. Slint ships `SLINT_DEBUG_PERFORMANCE` [S41]; measure. My estimate from the arithmetic: line-buffered 320×240 with mostly-static screens and small dirty rects lands at 20–30 fps at 40 MHz.
+Published, reproducible FPS for Rust GUIs on S3 + ST7789: **UNVERIFIED** — none found. Slint ships `SLINT_DEBUG_PERFORMANCE` [S41]; measure. My estimate from the arithmetic: line-buffered 320×240 with mostly-static screens and small dirty rects lands at 20–30 fps at 40 MHz. **Also UNVERIFIED for our board**: P1 and P2 ran visibly on hardware (owner-observed, 2026-12-12) but no frame time was instrumented, so there is no measured number here and none should be quoted.
 
 ---
 
@@ -214,6 +293,20 @@ Published, reproducible FPS for Rust GUIs on S3 + ST7789: **UNVERIFIED** — non
 | Noise | `snow` 0.10.3 (2026-12-01) | **yes, needs `alloc`**: “Snow can be used in `no_std` environments if `alloc` is provided”; must disable defaults and pick `use-chacha20poly1305`/`use-curve25519`/`use-sha2` [S45] |
 
 Heap: `snow` allocates per handshake/transport state. With a 72 KB radio heap (the trouble S3 example uses `esp_alloc::heap_allocator!(size: 72 * 1024)` [S31]), budget a few KB per session and keep one long-lived session. **UNVERIFIED**: exact `snow` stack/heap numbers — undocumented upstream; measure with `esp-alloc`.
+
+**The repo answered the `snow`-vs-hand-rolled question in code, not in this table: there is no
+`snow`, and no allocator.** `crates/bitchat-noise` implements
+`Noise_XX_25519_ChaChaPoly_SHA256` on `x25519-dalek` **2.x**, `chacha20poly1305` **0.10.x**
+and `sha2` **0.11.x** (`default-features = false` in each case) — the *previous* majors of
+`x25519-dalek` and `chacha20poly1305` compared with the newest rows in the table above, pinned
+deliberately in the manifest rather than resolved by accident; bumping them is a separate, testable
+change, not a documentation one. The crate is `#![no_std]`, `#![forbid(unsafe_code)]`,
+allocation-free, and takes ephemeral secrets as inputs instead of owning a TRNG. Its 17 host tests
+reproduce the two `Noise_XX_25519_ChaChaPoly_SHA256` transcripts (cacophony and snow) that upstream's
+`bitchatTests/Noise/NoiseTestVectors.json` embeds, byte for byte — so "no alloc" cost nothing
+in conformance. Consequence for the risk register below: the `alloc` requirement that made
+`snow` awkward on this board is gone, and `docs/STATUS.md` decision 1 ("`snow` first") is
+superseded by `crates/bitchat-noise`.
 
 Hardware: the S3 has AES (incl. `aes::gcm::AesGcmContext`, added for S3 in 1.3.0), SHA, RSA and ECC accelerators, all behind esp-hal's `unstable` feature [S2][S46]. The S3 block diagram lists AES, SHA, RSA, HMAC and DS accelerators only [S48] — there is **no** X25519/Ed25519 accelerator, so dalek crates run in software; if handshake throughput matters prefer **P-256 ECDH (hardware ECC)** and **AES-128-GCM (hardware)** over X25519/ChaCha20 — the inverse of the usual Cortex-M advice. Versus mbedTLS through `esp-idf-svc::tls`: mbedTLS is already IDF-accelerated and best-tested, but costs `std` + the IDF build. RustCrypto cycle counts on LX7: **UNVERIFIED**, must be measured.
 
@@ -247,6 +340,16 @@ On `std`, the equivalent is FreeRTOS tasks (`esp-idf-svc::thread`) with NimBLE i
 
 **Primary: `no_std` esp-hal stack** — `esp-hal 1.3.0` + `esp-rtos 0.5` + `esp-radio 1.0.0-rc.0` (`ble`, `unstable`) + `trouble-host` (git, `bt-hci 0.11` via `ExternalController`) + `mipidsi 0.10` + Slint `mcu-board-support` (git) or `embedded-graphics`. It is the only combination that satisfies central+peripheral in one Rust binary today, and it has an upstream, working S3 GUI reference.
 
+**What was actually taken from that recommendation** (2026-12-13, read from the manifests):
+`esp-hal 1.3.0` with feature `esp32`, `esp-bootloader-esp-idf 0.7.0`, `esp-println 0.18.0`
+(UART backend); for the P3 spike `esp-radio 1.0.0-rc.0` (`ble`, `unstable`), `esp-rtos 0.5.0`,
+`trouble-host 0.8.0` behind the `p3-ble` feature. **Not** taken: `mipidsi`, Slint,
+`embedded-graphics`, `snow` — the display, touch and Noise layers are hand-written in
+`crates/cyd-board` and `crates/bitchat-noise`. `trouble-host` here is the released 0.8.0 and
+`bt-hci 0.10.1`, not the git/0.11 combination above; `esp-radio`'s own `bt-hci 0.9` copy is
+still in the tree, which is legal because they are different semver ranges (the comment in
+`firmware/Cargo.toml` spells this out).
+
 | Option | Pros | Cons | Risk | Effort (est.) |
 |---|---|---|---|---|
 | **A** esp-hal + esp-radio + trouble + Slint/mipidsi | one language/build; dual role proven; tiny RAM; fast incremental builds; HW AES/SHA | BLE = `unstable` rc; Slint git-only and pins `~1.1.1`; no mbedTLS | **High** | 3–5 wk MVP, +2 wk hardening |
@@ -263,7 +366,11 @@ Risks, ordered by expected pain:
 3. **Toolchain drift**: MSRV 1.100.0 on a forked compiler; CI must pin the `esp` toolchain, not “latest” [S4][S22].
 4. **SPI bandwidth vs UI ambition**: 320×240 full-screen animation cannot exceed ~33 fps at 40 MHz (≈28 fps practical). Set an animation budget early; 80 MHz + IOMUX pins helps.
 5. **No maintained LVGL Rust port** → plan option D if the design assumes LVGL 9.
-6. **Touch/crypto rot**: avoid XPT2046; hardware-accelerate P-256/AES, not X25519.
+6. **Touch/crypto rot**: avoid XPT2046; hardware-accelerate P-256/AES, not X25519. **Half of this risk is now ours whatever we prefer**: the board has an XPT2046, the driver is written and accepted on hardware (12/12 taps, `crates/cyd-board`), so the cost is paid rather than avoided. The crypto half still holds — X25519/ChaCha20 run in software on this chip family, and no cycle counts have been measured.
+
+Risks that this document did not list, now visible: **the BLE controller on a classic ESP32**
+(decision 0a — dual role untested, §3.3) and **DRAM** (no PSRAM: BLE heap and display chunks
+compete for the same internal SRAM, `08` §3, `08` §8).
 
 ---
 
@@ -319,13 +426,24 @@ Risks, ordered by expected pain:
 - [S48] ESP32-S3 Datasheet v2.2 — https://www.espressif.com/sites/default/files/documentation/esp32-s3_datasheet_en.pdf
 - [S49] crates.io release metadata for all versions/dates cited in tables — https://crates.io
 - [S50] Slint CHANGELOG (1.19.1 = 2026-11-24; `esp-idf:` entries) — https://github.com/slint-ui/slint/blob/master/CHANGELOG.md
+- [S51] This repository, read 2026-12-13: `.cargo/config.toml`, `rust-toolchain.toml`, `Cargo.toml`, `firmware/Cargo.toml`, `.github/workflows/ci.yml`, `dev.sh`, `flash-host.sh`, `crates/{cyd-board,bitchat-proto,bitchat-mesh,bitchat-noise}/{Cargo.toml,src,tests}`, `docs/STATUS.md`, `docs/bringup-log.md`. Everything above that describes *this* project rather than the ecosystem comes from here, including the four test counts, which were produced by running the suites on 2026-12-13.
+
+Two notes on the links above, checked 2026-12-13 with a browser user agent:
+
+- Every `crates.io/crates/<name>` URL ([S3][S6][S9][S13][S28][S33][S39][S44]) answers **404 to
+  non-browser clients** — crates.io's frontend is a single-page app. The machine-checkable
+  forms are `https://crates.io/api/v1/crates/<name>` (200) and `https://docs.rs/<name>/<version>`
+  (3xx). This is the same finding as `07-sources-and-verification.md` §3, not new breakage, and
+  the URLs are left in place because they work in a browser.
+- The Espressif PDFs ([S11][S48]) and every GitHub link still resolve.
 
 ### UNVERIFIED
 
 - Cold build wall-clock for `esp-idf-sys` (minutes) — no published figure.
-- Measured FPS of Rust GUIs on S3 SPI panels — all §5.1 numbers are arithmetic.
-- RustCrypto/`snow` cycle counts on Xtensa LX7 — must be measured.
-- `snow` heap/stack footprint — undocumented.
+- Measured FPS of Rust GUIs on S3 SPI panels — all §5.1 numbers are arithmetic. None has been measured on our board either (§5.2).
+- RustCrypto/`snow` cycle counts on Xtensa LX7 — must be measured. (The repo's Noise crate has no measured cost on target; it has only been host-tested.)
+- `snow` heap/stack footprint — undocumented. Moot for this repo, which does not use `snow`.
 - Scanning through esp-idf-svc's NimBLE wrapper — `gap.rs` is advertising-centric; may need FFI/Bluedroid.
 - Zephyr + Rust dual-role viability — not investigated.
 - Licence text of the Espressif radio blobs linked by `esp-radio`.
+- Whether the classic ESP32's `esp-radio` controller supports central + peripheral at once, and how many links — the P3 spike exists but has not run (`docs/STATUS.md` decision 0a).

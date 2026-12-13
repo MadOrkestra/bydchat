@@ -6,6 +6,15 @@ commit in a shallow clone — history appears squashed) of
 Findings below come from reading the tree directly; each claim points at a file and
 line (`src/main.c:1234` style) so it can be re-checked after an upstream force-push.
 
+> **Status 2026-12-13.** The analysis stands and the repository it describes has not
+> been re-read since; what changed is what *this* project does with it. The port now
+> takes its wire format from upstream `permissionlesstech/bitchat` and implements it in
+> `crates/bitchat-proto`, gated on upstream's own vector file (`03` §7). This document is
+> therefore reference material for two things only: Zephyr/ESP32 BLE plumbing (§3) and
+> product features (§7). Two of its rows are corrected below (§4.3 compression, §5
+> Ed25519), and §7's "no conformance test" criticism now applies to nobody: the vector
+> gate exists and runs on every change (`AGENTS.md` §4).
+
 ---
 
 ## 1. Repository metadata
@@ -180,7 +189,7 @@ interop happens at all. See §7.
 | Padding targets | always `{256, 512, 1024, 2048}` for **every** packet type (`src/main.c:599-618`) | 256-byte stride `{256,512,…,2048}`, **only** `noiseHandshake`/`noiseEncrypted` padded | Extra bytes on public messages; a stock peer may reject an over-long non-Noise frame (upstream caps non-Noise payloads) |
 | Signature | absent | Ed25519, over a padded preimage that excludes TTL | Peers that verify signatures will drop unsigned public messages |
 | Fragment format | `{u16 total_size, u8 count, u8 index, u32 message_id}` inside payload `0x20` (`src/bitchat_protocol.h:76-81`) | fragment ID + index/total header, ~469-byte chunks | Not interoperable; reassembly in repo is `__attribute__((unused))` **and buggy** (fixed 500-byte offset assumption, `src/main.c:867-876`) |
-| Compression | none | LZ4/zlib path exists upstream | none |
+| Compression | none | DEFLATE/zlib only — the README says "LZ4", but `grep -ri lz4` matches only `README.md` in the Swift tree (`03` §4) | none |
 
 ### 4.4 TLV payload encoding
 
@@ -226,6 +235,16 @@ Implication for a Rust port: the Noise part is the interesting, reusable design
 (and PSA/mbedTLS is a legitimate choice), but upstream v2.x requires real Ed25519
 signatures and prekey bundles, so a spec-compliant implementation must add
 `ed25519-dalek` (or mbedTLS' EdDSA) and the signing preimage rules.
+
+Where this port got to (2026-12-13, read from the manifests and sources): the Noise part is done
+**without** PSA and without an allocator — `crates/bitchat-noise` is
+`XX_25519_ChaChaPoly_SHA256` on `x25519-dalek` / `chacha20poly1305` / `sha2`, reproducing upstream's
+transcripts byte for byte. The signing part is **half done**: `crates/bitchat-proto/src/signing.rs`
+builds the exact preimage upstream signs (including the legacy wire-padded form a verifier must also
+accept), but no Ed25519 crate is a dependency yet, so nothing is signed or verified — `crates/bitchat-mesh`
+notes it in `build_announce` and frames leave with `flags = 0`. Prekey bundles are not started. That is
+the largest remaining correctness gap in the port, and it is a code gap, not a decision anyone
+recorded: nothing in `docs/STATUS.md` §4 lists it.
 
 ## 6. Concurrency model
 
@@ -295,7 +314,8 @@ correctness reference.
 
 A second Rust client, `vaibhav-mattoo/bitchat-tui` (~381★), exists; both are
 host-BLE projects: neither solves the embedded-Rust BLE problem we face. See
-`02-rust-on-esp32s3.md`.
+`02-rust-on-esp32s3.md` — written for an S3 target, and its stack reasoning is what the port
+followed; the chip deltas are in `08-classic-esp32-retarget.md`.
 
 ## 9. Sources
 
@@ -304,3 +324,4 @@ host-BLE projects: neither solves the embedded-Rust BLE problem we face. See
 - Upstream protocol source of truth: <https://github.com/permissionlesstech/bitchat> — `localPackages/BitFoundation/Sources/BitFoundation/{MessageType,BitchatPacket,MessagePadding,TLVCoding}.swift`, `bitchat/Protocols/{BitchatProtocol,Packets}.swift`, tag `v1.1` and commit `20ebaa109c` for older type tables
 - Upstream whitepaper v2.2.1 (December 2026): <https://github.com/permissionlesstech/bitchat/blob/main/WHITEPAPER.md>
 - Rust prior art: <https://github.com/ShilohEye/bitchat-terminal>, <https://github.com/vaibhav-mattoo/bitchat-tui>
+- This repository, read 2026-12-13, for every statement about what the port has done: `crates/bitchat-proto/src/signing.rs`, `crates/bitchat-mesh/src/node.rs` (`build_announce`), `crates/bitchat-noise/{Cargo.toml,README.md}`, `crates/bitchat-proto/tests/conformance.rs`, `docs/STATUS.md` §2/§4. Upstream's `MessageType.swift` and `Packets.swift` were **not** re-read on 2026-12-13; the protocol claims are the 2026-12-12 reading and are cross-checked against `03` rather than re-fetched.

@@ -2,9 +2,10 @@
 #
 # bitchat-cyd development image
 #
-# A fresh, self-contained toolchain for the ESP32-S3 CYD firmware: Rust for the
-# Xtensa target, espflash/probe-rs for the board, gh + git for the repo, and the
-# Vibe agent, so the same container can build, flash and read the boot log.
+# A fresh, self-contained toolchain for the classic-ESP32 CYD firmware (board C):
+# Rust for the `xtensa-esp32-none-elf` target, espflash/probe-rs for the board,
+# gh + git for the repo, and the Vibe agent, so the same container can build,
+# flash and read the boot log.
 #
 # Nothing secret is baked in: tokens arrive as environment variables at run time
 # and .env files are masked by compose (see compose.yaml and docker/README.md).

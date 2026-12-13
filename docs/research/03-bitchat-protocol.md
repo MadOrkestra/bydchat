@@ -4,6 +4,12 @@ Research note, 2026-12-12. Checked against the upstream tree at commit
 `669d5ea1fa0ca559850b9450a91368a99fb406e9` (main, 2026-12-11) and tag `v2.2.1` (published
 2026-12-10). Line references are blob anchors on that commit.
 
+Audited **2026-12-13** against this repository's implementation: §3.1, §3.4, §3.5, §4, §6 and §7 now
+also record what `crates/bitchat-proto` and `crates/bitchat-mesh` pinned down in bytes (sources
+S63–S73), and where the port deviates on purpose that is said so. Upstream itself was **not** re-read
+on 2026-12-13 — the Swift claims are still the 2026-12-12 reading — so a disagreement between a
+sentence without an S63+ source and the current upstream tree would not show up here.
+
 Two caveats shape everything below. First, the 2.x tree is not the protocol most write-ups describe:
 message numbering, the Noise framing, the store-and-forward stack and the second transport (Nostr)
 all changed between July 2025 and December 2026. Second, the repo ships a whitepaper, one real spec
@@ -126,8 +132,30 @@ spray-and-wait (initial 4 copies, cap 8, ≤ 3 couriers, 16 KiB / 24 h), gossip-
 | … | 64 | Ed25519 signature, iff flag 0x02 |
 | … | 0–255 | PKCS#7-style padding (Noise frames only) |
 
-Minimum frame 22 bytes (v1) / 24 (v2). Decode requires `consumed == expected` exactly and caps
-`payloadLength` before allocating.
+Minimum frame 22 bytes (v1) / 24 (v2). Upstream's decoder requires the frame to consume the buffer
+exactly and caps `payloadLength` before allocating — whether trailing pad bytes count as "the buffer"
+is the one place this gets subtle, and the next block says how the port resolved it.
+
+**What the port's decoder actually does with that table** (`crates/bitchat-proto/src/frame.rs`,
+2026-12-13 [S63]). These are the points where a peer's behaviour is constrained by a decision
+that the Swift source leaves implicit:
+
+- `consumed` is returned rather than required: the frame ends where the header says, and any
+  trailing bytes are the PKCS#7 padding, which is a separate layer. Strict "nothing after the
+  frame" checking belongs to whoever owns the padding rule, not here.
+- A `payloadLength` larger than the buffer is `TruncatedPayload`, never a slice; `payload_len +
+  section offsets` overflowing `usize` is `LengthOverflow`. This is the rule the ESP32-C6
+  reference gets wrong (`04` §7).
+- **`hasRoute` (0x08) on a v1 frame is an error, not "ignored"** — the format has no route
+  section there, so a v1 frame carrying the bit cannot be parsed unambiguously. Upstream's
+  wording ("ignored on v1", §3.3) and the port's behaviour differ deliberately; a peer never
+  emits it, because only the v2 encoder writes routes.
+- Flag bits above 0x10 are preserved untouched on re-encode. A relay must reproduce a frame it
+  does not fully understand byte for byte, so "clean up unknown flags" is a bug here.
+- Encoding a v1 frame with more than 65,535 payload bytes is refused (`PayloadTooLongForV1`);
+  v2 exists for that, and real payloads that size fragment anyway.
+- Any version byte other than 1 or 2 is `BadVersion` — upstream has no version 3, so this is a
+  broken frame rather than a future one.
 
 ### 3.2 Types
 
@@ -160,7 +188,7 @@ relay 0x04, announce 0x05, keyExchange 0x06`; today's numbering appears from 1.7
 | 0x01 | hasRecipient | 8-byte recipient ID follows sender |
 | 0x02 | hasSignature | 64-byte Ed25519 signature at end |
 | 0x04 | isCompressed | original-size prefix + DEFLATE body |
-| 0x08 | hasRoute | source route present; ignored on v1 |
+| 0x08 | hasRoute | source route present; only written on v2 — this port rejects the bit on a v1 frame (§3.1) |
 | 0x10 | isRSR | request-sync **response** marker |
 
 There is no "relay" or "private" flag: privacy is implied by type 0x11, relaying is decided locally.
@@ -172,17 +200,49 @@ Ed25519 (CryptoKit `Curve25519.Signing`) [S23]. Preimage = canonical re-encoding
 so relays can decrement; the route is included, so routers must not rewrite it. Verifiers accept both
 padded and unpadded preimages for iOS 2.0.0/2.1.0 compatibility [S25].
 
+Three details that only bite against a real peer, all pinned by
+`crates/bitchat-proto/src/{signing,padding}.rs` [S64][S65]:
+
+1. **Two bucket ladders, not one.** The *wire* pads on a 256-byte stride
+   `{256, 512, 768, 1024, 1280, 1536, 1792, 2048}`, while the *preimage* uses the older
+   `{256, 512, 1024, 2048}` chosen so that `len+16` fits. They agree for most lengths, and the
+   cases where they disagree are exactly the ones a single-ladder implementation gets wrong:
+   the "both preimages" rule above is really "accept the signing-bucket form *and* the
+   wire-bucket form", not "accept padded and unpadded".
+2. **An impossible pad means no padding.** When the signing bucket would need more than 255
+   pad bytes it cannot be expressed in one byte, and `MessagePadding.padInPlace` silently
+   returns the data **unpadded**. A 252-byte unsigned frame therefore signs at 252 bytes while
+   its wire form is padded to 256. The affected unsigned lengths are 241–256, 497–768,
+   1009–1792 and 2033–2048 bytes — the second pair only for frames near the 2 KB ceiling, but
+   nothing prevents a peer from sending one. Reproducing the refusal is mandatory for signature
+   compatibility — "tidying" it up breaks every signature in those ranges. Above 2,048 bytes the
+   preimage has no bucket at all and the port reports `TooLong` instead of inventing one.
+3. **The payload is included as received.** When the compressed flag is set, the preimage
+   carries the DEFLATE bytes, not the plaintext: re-inflating and re-deflating yields an
+   equally valid but different stream and therefore a different signature. Same reason a
+   relay decrements TTL in place instead of re-encoding (`crates/bitchat-mesh` does exactly
+   that).
+
 ### 3.5 Deduplication and fragments
 
 Dedup key `"<sender hex>-<timestamp>-<type>-<SHA256(payload)[0:4]>"`, LRU 1,000 entries, 300 s TTL
 [S26][S17]. The ingress registry also tracks which links delivered a message ID so relays exclude all
 of them.
 
+The *key* is the interoperable part and the port keeps it bit for bit (as a 16-byte struct: sender,
+timestamp, type, 4-byte payload tag). The **capacity is not**: 1,000 entries is 20 KB of a board with
+no PSRAM, so `crates/bitchat-mesh` keeps 64 entries over the same 300 s window, evicting the oldest
+and counting evictions [S71]. Consequence to know before debugging a duplicate: on a dense mesh a
+frame older than ~64 distinct messages will be relayed again rather than suppressed.
+
 Fragment (0x20) payload: `[8-byte random ID][2-byte index][2-byte total][1-byte original type][slice]`
 — 13 bytes overhead, so chunk = `max(64, linkLimit − (14+8+8+13))` = 469 for a 512-byte write limit,
 matching `bleDefaultFragmentSize` [S27][S17]. Fragments are unsigned, never re-fragmented, paced 30 ms
 apart (25 ms directed); reassembly bounds 128 concurrent, 30 s, 1 MiB. Android uses the same 512/469
-numbers [S28].
+numbers [S28]. The port *sends* 64-byte chunks (one BLE notification's worth, and what the golden
+vector uses) and *accepts any* chunk size, because 469 / 482 / 500 / 64 are all legal on the wire
+[S70]. Its reassembly budget is smaller than upstream's — 4 concurrent sets, 30 s, a 4 KB frame
+ceiling — and `index >= total` or `total == 0` is a malformed set, not an allocation request.
 
 ---
 
@@ -227,6 +287,24 @@ generic parser with one fixed width silently mis-parses the rest:
 | authenticated peer state | all, after a version byte | 1 byte |
 | request sync, courier envelope, board post | all | 2 bytes |
 
+**What each codec validates, as pinned by `crates/bitchat-proto`** [S66][S67][S68][S69]. Every one
+of these is a decode rule a peer can hit; the reason to list them is that "skip unknown tags" is
+*not* a property of TLV in general — the codecs disagree on purpose:
+
+| Codec | Rule |
+|---|---|
+| announce (0x01) | tags 0x02/0x03 must be exactly 32 B and 0x04 a multiple of 8, else the payload is malformed; unknown tags are skipped *and preserved* by a relay; capabilities of all zeros encodes as a single `0x00` byte (never an empty value), and bytes past the first eight are ignored rather than rejected |
+| private message | unknown tag ⇒ the whole payload is rejected (upstream returns nil); a duplicate tag ⇒ rejected; extended content (0x02) is capped at 16,000 B *before* the slice; a trailing byte too short for a TLV header **stops parsing cleanly**, because real senders have emitted one |
+| file | at least one `0x04` content byte is required; `0x02` must be 4 or 8 bytes; repeated content accumulates and the total is capped at 1 MiB; unknown tags skipped on read and never emitted |
+| authenticated peer state | version byte must be 1; both tags are required; duplicates rejected; capabilities must be the **shortest** encoding (re-encode and compare), so two byte strings cannot mean the same state; unknown tags *are* skipped here (forward compatibility), the opposite of the private-message rule |
+| request sync / courier / board | not implemented in this port yet; when they are, they use 2-byte lengths |
+
+**Frame types and inner (Noise) types are different tables.** `0x20` is a *fragment* in a frame
+header and a *private file* inside an established session; `0x22` is a *file transfer* frame and a
+*Nostr route exchange* inner payload. Nothing in the wire marks which table applies — only whether
+the bytes arrived after decryption — so an implementation that shares one enum between the two will
+mis-route traffic [S70].
+
 **File packet** (`BitchatFilePacket.swift`) [S61]: `0x01` name (2-B len), `0x02` size (2-B len,
 u32 BE value), `0x03` mime (2-B len), `0x04` content (4-B len). Repeated `0x04` TLVs *concatenate*
 on decode, which is how a streamed file arrives; the ceiling is 1 MiB
@@ -252,6 +330,11 @@ An `index >= total` or `total == 0` fragment is a malformed set, not something t
 Handshake packets (0x10) carry **no** TLV — the payload is the raw Noise message and the XX step comes
 from session state [S34]. Public messages (0x02) are raw UTF-8 text, signed; the nickname comes from
 the author's announce, not the payload [S35].
+
+**The prerelease private-file type `0x09`** was shipped by brief pre-2.x builds. It must be decoded as
+a private file and never *originated*, but a relay must preserve the original byte rather than
+rewriting it — which is why the port carries both a canonical type and the wire byte
+(`crates/bitchat-proto/src/inner.rs` [S70]). Canonicalise on read, reproduce on forward.
 
 **Compression** is DEFLATE/zlib via Apple `Compression` (`COMPRESSION_ZLIB`), threshold 100 B, with a
 unique-byte heuristic to skip ciphertext and per-type ratio caps against zip bombs; the original
@@ -314,6 +397,12 @@ pin the full 32-byte key so identity survives the truncation; QR verification bi
 fingerprint in person [S9 §3]. Blocks are keyed by fingerprint, so a nickname change does not evade
 them [S52].
 
+Because the ID is *derived* rather than asserted, an announce can be checked: the frame's `sender`
+field must equal `SHA-256(noise key)[0..8]` from its own TLV 0x02, or the announce is a
+misrepresentation and must be dropped. `crates/bitchat-mesh/src/peer.rs` enforces exactly that before
+a peer enters the table [S72]; a transport that trusts the sender field instead lets any node claim
+any identity for the price of one frame.
+
 **Channels.** `mesh #bluetooth` is the local mesh. Geohash channels are a *Nostr* feature: kind 20000
 ephemeral chat tagged `["g", geohash]`, kind 20001 presence, under a per-geohash derived identity
 [S9 §7][S53]. Relay choice is geographic — `relays/online_relays_gps.csv` (343 relays with lat/lon,
@@ -340,7 +429,12 @@ is no frozen spec, no protocol-version negotiation and no compatibility matrix. 
 the 24→~18 type consolidation (announce moved 0x05 → 0x01) and the June 2026 NIP-17 seal-signing
 change, whose PR states old and new peers will *reject each other's* DMs and requires a coordinated
 release [S45]. The nearest thing to a conformance suite is the golden vector file, checked by both iOS
-and Android tests [S11].
+and Android tests [S11]. This repository now runs that file as a gate rather than as reading material:
+`cargo test -p bitchat-proto --features selftest` executes 70 host tests (count from a run on
+2026-12-13), of which the vector cases must decode, agree with their stated fields **and** re-encode
+byte-identically — every to-the-byte claim in §3 and §4 above is one of them, and `AGENTS.md` §4 makes
+a codec change without that gate not-done [S73]. The same vector subset is replayed on the board by
+`firmware/src/bin/p4.rs`, which as of 2026-12-13 has not run on hardware (`docs/STATUS.md` §3).
 
 **Third-party implementations** (all 1.x-era framing; verify types before trusting):
 
@@ -373,6 +467,15 @@ and Android tests [S11].
    from local time [S17][S26].
 10. Fragment at `limit − 43` with the 8-byte ID and index/total header; never fragment a fragment
     [S27].
+11. Check that an announce's frame `sender` equals `SHA-256(noise key)[0..8]` from its own TLV 0x02
+    before believing it (§6); an unverified announce is an identity claim, not an identity.
+12. Accept the prerelease inner type `0x09` as a private file and never originate it (§4).
+
+Point 6 is the one this port cannot yet claim: `crates/bitchat-proto` builds the signing preimage
+(`signing.rs`, vectors included) but **no Ed25519 signer or verifier is a dependency yet**, so frames
+this firmware emits are unsigned (`crates/bitchat-mesh/src/node.rs` says so in the `build_announce`
+comment). That is a gap in the code, not in the protocol: a stock peer may drop our unsigned public
+messages, and we cannot verify theirs.
 
 ---
 
@@ -472,9 +575,25 @@ and Android tests [S11].
 61. S61 — .../bitchat/Protocols/BitchatFilePacket.swift (read 2026-12-12)
 62. S62 — .../localPackages/BitFoundation/Sources/BitFoundation/PacketPayloadLimits.swift ; .../FileTransferLimits.swift (read 2026-12-12)
 
-Relative source paths in S13–S60 are under
+Sources S63–S73 are **this repository** — the Rust port's own files, which are where the byte-level
+decisions in §3.1, §3.4, §3.5, §4, §6 and §7 were pinned and tested (read 2026-12-13):
+
+63. S63 — `crates/bitchat-proto/src/frame.rs` (header encode/decode, flag bits, error cases)
+64. S64 — `crates/bitchat-proto/src/padding.rs` (wire vs signing buckets, PKCS#7, unpad validation)
+65. S65 — `crates/bitchat-proto/src/signing.rs` (canonical preimage, legacy wire-padded form, the impossible-pad refusal)
+66. S66 — `crates/bitchat-proto/src/tlv.rs` (announce tags, capabilities minimal little-endian, length validation)
+67. S67 — `crates/bitchat-proto/src/private_message.rs` (per-tag length widths, unknown/duplicate rejection)
+68. S68 — `crates/bitchat-proto/src/file.rs` (4-byte content length, legacy forms, concatenating chunks)
+69. S69 — `crates/bitchat-proto/src/peer_state.rs` (version byte, canonical capabilities, duplicate rejection)
+70. S70 — `crates/bitchat-proto/src/{inner,fragment,peer_id}.rs` (inner-type namespace and the `0x09` alias, 13-byte fragment header and chunk-size policy, `SHA-256(pubkey)[0..8]` + full fingerprint)
+71. S71 — `crates/bitchat-mesh/src/{dedup,reassembly}.rs` (16-byte dedup key, 64 entries / 300 s, 4 concurrent assemblies / 30 s / 4 KB)
+72. S72 — `crates/bitchat-mesh/src/peer.rs` (announce table; sender must equal the announce's own peer ID)
+73. S73 — `crates/bitchat-proto/tests/conformance.rs` and `tests/data/wire-format-test-vectors.json` (the gate; the vector file is a verbatim copy of upstream's)
+
+Relative source paths in S13–S62 are under
 `https://github.com/permissionlesstech/bitchat/blob/669d5ea1fa0ca559850b9450a91368a99fb406e9/`
-unless the entry names another repository.
+unless the entry names another repository. S63–S73 are paths inside **this** repository, relative to
+its root, and are the only sources here that describe our code rather than upstream's.
 
 ### Verified by reading source, and what remains uncertain
 
@@ -486,6 +605,12 @@ session timeouts and rate limits; GATT UUIDs, characteristic properties and adve
 the 6-link cap, 8 s connect timeout, 5/10 s duty cycle and −90 dBm gate; relay jitter and TTL clamps;
 the dedup key format; that `[0x01, 0x02, 0x03]` ack packet types do not exist.
 
+Since 2026-12-13 those readings have a second witness: the port's conformance gate re-derives the same
+bytes from upstream's vector file without trusting the prose (`00e988677eecf94c` as the peer ID of
+`a0a1…bebf`, the 150-byte frame splitting into upstream's three fragments at chunk size 64, the signing
+preimage of a foreign frame). Where the gate and this document disagree, the gate is right and this
+document is what gets fixed.
+
 Uncertain / UNVERIFIED:
 
 - Any CVE identifier for bitchat — none found in the sources I could query.
@@ -496,3 +621,10 @@ Uncertain / UNVERIFIED:
 - Whether `announceV2` (0x2C) keeps this layout when it ships; the type comment says it is not emitted
   or consumed by the shipping mesh yet.
 - Whether the author intends a frozen specification: none exists as of 2026-12-12.
+- **Compressed payloads are not decoded by this port.** The vector file carries one raw-DEFLATE stored
+  block and it is used for the *signing preimage* only; whether to inflate at all is open decision 4 in
+  `docs/STATUS.md`, because a `no_std` inflater is a real dependency and refusing compressed frames
+  costs interop with any peer that sends them.
+- The `requestSync`/courier/board-post payload layouts in the width table are transcribed from
+  `TLVCoding.swift` and the call sites, not from this repo's code — nothing implements them yet (§4
+  row 5, S63–S73 do not cover them).

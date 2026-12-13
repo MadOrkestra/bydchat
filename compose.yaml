@@ -1,4 +1,4 @@
-# Development container for the ESP32-S3 CYD firmware.
+# Development container for the classic-ESP32 CYD firmware (board C, 4 MB flash).
 #
 #   docker compose build                 # build the image
 #   docker compose run --rm dev          # interactive shell
@@ -74,13 +74,14 @@ services:
       - /dev/null:/home/dev/.vibe/.env:ro
       - /dev/null:/home/dev/.env:ro
 
-    # The board. ESP32-S3 exposes a native USB-Serial-JTAG (ttyACM*); some board
-    # revisions use a CH340/CP210x bridge (ttyUSB*). Set ESPFLASH_PORT to match.
+    # The board. Board C is a classic ESP32 behind a CH340 bridge: it shows up as
+    # /dev/ttyUSB0 on Linux and /dev/cu.usbserial-* on macOS (which cannot pass it
+    # into a container at all -- use ./flash-host.sh there). Set ESPFLASH_PORT.
     devices:
       - "${ESPFLASH_PORT:-/dev/ttyACM0}:${ESPFLASH_PORT:-/dev/ttyACM0}"
 
     # Needed to open the serial node: pass the owning group's GID, e.g.
-    #   DIALOUT_GID=$(stat -c '%g' /dev/ttyACM0) docker compose run --rm dev
+    #   DIALOUT_GID=$(stat -c '%g' /dev/ttyUSB0) docker compose run --rm dev
     group_add:
       - "${DIALOUT_GID:-20}"
 

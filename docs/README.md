@@ -1,61 +1,72 @@
 # Docs
 
-Research and design notes for a from-scratch Rust port of **bitchat** to an
-**ESP32-S3 touch terminal** (240×320 SPI TFT + capacitive touch).
+Research, design and bring-up notes for a from-scratch Rust port of **bitchat** to the
+board on the desk: a **classic ESP32** "Cheap Yellow Display" (2.8" 240×320 SPI TFT +
+XPT2046 resistive touch, 4 MB flash, no PSRAM). `espflash board-info`, 2026-12-12 — the
+S3 premise the research was written against is retired in `research/08`.
 
-Everything here was researched on **2026-12-12**; versions and dates matter and
-are part of the claims. Sources are numbered inside each document and re-checked
-in `research/07-sources-and-verification.md`.
+Every other file in this directory is listed below; this index is the only one that is
+not. Versions and dates are part of the claims: the research tree was written on
+**2026-12-12**, while `STATUS.md` and `bringup-log.md` are amended as work happens and carry
+their own dates.
 
-## Start here
-
-[`STATUS.md`](STATUS.md) — the handoff: what exists, what is proven, open
-decisions, and the next three actions. Read it before anything else; it is
-rewritten at the end of each session.
-
-## Research tree
+## Files
 
 | File | What it answers |
 |---|---|
-| [`research/01-hardware-esp32s3-cyd-touch.md`](research/01-hardware-esp32s3-cyd-touch.md) | What "CYD" really is, which boards are ESP32-S3, pin maps for the S3 touch boards, PSRAM/strapping-pin traps, which board to buy |
-| [`research/02-rust-on-esp32s3.md`](research/02-rust-on-esp32s3.md) | Rust on S3: `esp-hal`/`esp-radio` vs `esp-idf-*`, BLE dual role via `trouble-host`, display/touch crates, GUI options, crypto, measured budgets |
+| [`STATUS.md`](STATUS.md) | **Start here.** The handoff: what exists, what is proven on hardware versus assumed, the open decisions, and the next actions. Rewritten at the end of each session. |
+| [`bringup-log.md`](bringup-log.md) | The board: identity and MACs, verified pin map (§4b), display and touch measurements (§2, §3), the phase sequence log (§6). **The only authority for pin numbers.** |
+| [`research/01-hardware-esp32s3-cyd-touch.md`](research/01-hardware-esp32s3-cyd-touch.md) | What "CYD" really is, which boards are ESP32-S3, pin maps for the S3 touch boards, PSRAM/strapping-pin traps, which board to buy — written against the S3, so read it through `08` |
+| [`research/02-rust-on-esp32s3.md`](research/02-rust-on-esp32s3.md) | Rust on the S3: `esp-hal`/`esp-radio` vs `esp-idf-*`, BLE dual role via `trouble-host`, display/touch crates, GUI options, crypto, measured budgets |
 | [`research/03-bitchat-protocol.md`](research/03-bitchat-protocol.md) | The bitchat protocol from the source of truth: packet types, header layout, padding, TLVs, Noise XX, flood control, store-and-forward, Nostr, interop hazards |
 | [`research/04-bitchat-esp32-repo-analysis.md`](research/04-bitchat-esp32-repo-analysis.md) | Line-level analysis of `hackerhouse-opensource/bitchat-esp32` (Zephyr, ESP32-C6): what to keep, what is wrong, why it is not a v2 wire-compatible base |
-| [`research/05-port-architecture-and-roadmap.md`](research/05-port-architecture-and-roadmap.md) | The synthesis: hardware choice, wire-format decision, stack choice, architecture, memory budget, 9-phase roadmap, risk register, open questions |
+| [`research/05-port-architecture-and-roadmap.md`](research/05-port-architecture-and-roadmap.md) | The synthesis: hardware choice, wire-format decision, stack choice, architecture, memory budget, the P0–P8 roadmap, risk register, open questions |
 | [`research/06-dev-environment-docker-rust.md`](research/06-dev-environment-docker-rust.md) | Containerised toolchain: images, caches, udev, USB passthrough, failure modes, and the one-command flow (`./dev.sh`) |
 | [`research/07-sources-and-verification.md`](research/07-sources-and-verification.md) | How the sources were checked, what failed, and what is still unverified |
 | [`research/08-classic-esp32-retarget.md`](research/08-classic-esp32-retarget.md) | **The board is a classic ESP32, not an S3**: what that retires, the no-PSRAM memory budget, BLE 4.2 dual-role risk, toolchain deltas, phase-by-phase changes |
-| [`bringup-log.md`](bringup-log.md) | The board on the desk: identity, verified pin map, power/RF measurements, bring-up sequence. **The only authority for pin numbers.** |
+
+There is no other document here. A new file means a new row in the table above
+(`AGENTS.md` §5).
 
 ## Read in this order
 
-1. `05` — the plan (15 minutes, no hardware needed).
-2. `01` §10 + `bringup-log.md` — identify the board you already have before
-   writing any pin constant.
-3. `08` — the retarget forced by `board-info`: read before believing any S3 number
-   in `01`, `02` or `05`.
+1. `STATUS.md` — the current state, then `05` for the plan.
+2. `bringup-log.md` §1–§4b — identify the board you already have before writing any pin
+   constant. It is filled in; the answers are there, not in a vendor wiki.
+3. `08` — the retarget forced by `board-info`: read before believing any S3 number in `01`,
+   `02` or `05`.
 4. `03` + `04` — the protocol, and the trap of the existing ESP32 port.
 5. `02` — the stack, and which crate will hurt first.
 6. `06` — how to build and flash without polluting the host.
 
 ## Conventions used in these documents
 
-- **Claims carry sources.** `[S12]`-style markers resolve in each document's own
-  Sources section; the verification note re-checks the URLs.
-- **UNVERIFIED** marks something that could not be confirmed from a primary
-  source in this session. It is not a guess dressed up as a fact.
-- **Versions are pinned with dates** because this ecosystem moves weekly:
-  `esp-hal`, `trouble`, and the bitchat wire format all changed materially within
-  the last few months.
+- **Claims carry sources.** `[S12]`-style markers resolve in each document's own Sources
+  section; `07` re-checks the URLs.
+- **UNVERIFIED** marks something that could not be confirmed from a primary source in this
+  session. It is not a guess dressed up as a fact.
+- **Versions are pinned with dates** because this ecosystem moves weekly: `esp-hal`,
+  `trouble`, and the bitchat wire format all changed materially within the last few months.
+- Measured numbers (pins, raw touch counts, calibration) belong in `bringup-log.md` and are
+  only repeated elsewhere with a link back to the section they came from.
 - No emoji, no marketing prose: these are engineering documents.
 
 ## Where the code lives
 
-The repository is one project: `firmware/` (binary crate: P0 skeleton, the P0.5
-`probe`, and the P1 `p1` display demo — see its `README.md`), `crates/cyd-board`
-(pin map, display driver, eventually touch; the pure parts are host-tested),
-`crates/bitchat-proto` (frame + padding done, TLVs next — see its `README.md`),
-`crates/bitchat-noise` (P5, not started), `docs/` (this tree plus the bring-up log),
-`docker/` (the dev image). Workspace root `Cargo.toml`, `.cargo/config.toml` and
-`rust-toolchain.toml` pin the ESP32-S3 target. See `research/05` §2 and the root
-`README.md`.
+The code is not in this directory. `firmware/` and three of the four crates have a README
+with what the code does and what its tests gate; `crates/cyd-board` does not, so its row
+describes the crate instead.
+
+| Path | State |
+|---|---|
+| [`firmware/`](../firmware/README.md) | binary crate with one binary per phase: `main` (P0 skeleton), `probe` (P0.5), `p1` (display), `p2` (touch), `p4` (on-target codec self-test), `p3` (BLE dual-role spike: written, built by default, never run on a board) |
+| [`crates/cyd-board`](../crates/cyd-board/) | board support: the confirmed pin map as constants, `geom` (clipping, pixel packing), `font` (5×7, const-evaluated), `display` and `xpt2046` behind the `hardware` feature, `touch` (rail filter, median, calibration anchored to the tapped pixels). 23 host tests cover the pure parts |
+| [`crates/bitchat-proto`](../crates/bitchat-proto/README.md) | `no_std` wire format: `frame`, `padding`, `tlv`, `peer_id`, `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing`, `selftest`; 70 host tests including the upstream conformance gate |
+| [`crates/bitchat-mesh`](../crates/bitchat-mesh/README.md) | `no_std`, allocator-free mesh behaviour: `dedup`, `reassembly`, `peer`, `node`; 29 host tests |
+| [`crates/bitchat-noise`](../crates/bitchat-noise/README.md) | `no_std` Noise `XX_25519_ChaChaPoly_SHA256` handshake and transport; 17 host tests, including the cacophony and snow transcripts byte for byte |
+
+The workspace root `Cargo.toml` lists those five members and defaults to `firmware`;
+`rust-toolchain.toml` pins `channel = "esp"` and `.cargo/config.toml` pins
+`xtensa-esp32-none-elf` plus `build-std = ["core", "alloc"]`, so host-side crates are built with an
+explicit `--target` and `RUSTUP_TOOLCHAIN=stable` (the root `README.md` has the four-line
+version). The architecture the layers are supposed to keep is `research/05` §2.

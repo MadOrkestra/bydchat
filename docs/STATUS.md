@@ -1,9 +1,12 @@
 # STATUS — read this first
 
-**Last updated:** 2026-12-12, end of session 3. P0/P0.5/P1 passed on hardware; P2 passed
-its tap half; P4 (codec) is well along and needs no board; P3 (BLE) has not started.
-**Next action for a fresh agent:** §5, in order. Items 1–2 need the owner with the board;
-item 3 onwards does not.
+**Last updated:** 2026-12-13. P0/P0.5/P1/P2 passed on hardware. The hardware-free stack
+is built and host-tested: wire format (P4, minus compressed payloads), Noise XX (P5), and
+the mesh node (dedup, fragments, peers, relay policy). P3 (BLE dual role) is the current
+work and the only phase that needs the board to mean anything. CI is green on GitHub.
+**Next action for a fresh agent:** §5, in order. Item 1 is written by an agent but only
+means something when the owner flashes it; item 2 needs the owner and the board; item 3 is
+pure host work and needs neither.
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
@@ -37,11 +40,12 @@ target**, A and B are interop peers. Plan of record:
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
 | `firmware/src/bin/p1.rs` | P1 acceptance: fills, six colour bars, border, text, counter |
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
+| `firmware/src/bin/p3.rs` | P3 BLE dual-role spike: advertise + scan + accept one link, logs the link count and negotiated ATT MTU (decision 0a) |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
-| workspace | `Cargo.toml` members `firmware`, `crates/cyd-board`, `crates/bitchat-proto`; `.cargo/config.toml` pins `xtensa-esp32-none-elf`; `Cargo.lock` committed |
+| workspace | `Cargo.toml` members `firmware` and the four `crates/*`; `.cargo/config.toml` pins `xtensa-esp32-none-elf` for firmware, `.github/workflows/ci.yml` runs the host suite on stable; `Cargo.lock` committed and built `--locked` |
 
 ## 3. Proven vs assumed
 
@@ -72,8 +76,9 @@ target**, A and B are interop peers. Plan of record:
 
 **Verified in the sandbox (no board):**
 - `cargo +esp build --release` and `cargo +esp clippy --release -- -D warnings` are clean
-  for all four bins; `cargo +stable test` for `cyd-board` (20 tests) and `bitchat-proto`
-  (64 tests, `--features selftest` adds the board self-test).
+  for `main`, `p1`, `p2`, `p4` (and `p3` once it compiles). `cargo +stable test` is green
+  for all four host crates: `cyd-board` 23, `bitchat-proto` 69 (`--features selftest` adds
+  the on-target case, 70), `bitchat-mesh` 29, `bitchat-noise` 17 — 138 cases in total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -84,8 +89,9 @@ target**, A and B are interop peers. Plan of record:
 **Assumed, not verified (do not build on these silently):**
 - `p4` has never run on target. Its cases pass on the host through the same
   `selftest::run`, so the risk is target-only (endianness/usize width), not logic.
-- `esp-radio`'s BLE for `esp32` exists (`ble` feature pulls `esp-wifi-sys-esp32?/bt`) but
-  has never been compiled here. Dual role on the classic controller is decision 0a.
+- `esp-radio`'s BLE for `esp32` (`ble` feature pulls `esp-wifi-sys-esp32?/bt`) is what
+  `p3` is built on; whether it links is a compile result, whether *dual role* works is a
+  hardware result. The second half is decision 0a and only the board can answer it.
 - `compose.macos.yaml` uses Compose `!reset` tags → needs Compose ≥ 2.24.
 - The panel controller is still unknown; nothing needs it, but a future panel-specific init
   sequence would.
@@ -100,8 +106,11 @@ target**, A and B are interop peers. Plan of record:
    peer and scanner at once; BLE 4.2 link count is unverified. P3 starts with a spike that
    advertises *and* scans while connecting to another board, logging both links and the
    negotiated MTU (`08` §4). Fallback if it cannot: role time-slicing.
-1. **Noise implementation:** `snow` (battle-tested, needs `alloc`) vs hand-rolled `no_std`
-   on RustCrypto. Proposal stands: `snow` first, measured against the RAM budget.
+1. **Noise implementation — resolved.** Hand-rolled `no_std` XX in `crates/bitchat-noise`
+   (RustCrypto primitives, no allocator, ephemerals injected by the caller). The tie-breaker
+   was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
+   byte, so "battle-tested" is a test result rather than a dependency. `snow` stays the
+   reference implementation to diff against when a vector disagrees.
 2. **Persistence:** NVS layout for identity, nickname, favourites, last N messages.
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
@@ -112,13 +121,23 @@ target**, A and B are interop peers. Plan of record:
 
 ## 5. Immediate next actions
 
-1. **P2 closed.** No action needed unless the touch stack is touched again: rerun `p2`
-   after any change to `crates/cyd-board::touch` or the XPT2046 driver.
+1. **P3 BLE dual-role spike (decision 0a) — the current work, and the top architectural
+   risk.** `firmware/src/bin/p3.rs` is written against `esp-radio 1.0.0-rc.0` (its `ble`
+   feature does cover `esp32`), with `esp-alloc` + `esp-rtos` + `bt-hci` + `trouble-host`,
+   one `trouble_host::Stack` serving both the central and the peripheral role at once, and
+   the initialisation order copied from esp-hal's own BLE examples. It compiles clean:
+   `cargo +esp build --release --locked` now builds `main`, `p1`, `p2`, `p3` and `p4` (the
+   BLE stack is a default feature, so no extra flag is needed), and the `p3` image is
+   355 KB, 8.6 % of the app partition. The owner flashes it on **two** boards and reads the
+   `P3 …` lines for the two answers everything downstream depends on: can one classic ESP32
+   hold a central link and a peripheral link at once, and what ATT MTU is negotiated. The
+   verdict lines are `dual-role: …` and `mtu: … negotiated att_mtu=`.
 
    ```sh
-   ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh
+   ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
+   ./dev.sh monitor
    ```
-2. **First target run of the codec self-test (needs the owner + board C).**
+2. **First target run of the codec self-test (needs the owner + board C, no code work).**
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh
@@ -127,14 +146,14 @@ target**, A and B are interop peers. Plan of record:
 
    Expected: ten `P4 PASS` lines, then `P4 summary: 10/10 passed` and
    `P4 RESULT: OK`. Anything else names the case and the first differing byte.
-3. **P3 BLE dual-role spike (decision 0a)** — the top architectural risk, and the thing
-   every later phase depends on. Needs `esp-radio` with `ble` for `esp32`; write it as
-   `firmware/src/bin/p3.rs`, advertise + scan + accept one connection, log links and MTU.
-   This one *does* need the board to be meaningful, but the code can be written now.
+3. **Wire the three stacks together**, which needs no hardware: `bitchat-node` does not yet
+   exist as such — `bitchat-mesh::Node::on_frame` handles plaintext frames, while the Noise
+   session and the inner payloads (`bitchat_proto::inner`, `private_message`, `file`,
+   `peer_state`) are separate pieces. The glue is the piece P6 will need and the piece that
+   is missing between "the codec is right" and "two boards can chat".
 4. **P4 remainder** (`crates/bitchat-proto`, no hardware): the compressed-payload path
-   (decision 4), `requestSync`/courier/board payloads if the roadmap needs them before the
-   UI, and a `noise` crate skeleton (`crates/bitchat-noise`, `#![no_std]`) as `AGENTS.md`
-   §4 requires, even if it starts as an interface plus tests.
+   (decision 4) and `requestSync`/courier/board payloads if the roadmap needs them before
+   the UI. The `noise` crate is no longer part of this item — it exists and passes.
 5. **P6** (chat between boards A/B/C) — after 3, per `05` §3 and `08` §7.
 
 ## 6. Traps already paid for (do not rediscover)
@@ -155,8 +174,8 @@ target**, A and B are interop peers. Plan of record:
   (upstream #1434); canonicalise on read, preserve the wire byte on relay.
 - **Fragment chunk sizes differ by platform**: iOS sends 469/500 (482 under a tight link
   limit), Android 469; the vector uses 64. Never assume a chunk size when parsing.
-- The S3's `esp-radio` BLE is behind an `unstable` feature at a pre-release version: pin
-  exact versions, keep `Cargo.lock` committed.
+- `esp-radio`'s BLE is a pre-release (`1.0.0-rc.0`) and the API moves between RCs, so pin
+  exact versions and keep `Cargo.lock` committed; do not take a version from memory.
 - GPIO0/3/45/46 are strapping pins; the rejected S3 candidate put DC and backlight there.
   The confirmed classic-CYD map does not touch them.
 - `brltty` and `ModemManager` grab USB-serial ports on desktop Linux; if `espflash` sees no
@@ -194,11 +213,7 @@ target**, A and B are interop peers. Plan of record:
   were read.
 - The repo has commits on `main` (private `MadOrkestra/bitchat-cyd`). Every push needs
   explicit owner authorization; `fetch` + fast-forward check + secret scan first.
-- **Pushing `.github/workflows/ci.yml` is blocked by the token's scope**: GitHub refused it
-  with *"refusing to allow a Personal Access Token to create or update workflow
-  `.github/workflows/ci.yml` without `workflow` scope"*. The rest of the work went up
-  (`b8c76a2..ed5a177`), and the two commits that touch that file stay **local only** until
-  the token gains the scope (`gh auth refresh -s workflow` on the host, then
-  `./dev.sh` push) or the workflow file is dropped. Do not `push --force` around it: the
-  local commits are simply ahead, and a plain `git push origin main` will go through once
-  the scope is there.
+- **The GH token needs two scopes to do CI work**: `workflow` (write) to push
+  `.github/workflows/` at all, and `Actions: Read` to see results. Both are granted now
+  (2026-12-13); without the read scope `gh run list` answers
+  `403 Resource not accessible by personal access token`, which is not a workflow bug.

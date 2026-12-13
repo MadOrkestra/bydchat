@@ -5,23 +5,41 @@ or docs.
 
 ## 1. What this project is
 
-A from-scratch **Rust** port of **bitchat** (BLE mesh messenger) to an **ESP32-S3
-board with a 240×320 SPI touchscreen**. Research and design are complete; the
-firmware is not written yet.
+A from-scratch **Rust** port of **bitchat** (BLE mesh messenger) to a **classic
+ESP32 CYD** with a 240×320 SPI touchscreen — not the ESP32-S3 the first research
+assumed (`docs/research/08` holds the retarget; `docs/bringup-log.md` §4b is the
+only authority for pin numbers).
+
+Four crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
+the XX handshake, `bitchat-mesh` the node above them, `cyd-board` display and
+touch); the firmware bins under `firmware/src/bin/` are the per-phase acceptance
+demos. Phases P0, P0.5, P1 and P2 have passed on hardware; P3 (BLE dual role) is
+the current work; P4's codec is done except the compressed-payload decision.
 
 **Read `docs/STATUS.md` first** — it carries the current state (what is proven,
 what is assumed, the next actions) and is rewritten at the end of every session.
 This file only holds the rules that outlive a session. The plan of record is
-`docs/research/05-port-architecture-and-roadmap.md` — follow its phase order
-(P0 skeleton → P1 display → P2 touch → P3 BLE → P4 codec → …), do not jump ahead
-to UI work before the wire format passes conformance.
+`docs/research/05-port-architecture-and-roadmap.md`. Its phase order is the
+default, but hardware-free phases may run early and deliberately: P4 (codec) and
+P5 (Noise) were built while the board was idle, because they are proven on the
+host. Do not start UI work before the wire format passes conformance.
 
 ## 2. Environment facts (verified, do not re-litigate)
 
-- The `vb` sandbox has **no Docker daemon and no Rust toolchain**. You cannot
-  build images, run containers or flash a board from inside it.
+- The `vb` sandbox has **no Docker daemon and no board attached**, so you cannot
+  build images, run containers or flash. It *does* have the Espressif Rust fork,
+  `espflash`, and (since 2026-12-13) network access, so `cargo +esp build`,
+  `cargo +esp clippy`, host `cargo test` and dependency fetches all work here —
+  which is why every claim in a commit must have been checked that way.
+- `rust-toolchain.toml` pins `channel = "esp"` for the whole repository, so plain
+  `cargo` fails anywhere that toolchain is not installed (CI, a fresh checkout).
+  Use `cargo +esp` for firmware and `RUSTUP_TOOLCHAIN=stable cargo ...` — or
+  `cargo +stable ...` — for the host crates.
+- `/work/target` is root-owned in the sandbox: always set
+  `CARGO_TARGET_DIR=/tmp/<something>` when building here.
 - Building and flashing happen through `./dev.sh` on the host:
-  `./dev.sh build`, `./dev.sh flash`, `./dev.sh test`, `./dev.sh board`.
+  `./dev.sh build`, `./dev.sh flash`, `./dev.sh test`, `./dev.sh board`; on macOS
+  the flash goes through `./flash-host.sh` (`ELF_REL=` picks the bin).
 - The toolchain image is `docker/Dockerfile` + `compose.yaml`; credentials persist
   in the `vibe-secrets` volume. `compose.yaml` masks repo `.env` files with
   `/dev/null`, so reading a `.env` inside the container yields nothing — by design.
@@ -43,9 +61,11 @@ BLE plumbing and product features only.
 
 ## 4. Code rules
 
-- Crates: `crates/bitchat-proto` and `crates/bitchat-noise` must be `#![no_std]`
-  and compile + `cargo test` on the host behind a `std` feature. All protocol and
-  crypto correctness is proven off-target; the board only runs it.
+- Crates: `crates/bitchat-proto`, `crates/bitchat-noise` and `crates/bitchat-mesh`
+  are `#![no_std]` and allocator-free; they `cargo test` on the host (integration
+  tests are ordinary `std` crates, unit tests use `#[cfg(test)] extern crate std`).
+  All protocol, crypto and mesh-rule correctness is proven off-target; the board
+  only runs it.
 - Never trust a length from the wire. Validate `payload_len`, TLV lengths, offsets
   and fragment indices against the actual buffer before parsing — the ESP32-C6
   reference gets this wrong (`04` §7) and we must not inherit it.

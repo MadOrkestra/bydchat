@@ -21,7 +21,11 @@ upstream's golden vectors — see `tests/conformance.rs`.
 | `signing` | the Ed25519 preimage: TTL zeroed, signature and RSR flag removed, payload exactly as received, padded to the *signing* bucket — plus the legacy wire-padded form a verifier must also accept |
 | `selftest` | ten vector cases in one function, behind the `selftest` feature, run by `firmware/src/bin/p4.rs` on the board and by `tests/selftest.rs` on the host |
 
-Conformance gate (`cargo +stable test -p bitchat-proto --target <host> --features selftest`), 70 tests:
+Conformance gate — `cargo +stable test -p bitchat-proto --target <host> --features selftest`,
+which is what `./dev.sh test` and CI run. **70 host tests** as of 2026-12-13, summed from the
+`test result:` lines: 55 unit tests in `src/`, 14 in `tests/conformance.rs`, 1 in
+`tests/selftest.rs` (without `--features selftest` the last one does not exist, so a bare run
+reports 69). What they gate:
 
 - all three frames in `binaryProtocol.frames` decode, agree with their stated fields, and
   re-encode byte-identically — v1 public message, v1 directed+signed, and v2
@@ -46,7 +50,12 @@ Conformance gate (`cargo +stable test -p bitchat-proto --target <host> --feature
   relayed frame (TTL decremented, RSR set) both equal upstream's `signingPreimageHex`
   byte for byte — the one vector that ties header, flags, padding and "payload as received"
   together;
-- the ten `selftest` cases pass, which is the same code `p4` prints on the board.
+- the ten `selftest` cases pass, which is the same code `firmware/src/bin/p4.rs` prints on
+  the board (it has not run on target yet — `docs/STATUS.md` §3).
+
+CI runs this crate's suite (with `--features selftest`) in its *host* job alongside clippy,
+and builds it for `xtensa-esp32-none-elf` in the *firmware* job; both were green at `6dbe968`
+(2026-12-13).
 
 ## Dependency decision
 
@@ -74,9 +83,15 @@ parser on the target (`serde_json` is a dev-dependency only).
 1. **The compressed-payload path**: `binaryProtocol`'s `wirePayloadInterop` case carries a
    raw-DEFLATE *stored block* (the `00 fc 01 fc 00 03 ff` header in the vector). Deciding
    whether this port decompresses at all — and with what, in `no_std` — is a design
-   question before it is a code question.
-2. An on-device codec self-test (`firmware/src/bin/p4.rs`) replaying a vector subset over
-   UART0, so the same bytes are checked on the ESP32 next time the board is attached.
+   question before it is a code question. Open decision 4 in `docs/STATUS.md` §4; refusing
+   compressed frames costs interoperability with peers that send them.
+2. `requestSync` / courier / board payloads, if the roadmap needs them before the UI
+   (`docs/research/05` §3 defers most of these deliberately).
+
+Done since this section was written: the on-device codec self-test.
+`firmware/src/bin/p4.rs` replays `selftest::run` over UART0, so the same bytes are checked
+on the ESP32 as on the host — written and host-green, not yet run on a board
+(`firmware/README.md`, `docs/STATUS.md` §3).
 
 ## Vector provenance
 
