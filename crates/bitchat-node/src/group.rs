@@ -452,32 +452,8 @@ mod tests {
         ed25519::KeyPair::from_seed(&[7u8; 32])
     }
 
-    fn seal_one(
-        key: &[u8; GROUP_KEY_LEN],
-        id: &[u8; GROUP_ID_LEN],
-        epoch: u32,
-        message_id: &[u8],
-        content: &[u8],
-        ts: u64,
-        nonce: &[u8; NONCE_LEN],
-        payload: &mut [u8],
-    ) -> usize {
-        let signer = keypair();
-        seal(
-            &SealInput {
-                key,
-                group_id: id,
-                epoch,
-                message_id,
-                nickname: b"c1",
-                content,
-                timestamp_ms: ts,
-                signer: &signer,
-                nonce,
-            },
-            payload,
-        )
-        .unwrap()
+    fn seal_one(input: &SealInput<'_>, payload: &mut [u8]) -> usize {
+        seal(input, payload).unwrap()
     }
 
     #[test]
@@ -485,14 +461,19 @@ mod tests {
         let key = [9u8; GROUP_KEY_LEN];
         let id = [3u8; GROUP_ID_LEN];
         let mut payload = [0u8; 1280];
+        let signer = keypair();
         let n = seal_one(
-            &key,
-            &id,
-            4,
-            b"msgid-1",
-            b"hello group",
-            1_766_000_000_000,
-            &[5u8; NONCE_LEN],
+            &SealInput {
+                key: &key,
+                group_id: &id,
+                epoch: 4,
+                message_id: b"msgid-1",
+                nickname: b"c1",
+                content: b"hello group",
+                timestamp_ms: 1_766_000_000_000,
+                signer: &signer,
+                nonce: &[5u8; NONCE_LEN],
+            },
             &mut payload,
         );
         let mut scratch = [0u8; 1280];
@@ -509,7 +490,21 @@ mod tests {
         let key = [9u8; GROUP_KEY_LEN];
         let id = [3u8; GROUP_ID_LEN];
         let mut payload = [0u8; 1280];
-        let n = seal_one(&key, &id, 0, b"m", b"x", 1, &[0u8; NONCE_LEN], &mut payload);
+        let signer = keypair();
+        let n = seal_one(
+            &SealInput {
+                key: &key,
+                group_id: &id,
+                epoch: 0,
+                message_id: b"m",
+                nickname: b"c1",
+                content: b"x",
+                timestamp_ms: 1,
+                signer: &signer,
+                nonce: &[0u8; NONCE_LEN],
+            },
+            &mut payload,
+        );
         let mut scratch = [0u8; 1280];
         assert!(matches!(
             open(&[8u8; GROUP_KEY_LEN], &payload[..n], &mut scratch),
@@ -522,14 +517,19 @@ mod tests {
         let key = [9u8; GROUP_KEY_LEN];
         let id = [3u8; GROUP_ID_LEN];
         let mut payload = [0u8; 1280];
+        let signer = keypair();
         let n = seal_one(
-            &key,
-            &id,
-            0,
-            b"m",
-            b"body",
-            1,
-            &[1u8; NONCE_LEN],
+            &SealInput {
+                key: &key,
+                group_id: &id,
+                epoch: 0,
+                message_id: b"m",
+                nickname: b"c1",
+                content: b"body",
+                timestamp_ms: 1,
+                signer: &signer,
+                nonce: &[1u8; NONCE_LEN],
+            },
             &mut payload,
         );
         let mut tampered = payload;

@@ -29,7 +29,10 @@ could never decrypt on the app. **Fixed**: `HandshakeState::into_transport_bitch
 the cacophony transcript (`bitchat_transport_is_the_vector_ciphertext_with_a_nonce_prefix`:
 bitchat message = `BE32(nonce) ++` the vector's spec ciphertext, byte for byte) plus replay-window
 and out-of-order tests; all 223 host tests, `fmt`, clippy `-D warnings` and
-`cargo +esp build --release --locked` pass (2026-12-13). CI is green on GitHub.
+`cargo +esp build --release --locked` pass (2026-12-13). CI was red on 2026-12-13 (runs
+49171136317, 49173359623: `clippy (node)` failed on `too_many_arguments (8/7)` in the
+`group.rs` test helper `seal_one`); fixed by passing a `SealInput` instead of eight loose
+arguments, and every CI gate is green locally again (2026-12-13).
 **Next action:** reflash `p5` (`ELF_REL=/target/xtensa-esp32-none-elf/release/p5
 ./flash-host.sh`, app open, capture > 90 s) and send a private message from the app — including the
 pending-message case: leave a message queued while the board is off, then boot it. The full loop
