@@ -2,19 +2,23 @@
 #
 # Two jobs, because they need different toolchains:
 #
-#   host     — the pure crates (`bitchat-proto`, `cyd-board` without `hardware`) test and
-#              lint on the runner's native target. This is the job that must be green:
-#              it carries the upstream conformance gate and the same self-test cases the
-#              board runs.
+#   host     — the pure crates (`bitchat-proto`, `cyd-board` without `hardware`,
+#              `bitchat-mesh`) test and lint on the runner's native target. This is the job
+#              that must be green: it carries the upstream conformance gate, the same
+#              self-test cases the board runs, and the mesh/node rules.
 #   firmware — the ESP32 bins build and lint for `xtensa-esp32-none-elf` with Espressif's
 #              Rust fork, installed by `espup`. Slower (it downloads a ~1 GB toolchain) and
 #              it cannot flash anything: `flash-host.sh` on a desk with a board is the only
 #              place a binary meets hardware.
 #
-# NOTE: this workflow has never run on GitHub — it was written from commands that pass
-# locally in the dev container (`cargo +esp build/clippy`, `cargo +stable test`). If the
-# first run fails, it is the *workflow* that needs fixing, not the code; check the `espup`
-# step first, since that tool's flags change between releases.
+# Every command below was run before it was written down, on a clean target directory:
+# the host job end to end, the firmware job's build and clippy against the same toolchain
+# espup installs, and the `espup` step's flags checked against espup 0.19.0. The firmware
+# job is still the one that can surprise: it downloads a toolchain, so a change in espup's
+# output paths is a CI-only failure. Check that step first if it goes red.
+#
+# `--locked` everywhere: `Cargo.lock` is committed (docs/research/02 requires it), so CI
+# failing on a stale lock is the signal we want instead of a silent dependency bump.
 
 name: ci
 
@@ -58,20 +62,20 @@ jobs:
       # to build it without std's conveniences for a bare-metal target and lint it there.
       - name: clippy (wire format)
         run: >
-          cargo clippy -p bitchat-proto --all-targets
+          cargo clippy --locked -p bitchat-proto --all-targets
           --target "$(rustc -vV | sed -n 's/^host: //p')"
           --features selftest -- -D warnings
 
       - name: clippy (board support, host-buildable parts)
         run: >
-          cargo clippy -p cyd-board
+          cargo clippy --locked -p cyd-board
           --target "$(rustc -vV | sed -n 's/^host: //p')"
           -- -D warnings
 
       # The node layer above the codec: dedup, fragments, peers, relay policy.
       - name: clippy (mesh)
         run: >
-          cargo clippy -p bitchat-mesh --all-targets
+          cargo clippy --locked -p bitchat-mesh --all-targets
           --target "$(rustc -vV | sed -n 's/^host: //p')"
           -- -D warnings
 
@@ -81,9 +85,9 @@ jobs:
       - name: host tests
         run: |
           host_target="$(rustc -vV | sed -n 's/^host: //p')"
-          cargo test -p bitchat-proto --target "$host_target" --features selftest
-          cargo test -p cyd-board --target "$host_target"
-          cargo test -p bitchat-mesh --target "$host_target"
+          cargo test --locked -p bitchat-proto --target "$host_target" --features selftest
+          cargo test --locked -p cyd-board --target "$host_target"
+          cargo test --locked -p bitchat-mesh --target "$host_target"
 
   firmware:
     name: esp32 firmware build
@@ -99,14 +103,12 @@ jobs:
           workspaces: ". -> /tmp/target"
 
       # The Xtensa fork (`channel = "esp"` in rust-toolchain.toml) plus `build-std`'s core
-      # sources. No `--targets` flag on purpose: espup's flags change between releases, and
-      # its default install already covers every Xtensa chip — the workspace then pins
-      # `xtensa-esp32-none-elf` in `.cargo/config.toml`.
+      # sources. `espup install` takes `-t/--targets` (default `all`, checked against 0.19.0)
+      # but we keep the default: pinning it can only *skip* a toolchain esp-hal might want,
+      # and the fork itself is one toolchain either way.
       - name: install the esp toolchain
         run: |
           cargo +stable install espup --locked
-          # No `--targets`: the flag exists (-t, default `all`) but pinning it risks
-          # skipping something esp-hal needs, and the fork is one toolchain either way.
           espup install
           test -f "$HOME/export-esp.sh" || (echo "espup did not write export-esp.sh" && exit 1)
           # espup writes the environment variables (LIBCLANG_PATH and the gcc toolchain
@@ -116,13 +118,12 @@ jobs:
       - name: cargo build
         run: |
           . "$HOME/export-esp.sh"
-          cargo +esp build --release
+          cargo +esp build --release --locked
           # All five bins are part of the acceptance story (skeleton, probe, P1, P2, P4);
-          # name them so a missing one
-          # fails loudly instead of being silently skipped.
+          # naming them makes a missing one fail loudly instead of vanishing silently.
           ls -l /tmp/target/xtensa-esp32-none-elf/release/{bitchat-cyd,probe,p1,p2,p4}
 
       - name: cargo clippy
         run: |
           . "$HOME/export-esp.sh"
-          cargo +esp clippy --release -- -D warnings
+          cargo +esp clippy --release --locked -- -D warnings
