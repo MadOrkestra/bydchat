@@ -25,6 +25,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # `rust-toolchain.toml` pins `channel = "esp"` for the whole repository, and a runner has
+  # only stable until espup has installed the fork. Without this, *every* plain `cargo`
+  # invocation in the repo — including `cargo install espup` — dies with "custom toolchain
+  # 'esp' specified in override file 'rust-toolchain.toml' is not installed". An explicit
+  # `+esp` on the command line still wins over this variable, which is how the firmware job
+  # selects the fork once it exists.
+  RUSTUP_TOOLCHAIN: stable
   # Same reason as in the dev container: keep build output off the checkout, so the path
   # the cache action saves is the path cargo actually writes to.
   CARGO_TARGET_DIR: /tmp/target
@@ -61,6 +68,13 @@ jobs:
           --target "$(rustc -vV | sed -n 's/^host: //p')"
           -- -D warnings
 
+      # The node layer above the codec: dedup, fragments, peers, relay policy.
+      - name: clippy (mesh)
+        run: >
+          cargo clippy -p bitchat-mesh --all-targets
+          --target "$(rustc -vV | sed -n 's/^host: //p')"
+          -- -D warnings
+
       # The conformance gate plus the board self-test cases: the same vectors `p4` replays
       # on the ESP32, so a typo in them fails here rather than only when a board is next
       # attached.
@@ -69,6 +83,7 @@ jobs:
           host_target="$(rustc -vV | sed -n 's/^host: //p')"
           cargo test -p bitchat-proto --target "$host_target" --features selftest
           cargo test -p cyd-board --target "$host_target"
+          cargo test -p bitchat-mesh --target "$host_target"
 
   firmware:
     name: esp32 firmware build
@@ -89,8 +104,11 @@ jobs:
       # `xtensa-esp32-none-elf` in `.cargo/config.toml`.
       - name: install the esp toolchain
         run: |
-          cargo install espup --locked
+          cargo +stable install espup --locked
+          # No `--targets`: the flag exists (-t, default `all`) but pinning it risks
+          # skipping something esp-hal needs, and the fork is one toolchain either way.
           espup install
+          test -f "$HOME/export-esp.sh" || (echo "espup did not write export-esp.sh" && exit 1)
           # espup writes the environment variables (LIBCLANG_PATH and the gcc toolchain
           # paths) to a sourced script; sourcing it is how the docs say to use it.
           . "$HOME/export-esp.sh"
@@ -99,7 +117,8 @@ jobs:
         run: |
           . "$HOME/export-esp.sh"
           cargo +esp build --release
-          # All four bins are part of the acceptance story; name them so a missing one
+          # All five bins are part of the acceptance story (skeleton, probe, P1, P2, P4);
+          # name them so a missing one
           # fails loudly instead of being silently skipped.
           ls -l /tmp/target/xtensa-esp32-none-elf/release/{bitchat-cyd,probe,p1,p2,p4}
 

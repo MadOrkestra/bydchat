@@ -154,6 +154,7 @@ case "$cmd" in
         # what keeps the two from drifting apart.
         run_in cargo +stable test -p bitchat-proto --target "$host_target" \
             --features selftest "$@"
+        run_in cargo +stable test -p bitchat-mesh --target "$host_target" "$@"
         ;;
     secrets)
         # Show which credentials are persisted. Key names only, never values.
