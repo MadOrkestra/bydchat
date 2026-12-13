@@ -180,14 +180,14 @@ const STATUS_PERIOD: Duration = Duration::from_secs(10);
 /// stamped a frame yet for `bitchat_node::Clock` to learn from — the first repeat is the one
 /// the phone can place in its ±120 s window.
 ///
-/// 20 s, at the slow end of that band, for a reason the tenth flash made expensive: every
+/// 30 s, at the slow end of that band, for a reason the tenth flash made expensive: every
 /// announce we publish can make a stock app *mint a new handshake initiation* for us
 /// (`BLEService+AnnounceAndRebind` initiates when it has no session and our announce advertises
 /// the capability bits, which ours does), and the app's handshake rate limiter is 10/min per
 /// peer and 30/min globally, shared between what it receives and what it initiates. At 10 s we
 /// were spending that budget on ourselves: `answers message 1, ignores everything after` is
 /// what exhaustion looks like from the wire (`docs/bringup-log.md` §6p).
-const ANNOUNCE_PERIOD: Duration = Duration::from_secs(20);
+const ANNOUNCE_PERIOD: Duration = Duration::from_secs(30);
 /// Poll period: how often a role task re-reads the ATT MTU, retries a deferred announce and
 /// drains the relay slot. Also `p3`'s value.
 const POLL_PERIOD: Duration = Duration::from_millis(200);
@@ -1278,7 +1278,15 @@ async fn notify_peripheral(
 
 /// One ATT write to the peer's characteristic value.
 async fn write_central(client: &Client<'_>, handle: u16, bytes: &[u8]) -> bool {
-    match client.write_handle(handle, bytes).await {
+    // Write **without** response, which is what works: `hackerhouse-opensource/bitchat-esp32`
+    // — the one implementation known to have exchanged encrypted frames with a stock app —
+    // sends every frame with `bt_gatt_write_without_response`, and `research/03` §8 says the
+    // same ("write-without-response dominates, with a 1 MB pending-write buffer on the sender").
+    // An ATT Write Request makes the peer's ATT server acknowledge every frame before the next
+    // one, which is a round trip the app's own send path never pays; `write_handle` here was
+    // an ATT Write Request (`trouble-host` 0.8 `gatt.rs:1821`). Bare commands also match the
+    // "128-item, 25 ms-retry" queue model the app actually has.
+    match client.write_handle_without_response(handle, bytes).await {
         Ok(()) => {
             stats(|s| s.frames_out += 1);
             true
