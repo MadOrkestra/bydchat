@@ -593,7 +593,11 @@ fn ui_push(peer: [u8; 8], kind: u8, text: &[u8]) {
         len,
         text: [0u8; 64],
     };
-    line.text[..len].copy_from_slice(&text[..len]);
+    // Uppercased for the screen only (the font has no lowercase glyphs); the wire message is
+    // untouched.
+    for (i, b) in text[..len].iter().enumerate() {
+        line.text[i] = b.to_ascii_uppercase();
+    }
     UI_LOG.with(|log| {
         log.lines[log.next] = Some(line);
         log.next = (log.next + 1) % log.lines.len();
@@ -3161,7 +3165,9 @@ async fn halt() -> ! {
 // a board never publishes content), CLR clears the line, << backspaces.
 // ---------------------------------------------------------------------------
 
-const KEY_ROWS: [&[u8]; 4] = [b"1234567890", b"qwertyuiop", b"asdfghjkl", b"zxcvbnm,."];
+// UPPERCASE only: cyd-board's 5x7 font has glyphs for digits, A-Z, space, :-. — lowercase
+// letters have no glyph and draw as blank keys (the first UI build showed exactly that).
+const KEY_ROWS: [&[u8]; 4] = [b"1234567890", b"QWERTYUIOP", b"ASDFGHJKL", b"ZXCVBNM,."];
 /// Bottom row: wide keys, 60 px each: space, backspace, clear, send.
 const KEY_ROW4: [(&str, u8); 4] = [("_", b' '), ("<<", 8), ("CLR", 255), ("SND", 254)];
 const KEY_H: u16 = 24;
@@ -3188,7 +3194,7 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
             .map(|(id, nick)| {
                 (
                     id,
-                    alloc::string::String::from_utf8_lossy(nick).into_owned(),
+                    alloc::string::String::from_utf8_lossy(nick).to_uppercase(),
                 )
             })
             .collect()
@@ -3202,7 +3208,7 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
         } else {
             (white, grey)
         };
-        let line = alloc::format!("{} {:02x?}", nick, id);
+        let line = alloc::format!("{} {:02X?}", nick, id);
         display.draw_text(2, y, &line, fg, bg);
     }
 
@@ -3222,11 +3228,11 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
     for (i, (peer, kind, text)) in log.iter().rev().take(LOG_ROWS as usize).enumerate() {
         let y = LOG_Y + i as u16 * 10;
         let tag = match kind {
-            0x02 => "pub",
-            0x25 => "grp",
-            _ => "dm ",
+            0x02 => "PUB",
+            0x25 => "GRP",
+            _ => "DM ",
         };
-        let line = alloc::format!("{} {:02x?} {}", tag, peer, text);
+        let line = alloc::format!("{} {:02X?} {}", tag, peer, text);
         display.draw_text(2, y, &line, white, black);
     }
 
