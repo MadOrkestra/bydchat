@@ -2190,17 +2190,15 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
             }
         };
 
-        // Our announce, as a write into the peer's characteristic — **held back** until the app
-        // asks for it. A stock app's inbound path keeps one accumulating write buffer per
-        // central and only clears it on an unsubscribe: a frame it cannot complete parks there,
-        // and `BLEInboundWriteBuffer.append` then overwrites the head of the stuck buffer with
-        // each later frame so nothing from us is ever decoded again on that link. The first
-        // write we made on every central link was this announce, which made our XX reply the
-        // *second* frame on the link — the one position that cannot be decoded if the buffer is
-        // stuck. The app sends `requestSync` within seconds of a link coming up, so it still
-        // receives an announce, just after the handshake rather than before it
-        // (`docs/bringup-log.md` §6q).
-        let announce_wanted = false;
+        // Our announce, as a write into the peer's characteristic.
+        //
+        // This was briefly held back, to test whether a stock app's per-central write buffer
+        // gets stuck on a frame it cannot complete and then silently eats everything after it.
+        // The answer came back in one run: with the announce held back, the app stopped listing
+        // this board at all — an RSR-marked sync reply is *not* how a peer learns who we are.
+        // The stuck-buffer theory is therefore untested rather than disproved, but it is not
+        // worth being invisible for (`docs/bringup-log.md` §6q).
+        let announce_wanted = true;
         let mut announce = [0u8; ANNOUNCE_BUF];
         match announce_frame(&mut announce) {
             Some(len) if !announce_wanted => {
