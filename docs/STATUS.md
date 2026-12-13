@@ -35,7 +35,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `docs/` | `README.md` index, `STATUS.md` (this file), `bringup-log.md` (§1 identity, §2 display, §3 touch, §4a candidates, §4b **confirmed pin map**, §6 sequence log), `research/01`–`08` |
 | `crates/cyd-board` | board support: confirmed pin map, `geom` (host-tested), `font` (5×7, const-fn compiled), `display` (chunked, no framebuffer — 153.6 KB does not fit), `touch` (host-tested rail filter, median, calibration), `xpt2046` (hardware feature) |
 | `crates/bitchat-noise` | `#![no_std]`, `forbid(unsafe_code)`, no allocator: Noise `XX_25519_ChaChaPoly_SHA256` per spec §5.2/§5.3 — symmetric state, handshake with prologue and transactional rollback, `Split()` transport with per-direction nonces and AD, typed errors only. 17 host tests, including upstream's own `NoiseTestVectors.json` cases (cacophony and snow transcripts) reproduced byte for byte and handshake lengths 32/96/64. Ephemeral keys are injected, not generated: the TRNG is the caller's job |
-| `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 4 KB ceiling), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). 29 host tests; the golden fragment split reassembles byte-identically and a fragmented announce takes the same path as a whole one |
+| `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 4 KB ceiling), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → signature check → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). **Signature enforcement lives here**: an announce is verified against the key it carries, other types against the author's key from the table, and a forgery is dropped and *not* relayed. 36 host tests; the golden fragment split reassembles byte-identically and a fragmented announce takes the same path as a whole one |
 | `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing` (the preimage), `ed25519` (sign and verify, two dependencies: `sha2`, `ed25519-dalek`), `selftest`. 80 host tests including the upstream conformance gate; see its README |
 | `firmware/src/main.rs` | P0 skeleton: boot banner + 500 ms tick, GPIO4 heartbeat |
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
@@ -53,6 +53,9 @@ peer, and the only reference implementation we can talk to. Plan of record:
 **Verified on hardware (the board, 2026-12-12):**
 - **P0**: flashed through the bridge, tick visible in `espflash monitor` at 115200. The
   build → flash → monitor loop works end to end.
+- **P4 on target (2026-12-13)**: `P4 summary: 11/11 passed` on the board, including the
+  Ed25519 case — curve arithmetic, the signing preimage and a full frame
+  sign→encode→decode→verify, on 32-bit little-endian Xtensa (`logs/flash-p4-*.log`).
 - **P0.5**: display and touch pin map measured. LCD SCLK 14 / MOSI 13 / CS 15 / DC 2,
   backlight 21 (inferred from a two-candidate sweep: 21 lit the panel, 27 did not), LED 4.
   Touch is **XPT2046 over SPI3**: SCLK 25 / MOSI 32 / MISO 39 / CS 33 / PENIRQ 36, no
@@ -93,8 +96,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 - `espflash save-image --chip esp32 --flash-size 4mb` accepts the ELF (85 KB app at P0).
 
 **Assumed, not verified (do not build on these silently):**
-- `p4` has never run on target. Its cases pass on the host through the same
-  `selftest::run`, so the risk is target-only (endianness/usize width), not logic.
+- ~~`p4` has never run on target~~ — it has, 11/11 on 2026-12-13.
 - **Two simultaneous links are unproven and untestable here.** One link plus a 100 %-duty
   scan works; nothing shows the controller holding a central *and* a peripheral link at
   once, and with one board and one phone there is no way to find out. Do not depend on it.
@@ -154,7 +156,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    `flash-host.sh` tees the console to `logs/flash-p3-<UTC>.log` (git-ignored), so a run is a
    path rather than a paste.
 
-2. **First target run of the codec self-test (needs the owner and the board, no code work).**
+2. **~~First target run of the codec self-test~~ — done 2026-12-13, 11/11 on the board.**
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh
@@ -207,6 +209,10 @@ peer, and the only reference implementation we can talk to. Plan of record:
   because the container never sees that directory. `CARGO_TARGET_DIR=/target`, created and
   chowned in the image. Symptom of a stale volume: the entrypoint warns;
   `docker volume rm bitchat-cyd_target-cache` fixes it.
+- **A signature covers the sender field.** Rewriting `sender` on a signed frame fails
+  verification before the announce's own id check (`sender == SHA-256(noise key)[0..8]`) is
+  reached, so those two checks reject different forgery classes: the id check catches an
+  *unsigned* identity claim, verification catches a tampered one.
 - **BLE allows one ACL per peer.** "Connection Already Exists" when dialling a peer we are
   already linked to (in either role) is normal, not a verdict about link count; a node must
   remember its links before it decides to dial. The first `p3` run burned its verdict on it.

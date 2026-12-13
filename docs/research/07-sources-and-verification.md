@@ -60,7 +60,7 @@ Measured in this repository, with the commands quoted:
 | rust-lld links Xtensa, no GCC/binutils needed | the builds above, plus `espflash save-image --chip esp32 --flash-size 4mb` — re-run here 2026-12-13 | accepted; `bitchat-cyd` 85,312 B and `p3` 355,344 B in a 4,128,768-byte app partition |
 | Wire format matches upstream | `cargo +stable test -p bitchat-proto --target <host> --features selftest` — run here 2026-12-13 | **81 tests**, including the conformance gate over the vendored `wire-format-test-vectors.json` and an Ed25519 case whose signature was produced by OpenSSL, not by the library under test |
 | Board support maths is right | `cargo +stable test -p cyd-board --target <host>` — run here | **23 tests** |
-| Mesh policy is right | `cargo +stable test -p bitchat-mesh --target <host>` — run here | **29 tests** |
+| Mesh policy is right | `cargo +stable test -p bitchat-mesh --target <host>` — run here | **36 tests**, including signature enforcement (an announce verifies against its own key, a forgery is dropped and not relayed) |
 | Noise XX matches the official vectors | `cargo +stable test -p bitchat-noise --target <host>` — run here | **17 tests**, reproduces upstream's `bitchatTests/Noise/NoiseTestVectors.json` (cacophony and snow transcripts) byte for byte; empty-payload XX lengths 32/96/64 |
 | Noise spec revision | Noise spec rev 34, 2018-07-11 — page fetched 2026-12-13 and the revision/date read off it | confirmed |
 | The board's pins and touch behaviour | owner runs of `probe`, `p1`, `p2` on the board | recorded in `docs/bringup-log.md` §2–§4b; 12/12 buttons hit, worst offset 13 px |

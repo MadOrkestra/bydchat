@@ -4,14 +4,32 @@ Mesh behaviour above the wire format, below the radio: *have I seen this frame, 
 these fragments back together, who is this peer, should I relay it*.
 
 `#![no_std]`, no allocator. Every store has a fixed capacity the caller can reason about,
-because the board has 512 KB of DRAM and no PSRAM (`docs/research/08` §3).
+because the board has 520 KB of SRAM, ~320 KB of it usable DRAM, and no PSRAM
+(`docs/research/08` §3).
 
 | Module | State |
 |---|---|
 | `dedup` | upstream's key `<sender>-<timestamp>-<type>-<SHA256(payload)[0:4]>` as one fixed-size `Key` (`sender` 8 bytes, `timestamp` 8, `type` 1, first four bytes of the payload hash); fixed 64-entry table, 300 s window, duplicates counted, evictions counted |
 | `reassembly` | fragment sets: 4 concurrent assemblies, 30 s timeout, 4 KB frame ceiling, `index < total` enforced, repeated fragments counted and ignored, chunks compacted into index order on completion |
 | `peer` | the announce-derived table: 8 slots, nickname truncated at 24 bytes, keys and capabilities copied in, and the one check that matters — the frame's sender must equal `SHA-256(noise key)[0..8]` or the announce is refused |
-| `node` | one frame in, one decision out: dedup, announce → table, leave (`0x03`) → drop the peer, message → deliver *and* flood, fragment → reassemble then re-enter, TTL decremented in place, unknown types counted and relayed. `Stats` counters for a single log line |
+| `node` | one frame in, one decision out: dedup, **signature check**, announce → table, leave (`0x03`) → drop the peer, message → deliver *and* flood, fragment → reassemble then re-enter, TTL decremented in place, unknown types counted and relayed. `Stats` counters for a single log line, and `build_announce`/`build_message` produce *signed* frames (`Scratch` carries the two buffers a build needs) |
+
+## Signatures: checked, and never relayed when wrong
+
+An announce is its own trust root — it carries its Ed25519 signing key, so it is verified
+against exactly that key — and any other signed frame is verified against the author's key
+from the peer table. Three outcomes, and the middle one is the interesting one:
+
+| Case | What happens |
+|---|---|
+| Signature verifies | the frame is delivered/relayed as usual, `stats.verified` increments |
+| Signature present but wrong | **dropped and not relayed** (`Ignored::BadSignature`, `stats.bad_signatures`). Forwarding a forgery is worse than dropping it: a relay is where a forgery would outlive its author |
+| Signed, but we hold no key for the sender | accepted and counted (`stats.unverifiable`). Refusing would make first contact after a restart impossible, and the announce that establishes the key is itself unverified until seen |
+
+Unsigned frames are still accepted (upstream does not oblige every type to be signed), but
+they never count as verified, so the log distinguishes "trusted" from "tolerated". The
+verification preimages are the two `bitchat-proto::signing` defines, and `Node::on_frame`
+keeps 4 KB of stack for them; the firmware task stack is sized accordingly.
 
 ## Why the key is not the whole frame
 
@@ -36,8 +54,8 @@ be made to allocate.
 ## Tests
 
 `cargo +stable test -p bitchat-mesh --target <host>` (what `./dev.sh test` and CI run).
-**29 host tests** as of 2026-12-13, counted from the `test result:` line of that run:
-5 dedup, 9 node, 8 peer, 7 reassembly. They gate the golden 150-byte frame reassembling
+**36 host tests** as of 2026-12-13, counted from the `test result:` line of that run:
+5 dedup, 16 node, 8 peer, 7 reassembly. They gate the golden 150-byte frame reassembling
 byte-identically from upstream's three fragment payloads (out of order, with a resend in the
 middle), a fragmented announce taking the same path as a whole one, the announce whose
 sender is not its own key being refused, TTL 1 stopping a frame, and the bounds

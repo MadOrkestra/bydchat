@@ -17,13 +17,22 @@
 //!   exactly the same path;
 //! * **TTL** is decremented on relay and the frame is not relayed at 1, which is the one thing
 //!   the signature deliberately excludes so that this is allowed to happen.
+//! * **signatures** are checked, not assumed: an announce is verified against the signing key
+//!   it carries (the announce is its own trust root), and a signed frame from a peer we know
+//!   is verified against that peer's key. A frame whose signature does not verify is dropped
+//!   **and not relayed** — forwarding a forgery is worse than dropping it, and a relay is where
+//!   a forgery would otherwise outlive its author. Unsigned frames are still accepted (upstream
+//!   clients are not obliged to sign every type) but counted, so the log says which peers we
+//!   cannot check.
 //!
 //! Unknown types are counted and ignored, not dropped silently and not rejected: a peer may
 //! be newer than us, and `AGENTS.md` §4 asks for exactly that behaviour.
 
-use bitchat_proto::frame::{self, Frame};
+use bitchat_proto::ed25519::{KeyPair, PublicKey};
+use bitchat_proto::frame::{self, Flags, Frame};
 use bitchat_proto::inner;
 use bitchat_proto::peer_id::PEER_ID_LEN;
+use bitchat_proto::signing::MAX_PREIMAGE_LEN;
 
 use crate::dedup::{Key, Seen};
 use crate::peer::{Change, Error as PeerError, PeerTable};
@@ -47,6 +56,9 @@ pub enum Ignored {
     Duplicate,
     /// An announce that did not describe itself honestly, or did not fit the table.
     BadAnnounce(PeerError),
+    /// The frame carries a signature that does not verify against the author's key. Dropped,
+    /// never relayed: a forged frame must not travel further on our behalf.
+    BadSignature,
     /// A type this port does not implement. Counted, not a failure.
     UnknownType(u8),
     /// TTL reached zero: this node is the end of the line.
@@ -101,6 +113,14 @@ pub struct Stats {
     pub unknown: u32,
     pub relayed: u32,
     pub ttl_expired: u32,
+    /// Frames that arrived with a signature.
+    pub signed: u32,
+    /// Signatures that verified against the author's key.
+    pub verified: u32,
+    /// Signatures that did not verify; those frames are dropped and not relayed.
+    pub bad_signatures: u32,
+    /// Signed frames from a peer we have no key for. Accepted, but uncheckable.
+    pub unverifiable: u32,
 }
 
 pub struct Node {
@@ -162,6 +182,15 @@ impl Node {
         let announces_here = kind == TYPE_ANNOUNCE;
         let is_fragment = kind == TYPE_FRAGMENT;
         let is_leave = kind == TYPE_LEAVE;
+        let signed = frame.flags & Flags::HAS_SIGNATURE != 0;
+        if signed {
+            self.stats.signed = self.stats.signed.saturating_add(1);
+        }
+        // Verification needs the two accepted preimages at once (the signing-bucket form and
+        // the wire-padded form iOS 2.0.0/2.1.0 signed). 4 KB of stack, freed before the frame
+        // is acted on; the firmware task stack is sized for it.
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        let mut legacy_preimage = [0u8; MAX_PREIMAGE_LEN];
 
         if self.seen.check_and_insert(key, now_ms) {
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
@@ -194,25 +223,80 @@ impl Node {
             // Announce payloads are TLVs; a patient parser here would only hide the fact that
             // the announce is checked by the same code the vector tests cover.
             return match bitchat_proto::tlv::Announce::parse(frame.payload) {
-                Ok(announce) => match self.peers.upsert(frame.sender, &announce, now_ms) {
-                    Ok(change) => {
-                        // Relaying an announce is how the rest of the mesh learns about a
-                        // peer, so the caller gets both facts: the table changed, and here
-                        // is the TTL to forward with.
-                        let relay = self.decrement_ttl(buf, ttl);
-                        Outcome::Peer { change, relay }
+                Ok(announce) => {
+                    // The announce is its own trust root: the signing key it carries is the one
+                    // that must have signed it. A present-but-invalid signature is a forgery
+                    // attempt or a bug, and neither deserves a table entry.
+                    if signed {
+                        let checked = announce
+                            .signing_key
+                            .and_then(|key| PublicKey::from_bytes(key).ok())
+                            .map(|key| {
+                                key.verify_frame(&frame, &mut preimage, &mut legacy_preimage)
+                            });
+                        match checked {
+                            Some(Ok(())) => {
+                                self.stats.verified = self.stats.verified.saturating_add(1);
+                            }
+                            Some(Err(_)) => {
+                                self.stats.bad_signatures =
+                                    self.stats.bad_signatures.saturating_add(1);
+                                return Outcome::Ignored(Ignored::BadSignature);
+                            }
+                            // Signed, but the announce carries no usable signing key: it cannot
+                            // be checked, so it is treated as unsigned rather than trusted.
+                            None => {
+                                self.stats.unverifiable = self.stats.unverifiable.saturating_add(1);
+                            }
+                        }
                     }
-                    Err(error) => {
-                        self.stats.bad_announcements =
-                            self.stats.bad_announcements.saturating_add(1);
-                        Outcome::Ignored(Ignored::BadAnnounce(error))
+                    match self.peers.upsert(frame.sender, &announce, now_ms) {
+                        Ok(change) => {
+                            // Relaying an announce is how the rest of the mesh learns about a
+                            // peer, so the caller gets both facts: the table changed, and here
+                            // is the TTL to forward with.
+                            let relay = self.decrement_ttl(buf, ttl);
+                            Outcome::Peer { change, relay }
+                        }
+                        Err(error) => {
+                            self.stats.bad_announcements =
+                                self.stats.bad_announcements.saturating_add(1);
+                            Outcome::Ignored(Ignored::BadAnnounce(error))
+                        }
                     }
-                },
+                }
                 Err(_) => {
                     self.stats.bad_announcements = self.stats.bad_announcements.saturating_add(1);
                     Outcome::Ignored(Ignored::BadAnnounce(PeerError::Incomplete))
                 }
             };
+        }
+
+        // Everything else: if it is signed and we hold the author's key, check it before the
+        // frame is either delivered or forwarded.
+        if signed {
+            match self.peers.get(&sender).map(|peer| peer.signing_key) {
+                Some(key) => match PublicKey::from_bytes(&key) {
+                    Ok(key) => {
+                        match key.verify_frame(&frame, &mut preimage, &mut legacy_preimage) {
+                            Ok(()) => {
+                                self.stats.verified = self.stats.verified.saturating_add(1);
+                            }
+                            Err(_) => {
+                                self.stats.bad_signatures =
+                                    self.stats.bad_signatures.saturating_add(1);
+                                return Outcome::Ignored(Ignored::BadSignature);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.stats.unverifiable = self.stats.unverifiable.saturating_add(1);
+                    }
+                },
+                None => {
+                    self.stats.unverifiable = self.stats.unverifiable.saturating_add(1);
+                }
+            }
         }
 
         if !for_us {
@@ -281,15 +365,49 @@ impl Node {
     }
 }
 
-/// Build a public message frame for `sender`. Used by the tests here and, later, by the UI.
+/// The scratch buffers a signed build needs.
+///
+/// Two, not one: the announce TLVs and the signing preimage are both built here, and the
+/// preimage must be at least [`MAX_PREIMAGE_LEN`] bytes. Passing them together keeps the
+/// builders' signatures readable and makes it obvious to a firmware caller how much stack it
+/// is committing to.
+pub struct Scratch<'a> {
+    /// Where the announce TLVs are encoded.
+    pub payload: &'a mut [u8],
+    /// Where the signing preimage is built; [`MAX_PREIMAGE_LEN`] bytes.
+    pub preimage: &'a mut [u8],
+}
+
+/// Why a frame could not be built.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuildError {
+    Frame(frame::Error),
+    /// The signing preimage did not fit `preimage_scratch` (see
+    /// [`bitchat_proto::signing::MAX_PREIMAGE_LEN`]).
+    Signing,
+}
+
+impl From<frame::Error> for BuildError {
+    fn from(e: frame::Error) -> Self {
+        BuildError::Frame(e)
+    }
+}
+
+/// Build a *signed* public message frame.
+///
+/// Upstream signs public messages as well as announces, and a peer that verifies will drop an
+/// unsigned one, so there is no unsigned variant: `keys` is the author, and `preimage_scratch`
+/// must be [`MAX_PREIMAGE_LEN`] bytes.
 pub fn build_message<'a>(
+    keys: &KeyPair,
     sender: &'a [u8; PEER_ID_LEN],
     timestamp: u64,
     ttl: u8,
     payload: &'a [u8],
+    preimage_scratch: &mut [u8],
     out: &'a mut [u8],
-) -> Result<usize, frame::Error> {
-    let frame = Frame {
+) -> Result<usize, BuildError> {
+    let unsigned = Frame {
         version: 1,
         kind: TYPE_MESSAGE,
         ttl,
@@ -302,40 +420,56 @@ pub fn build_message<'a>(
         signature: None,
         consumed: 0,
     };
-    frame::encode(&frame, out)
+    encode_signed(keys, &unsigned, preimage_scratch, out)
+}
+
+/// Sign `unsigned`, then encode it with the signature attached.
+///
+/// The preimage is built from the frame *before* the signature is attached, which is the same
+/// thing a verifier reconstructs from the frame on the wire, so the two cannot disagree.
+fn encode_signed(
+    keys: &KeyPair,
+    unsigned: &Frame<'_>,
+    preimage_scratch: &mut [u8],
+    out: &mut [u8],
+) -> Result<usize, BuildError> {
+    let signature = keys
+        .sign_frame(unsigned, preimage_scratch)
+        .map_err(|_| BuildError::Signing)?;
+    let wire = bitchat_proto::ed25519::with_signature(unsigned, &signature);
+    Ok(frame::encode(&wire, out)?)
 }
 
 /// Build an announce frame whose sender is derived from its own Noise key, which is what a
 /// well-behaved peer sends and what [`Node::on_frame`] checks.
 pub fn build_announce(
+    keys: &KeyPair,
     noise_key: &[u8; 32],
     announce: &bitchat_proto::tlv::Announce<'_>,
     timestamp: u64,
     ttl: u8,
-    payload_scratch: &mut [u8],
+    scratch: Scratch<'_>,
     out: &mut [u8],
-) -> Result<usize, frame::Error> {
+) -> Result<usize, BuildError> {
+    let Scratch { payload, preimage } = scratch;
     let len = announce
-        .encode(payload_scratch)
-        .map_err(|_| frame::Error::BufferTooSmall)?;
+        .encode(payload)
+        .map_err(|_| BuildError::Frame(frame::Error::BufferTooSmall))?;
     let id = bitchat_proto::peer_id::peer_id(noise_key);
-    let frame = Frame {
+    let unsigned = Frame {
         version: 1,
         kind: TYPE_ANNOUNCE,
         ttl,
         timestamp,
-        // No signature yet: Ed25519 arrives with the crypto layer. Claiming the flag
-        // without the 64 bytes would make the frame undecodable, which is a bug the tests
-        // caught by decoding what we just encoded.
         flags: 0,
         sender: &id,
         recipient: None,
         route: None,
-        payload: &payload_scratch[..len],
+        payload: &payload[..len],
         signature: None,
         consumed: 0,
     };
-    frame::encode(&frame, out)
+    encode_signed(keys, &unsigned, preimage, out)
 }
 
 #[cfg(test)]
@@ -349,43 +483,57 @@ mod tests {
         0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd,
         0xbe, 0xbf,
     ];
-    const SIGNING_KEY: [u8; 32] = [
-        0x21, 0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab,
-        0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e, 0x06, 0x98, 0x81,
-        0xdb, 0x12,
-    ];
     const ME_ID: [u8; PEER_ID_LEN] = [0x99; PEER_ID_LEN];
+
+    /// A deterministic Ed25519 identity for the tests. 0x21 repeated is not a secret.
+    const SEED: [u8; 32] = [0x21; 32];
+
+    fn keys() -> KeyPair {
+        KeyPair::from_seed(&SEED)
+    }
 
     fn node() -> Node {
         Node::new(ME_ID)
     }
 
-    fn announce<'a>(nickname: &'a [u8]) -> Announce<'a> {
+    /// An announce that carries the public half of [`keys`], i.e. what `build_announce` signs.
+    fn announce<'a>(nickname: &'a [u8], signing_key: &'a [u8; 32]) -> Announce<'a> {
         Announce {
             nickname: Some(nickname),
             noise_key: Some(&NOISE_KEY),
-            signing_key: Some(&SIGNING_KEY),
+            signing_key: Some(signing_key),
             direct_neighbors: None,
             capabilities: Some(896),
             bridge_geohash: None,
         }
     }
 
+    /// Build a signed announce from [`keys`] and return its length.
+    fn build(keys: &KeyPair, nickname: &[u8], timestamp: u64, ttl: u8, out: &mut [u8]) -> usize {
+        let public = keys.public_key().as_bytes();
+        let mut payload = [0u8; 128];
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        build_announce(
+            keys,
+            &NOISE_KEY,
+            &announce(nickname, &public),
+            timestamp,
+            ttl,
+            Scratch {
+                payload: &mut payload,
+                preimage: &mut preimage,
+            },
+            out,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn an_announce_from_a_well_behaved_peer_enters_the_table() {
         let mut node = node();
-        let mut scratch = [0u8; 128];
-        let mut buf = [0u8; 128];
+        let mut buf = [0u8; 256];
         let mut out = [0u8; 128];
-        let n = build_announce(
-            &NOISE_KEY,
-            &announce(b"alice"),
-            1000,
-            7,
-            &mut scratch,
-            &mut buf,
-        )
-        .unwrap();
+        let n = build(&keys(), b"alice", 1000, 7, &mut buf);
         match node.on_frame(&mut buf[..n], 1000, &mut out) {
             Outcome::Peer {
                 change: Change::New,
@@ -399,20 +547,30 @@ mod tests {
 
     #[test]
     fn a_spoofed_announce_is_counted_and_ignored() {
+        // An *unsigned* announce is the only way to reach the id check: with a signature, the
+        // sender field is inside the preimage, so a rewritten sender fails verification first.
         let mut node = node();
-        let mut scratch = [0u8; 128];
-        let mut buf = [0u8; 128];
+        let public = keys().public_key().as_bytes();
+        let mut payload = [0u8; 128];
+        let len = announce(b"alice", &public).encode(&mut payload).unwrap();
+        let id = bitchat_proto::peer_id::peer_id(&NOISE_KEY);
+        let frame = Frame {
+            version: 1,
+            kind: TYPE_ANNOUNCE,
+            ttl: 7,
+            timestamp: 1000,
+            flags: 0,
+            sender: &id,
+            recipient: None,
+            route: None,
+            payload: &payload[..len],
+            signature: None,
+            consumed: 0,
+        };
+        let mut buf = [0u8; 256];
+        let n = frame::encode(&frame, &mut buf).unwrap();
         let mut out = [0u8; 128];
-        let n = build_announce(
-            &NOISE_KEY,
-            &announce(b"alice"),
-            1000,
-            7,
-            &mut scratch,
-            &mut buf,
-        )
-        .unwrap();
-        // Rewrite the sender to someone else's ID: the key no longer matches.
+        // The sender no longer equals SHA-256(noise key)[0..8].
         buf[14..22].copy_from_slice(&[0x77; 8]);
         assert_eq!(
             node.on_frame(&mut buf[..n], 1000, &mut out),
@@ -426,8 +584,18 @@ mod tests {
     fn a_public_message_is_delivered_and_not_relayed_to_us() {
         let mut node = node();
         let sender = [0x11u8; 8];
-        let mut buf = [0u8; 64];
-        let n = build_message(&sender, 1000, 2, b"hello mesh", &mut buf).unwrap();
+        let mut buf = [0u8; 256];
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        let n = build_message(
+            &keys(),
+            &sender,
+            1000,
+            2,
+            b"hello mesh",
+            &mut preimage,
+            &mut buf,
+        )
+        .unwrap();
         let mut out = [0u8; 64];
         match node.on_frame(&mut buf[..n], 1000, &mut out) {
             Outcome::Message {
@@ -509,8 +677,9 @@ mod tests {
     fn the_same_frame_twice_is_a_duplicate() {
         let mut node = node();
         let sender = [0x11u8; 8];
-        let mut buf = [0u8; 64];
-        let n = build_message(&sender, 1000, 5, b"once", &mut buf).unwrap();
+        let mut buf = [0u8; 256];
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        let n = build_message(&keys(), &sender, 1000, 5, b"once", &mut preimage, &mut buf).unwrap();
         let mut out = [0u8; 64];
         assert!(matches!(
             node.on_frame(&mut buf[..n], 1000, &mut out),
@@ -566,17 +735,8 @@ mod tests {
     fn a_fragmented_announce_reaches_the_same_place_as_a_whole_one() {
         // The point of reassembly: the app path must not care how the frame arrived.
         let mut node = node();
-        let mut scratch = [0u8; 128];
-        let mut whole = [0u8; 128];
-        let n = build_announce(
-            &NOISE_KEY,
-            &announce(b"alice"),
-            1000,
-            7,
-            &mut scratch,
-            &mut whole,
-        )
-        .unwrap();
+        let mut whole = [0u8; 256];
+        let n = build(&keys(), b"alice", 1000, 7, &mut whole);
 
         let mut out = [0u8; 256];
         let id = [0xABu8; 8];
@@ -636,5 +796,211 @@ mod tests {
             other => panic!("expected a new peer, got {other:?}"),
         }
         assert_eq!(node.peers.len(), 1);
+    }
+
+    // --- signatures ---------------------------------------------------------
+
+    #[test]
+    fn a_signed_announce_verifies_and_is_counted() {
+        let mut node = node();
+        let mut buf = [0u8; 256];
+        let n = build(&keys(), b"alice", 1000, 7, &mut buf);
+        assert_eq!(
+            frame::decode(&buf[..n]).unwrap().signature.map(|s| s.len()),
+            Some(64),
+            "build_announce produces the 64 signature bytes"
+        );
+
+        let mut out = [0u8; 128];
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1000, &mut out),
+            Outcome::Peer {
+                change: Change::New,
+                ..
+            }
+        ));
+        assert_eq!(node.stats().signed, 1);
+        assert_eq!(node.stats().verified, 1);
+        assert_eq!(node.stats().bad_signatures, 0);
+    }
+
+    /// The announce is its own trust root, so a signature that does not match the key it
+    /// carries must be refused — and refused *before* the table grows.
+    #[test]
+    fn an_announce_with_a_broken_signature_is_dropped() {
+        let mut node = node();
+        let mut buf = [0u8; 256];
+        let n = build(&keys(), b"alice", 1000, 7, &mut buf);
+        // Flip a payload bit (inside the nickname TLV): the signature covers it.
+        buf[20] ^= 0x01;
+
+        let mut out = [0u8; 128];
+        assert_eq!(
+            node.on_frame(&mut buf[..n], 1000, &mut out),
+            Outcome::Ignored(Ignored::BadSignature)
+        );
+        assert!(node.peers.is_empty(), "a forgery must not enter the table");
+        assert_eq!(node.stats().bad_signatures, 1);
+    }
+
+    /// Another key's signature over the same frame is not this peer's signature.
+    #[test]
+    fn an_announce_signed_by_the_wrong_key_is_dropped() {
+        let mut node = node();
+        let other = KeyPair::from_seed(&[0x77u8; 32]);
+        let mut buf = [0u8; 256];
+        let n = build(&other, b"alice", 1000, 7, &mut buf);
+        // Rewrite the signing key TLV to our own key: the frame now claims a key that did
+        // not sign it.
+        let public = keys().public_key().as_bytes();
+        let key_at = buf[..n]
+            .windows(32)
+            .position(|w| w == other.public_key().as_bytes())
+            .expect("the announce carries the signer's key");
+        buf[key_at..key_at + 32].copy_from_slice(&public);
+
+        let mut out = [0u8; 128];
+        assert_eq!(
+            node.on_frame(&mut buf[..n], 1000, &mut out),
+            Outcome::Ignored(Ignored::BadSignature)
+        );
+        assert_eq!(node.stats().bad_signatures, 1);
+    }
+
+    /// A message from a peer in the table: verified, delivered, relayed as usual.
+    #[test]
+    fn a_signed_message_from_a_known_peer_verifies() {
+        let mut node = node();
+        let keys = keys();
+        let mut buf = [0u8; 256];
+        let n = build(&keys, b"alice", 1000, 7, &mut buf);
+        let mut out = [0u8; 128];
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1000, &mut out),
+            Outcome::Peer { .. }
+        ));
+
+        let sender = bitchat_proto::peer_id::peer_id(&NOISE_KEY);
+        let mut msg = [0u8; 256];
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        let m = build_message(
+            &keys,
+            &sender,
+            2000,
+            3,
+            b"hello mesh",
+            &mut preimage,
+            &mut msg,
+        )
+        .unwrap();
+        assert!(matches!(
+            node.on_frame(&mut msg[..m], 2000, &mut out),
+            Outcome::Message { relay: Some(2), .. }
+        ));
+        assert_eq!(node.stats().verified, 2, "the announce and the message");
+        assert_eq!(node.stats().bad_signatures, 0);
+    }
+
+    /// A forged message from a known peer is dropped *and* not relayed, which is the case
+    /// that matters: otherwise a relay would carry a forgery onward under our name.
+    #[test]
+    fn a_forged_message_from_a_known_peer_is_dropped_not_relayed() {
+        let mut node = node();
+        let keys = keys();
+        let mut buf = [0u8; 256];
+        let n = build(&keys, b"alice", 1000, 7, &mut buf);
+        let mut out = [0u8; 128];
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1000, &mut out),
+            Outcome::Peer { .. }
+        ));
+
+        let sender = bitchat_proto::peer_id::peer_id(&NOISE_KEY);
+        let mut msg = [0u8; 256];
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        let m = build_message(
+            &keys,
+            &sender,
+            2000,
+            4,
+            b"hello mesh",
+            &mut preimage,
+            &mut msg,
+        )
+        .unwrap();
+        // Change one payload byte after signing.
+        let last = m - 64 - 1;
+        msg[last] ^= 0x80;
+
+        // The announce above was relayed, so count relays from here.
+        let relayed_before = node.stats().relayed;
+        assert_eq!(
+            node.on_frame(&mut msg[..m], 2000, &mut out),
+            Outcome::Ignored(Ignored::BadSignature)
+        );
+        assert_eq!(node.stats().bad_signatures, 1);
+        assert_eq!(
+            node.stats().relayed,
+            relayed_before,
+            "a forgery must not be forwarded"
+        );
+        assert_eq!(msg[2], 4, "the TTL of a dropped frame is left alone");
+    }
+
+    /// A signature we cannot check is accepted but counted: refusing every signed frame from
+    /// an unknown peer would make the first contact after a restart impossible.
+    #[test]
+    fn a_signed_message_from_an_unknown_peer_is_accepted_but_counted() {
+        let mut node = node();
+        let sender = [0x11u8; 8];
+        let mut msg = [0u8; 256];
+        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+        let n = build_message(
+            &keys(),
+            &sender,
+            1000,
+            3,
+            b"nobody",
+            &mut preimage,
+            &mut msg,
+        )
+        .unwrap();
+        let mut out = [0u8; 64];
+        assert!(matches!(
+            node.on_frame(&mut msg[..n], 1000, &mut out),
+            Outcome::Message { .. }
+        ));
+        assert_eq!(node.stats().unverifiable, 1);
+        assert_eq!(node.stats().verified, 0);
+    }
+
+    /// Unsigned frames stay acceptable — an old client, or a type upstream does not sign —
+    /// but they are not counted as verified.
+    #[test]
+    fn an_unsigned_frame_is_accepted_and_not_counted_as_verified() {
+        let mut node = node();
+        let sender = [0x11u8; 8];
+        let frame = Frame {
+            version: 1,
+            kind: TYPE_MESSAGE,
+            ttl: 3,
+            timestamp: 1000,
+            flags: 0,
+            sender: &sender,
+            recipient: None,
+            route: None,
+            payload: b"plain",
+            signature: None,
+            consumed: 0,
+        };
+        let mut buf = [0u8; 64];
+        let n = frame::encode(&frame, &mut buf).unwrap();
+        let mut out = [0u8; 64];
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1000, &mut out),
+            Outcome::Message { .. }
+        ));
+        assert_eq!(node.stats().signed, 0);
+        assert_eq!(node.stats().verified, 0);
     }
 }
