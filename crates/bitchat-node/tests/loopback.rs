@@ -868,3 +868,85 @@ fn a_frame_that_expands_past_the_buffers_is_unusable() {
     assert!(matches!(event, Event::Unusable), "got {event:?}");
     assert_eq!(phone.inflated_count(), 0);
 }
+
+/// A peer that begins XX a second time while we still hold the first half-open state must be
+/// answered again, not dropped. This is the failure the sixth `p5` flash showed: the stock app
+/// gave up on a handshake and started a new one, our responder slot was still occupied, so the
+/// fresh message 1 was read as message 3, failed, and took the state with it — `unusable`,
+/// forever. `docs/bringup-log.md` §6j.
+#[test]
+fn a_restarted_handshake_is_answered_again() {
+    const NOW: u64 = 1_766_000_000_123; // 2025-12-13, inside every clock window
+    let mut phone = node(0x71, "phone");
+    let mut board = node(0x72, "board");
+    let peer = board.peer_id();
+    let mut frame = [0u8; 256];
+    let mut out = [0u8; 256];
+
+    // First attempt: the board answers message 1 with message 2.
+    let n = phone
+        .begin_handshake(&peer, [0x11; 32], NOW, &mut frame)
+        .expect("message 1");
+    let (first, reply) = deliver(&mut board, &frame[..n], 0x21, &mut out);
+    assert!(
+        matches!(
+            first,
+            Event::Handshake {
+                step: 1,
+                established: false,
+                ..
+            }
+        ),
+        "the first message 1 is answered with message 2, got {first:?}"
+    );
+    assert!(!reply.is_empty());
+
+    // The phone never got that answer and starts over from message 1 with a new ephemeral,
+    // while the board's responder slot is still filled.
+    let n = phone
+        .begin_handshake(&peer, [0x12; 32], NOW, &mut frame)
+        .expect("message 1 again");
+    let (second, reply) = deliver(&mut board, &frame[..n], 0x22, &mut out);
+    assert!(
+        matches!(
+            second,
+            Event::Handshake {
+                step: 1,
+                established: false,
+                ..
+            }
+        ),
+        "a restarted message 1 is answered again, got {second:?}"
+    );
+    assert!(!reply.is_empty(), "and an answer leaves");
+
+    // And that answer completes this time: the phone reads it as message 2.
+    let (third, reply) = deliver(&mut phone, &reply, 0x22, &mut out);
+    assert!(
+        matches!(
+            third,
+            Event::Handshake {
+                step: 2,
+                established: true,
+                ..
+            }
+        ),
+        "the restarted handshake completes on the phone, got {third:?}"
+    );
+
+    // Message 3 finishes it on the board.
+    let (fourth, _) = deliver(&mut board, &reply, 0x21, &mut out);
+    assert!(
+        matches!(
+            fourth,
+            Event::Handshake {
+                step: 3,
+                established: true,
+                ..
+            }
+        ),
+        "the board has a session after message 3, got {fourth:?}"
+    );
+    assert_eq!(board.session_count(), 1);
+    assert_eq!(phone.session_count(), 1);
+}

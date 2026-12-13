@@ -89,6 +89,11 @@ pub enum Event {
         peer: Option<[u8; PEER_ID_LEN]>,
         len: usize,
         established: bool,
+        /// Which message of XX this was: 1 (we answered a fresh message 1 with message 2),
+        /// 2 (we dialled, this read their message 2 and message 3 left) or 3 (we answered,
+        /// this read their message 3 and the session is up). The frame carries no such marker;
+        /// it is what the state machine concluded, which is exactly what a report needs to say.
+        step: u8,
     },
     /// An encrypted payload opened: inner type `kind`, `len` bytes of body in `out`.
     Private {
@@ -587,64 +592,66 @@ impl Node {
         let mut message = [0u8; 128];
         let mut reply = [0u8; 128];
 
-        // The side that dialled: message 2 arrives, message 3 leaves, then Split().
-        if self.outgoing.is_some() {
-            let pending = match self.outgoing.take() {
-                Some(pending) => pending,
-                None => {
-                    return Event::Ignored {
-                        kind: Some(mesh::TYPE_NOISE_HANDSHAKE),
-                        reason: mesh::Ignored::Malformed,
-                    };
+        // Which message of XX this is cannot be read off the frame: all three are a payload of
+        // opaque bytes. The state decides, and the state is a guess until it is confirmed — so
+        // each candidate is *tried*, and a read failure falls through to the next rather than
+        // killing the handshake. A peer that restarts XX while we still hold a half-open state
+        // (a stock app does exactly that: `docs/bringup-log.md` §6i) sends message 1 again, and
+        // treating it as message 3 loses the frame and the state with it.
+
+        // (a) We dialled: this should be message 2, and message 3 leaves.
+        if let Some(pending) = self.outgoing.take() {
+            if pending.peer.map(|peer| peer == sender).unwrap_or(true) {
+                let mut handshake = pending.handshake;
+                if handshake.read_message(frame.payload, &mut message).is_ok()
+                    && let Ok(len) = handshake.write_message(&[], &mut reply)
+                {
+                    // XX ends here for the initiator: message 3 was just written.
+                    let established = self.adopt(handshake);
+                    if let Ok(written) = self.encode_handshake(&sender, &reply[..len], now_ms, out)
+                    {
+                        return Event::Handshake {
+                            peer: Some(sender),
+                            len: written,
+                            established,
+                            step: 2,
+                        };
+                    }
+                    return Event::Unusable;
                 }
-            };
-            if let Some(peer) = pending.peer
-                && peer != sender
-            {
-                // A handshake from someone else while we are mid-handshake with `peer`:
-                // not our business yet. Put the pending state back and drop the frame.
+                // Not a message 2 for this state: the peer probably restarted. The state is dead
+                // either way, and dropping it is what lets the fall-through below answer.
+            } else {
+                // A handshake from someone else while we are mid-handshake with `peer`.
                 self.outgoing = Some(pending);
-                return Event::Unusable;
             }
-            let mut handshake = pending.handshake;
-            if handshake.read_message(frame.payload, &mut message).is_err() {
-                // A bad message 2 kills the handshake: there is nothing to recover, and
-                // keeping the state would let a peer stall us forever.
-                return Event::Unusable;
-            }
-            let len = match handshake.write_message(&[], &mut reply) {
-                Ok(len) => len,
-                Err(_) => return Event::Unusable,
-            };
-            // XX ends here for the initiator: message 3 was just written.
-            let established = self.adopt(handshake);
-            let written = match self.encode_handshake(&sender, &reply[..len], now_ms, out) {
-                Ok(written) => written,
-                Err(_) => return Event::Unusable,
-            };
-            return Event::Handshake {
-                peer: Some(sender),
-                len: written,
-                established,
-            };
         }
 
-        // The side that answered, finishing: message 3 arrives and XX is done. There is no
-        // reply to send, so the caller gets an empty frame (`len == 0`).
+        // (b) We answered: this should be message 3, and nothing leaves.
         if let Some(pending) = self.incoming.take() {
             let mut handshake = pending.handshake;
-            if handshake.read_message(frame.payload, &mut message).is_err() {
-                return Event::Unusable;
+            if handshake.read_message(frame.payload, &mut message).is_ok() {
+                let established = self.adopt(handshake);
+                return Event::Handshake {
+                    peer: Some(sender),
+                    len: 0,
+                    established,
+                    step: 3,
+                };
             }
-            let established = self.adopt(handshake);
-            return Event::Handshake {
-                peer: Some(sender),
-                len: 0,
-                established,
-            };
         }
 
-        // The side that answered, starting: message 1 arrives, message 2 leaves.
+        // (c) A fresh message 1: answer with message 2 and wait for message 3.
+        //
+        // Only exactly 32 bytes of payload gets this far. XX message 1 is `e` plus an optional
+        // payload and has no MAC to check, so *any* blob of 32 bytes or more "reads" as a valid
+        // message 1 — a 96-byte message 2 included. Constraining it is what keeps this last
+        // resort from answering garbage: the stock app writes message 1 with no payload, and
+        // this code writes the same (research/03 §7 point 8). A longer message 1 from some
+        // future peer is refused as `Unusable` rather than guessed at.
+        if frame.payload.len() != 32 {
+            return Event::Unusable;
+        }
         let mut handshake = HandshakeState::new(Role::Responder, &[], self.identity.noise_static);
         handshake.set_ephemeral(ephemeral);
         if handshake.read_message(frame.payload, &mut message).is_err() {
@@ -663,6 +670,7 @@ impl Node {
                 peer: Some(sender),
                 len: written,
                 established: false,
+                step: 1,
             },
             Err(_) => Event::Unusable,
         }

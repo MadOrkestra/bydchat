@@ -806,11 +806,13 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             peer,
             len,
             established,
+            step,
         } => {
             let sessions = node(|n| n.session_count()).unwrap_or(0);
             p5!(
-                "noise: handshake step role={} peer={:02x?} reply_len={} established={} sessions={}",
+                "noise: handshake role={} step={} peer={:02x?} reply_len={} established={} sessions={}",
                 role.as_str(),
+                step,
                 peer,
                 len,
                 yes_no(established),

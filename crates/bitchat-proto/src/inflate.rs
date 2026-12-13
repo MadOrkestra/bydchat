@@ -408,7 +408,7 @@ mod tests {
 
     fn padded_payload() -> Vec<u8> {
         let mut payload = hex("6c7eb21fea2ddbf30001000210");
-        payload.extend(std::iter::repeat(0x82u8).take(205));
+        payload.extend(core::iter::repeat_n(0x82u8, 205));
         assert_eq!(payload.len(), 218);
         payload
     }
