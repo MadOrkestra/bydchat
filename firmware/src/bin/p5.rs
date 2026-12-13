@@ -2163,9 +2163,25 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
             }
         };
 
-        // Our announce, as a write into the peer's characteristic.
+        // Our announce, as a write into the peer's characteristic — **held back** until the app
+        // asks for it. A stock app's inbound path keeps one accumulating write buffer per
+        // central and only clears it on an unsubscribe: a frame it cannot complete parks there,
+        // and `BLEInboundWriteBuffer.append` then overwrites the head of the stuck buffer with
+        // each later frame so nothing from us is ever decoded again on that link. The first
+        // write we made on every central link was this announce, which made our XX reply the
+        // *second* frame on the link — the one position that cannot be decoded if the buffer is
+        // stuck. The app sends `requestSync` within seconds of a link coming up, so it still
+        // receives an announce, just after the handshake rather than before it
+        // (`docs/bringup-log.md` §6q).
+        let announce_wanted = false;
         let mut announce = [0u8; ANNOUNCE_BUF];
         match announce_frame(&mut announce) {
+            Some(len) if !announce_wanted => {
+                p5!(
+                    "announce: holding ours back ({} bytes) — the link's first frame should be an XX reply, not an announce",
+                    len
+                );
+            }
             Some(len) => {
                 p5!(
                     "announce: sending our signed announce to {:?} as a write to handle 0x{:04x} ({} bytes, att_mtu={})",
