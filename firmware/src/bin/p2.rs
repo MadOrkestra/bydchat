@@ -6,10 +6,13 @@
 //!
 //! Flow:
 //!   1. ask for four corner taps and record the median raw value of each;
-//!   2. derive swap/invert/range from those taps instead of assuming the wiring;
-//!   3. ask for the same four corners again and print the pixel error — that is the
-//!      tolerance check;
-//!   4. live mode: draw where you touch and print the mapped coordinates.
+//!   2. derive swap/invert/range from those taps instead of assuming the wiring, anchored
+//!      to the pixels the taps were aimed at;
+//!   3. ask for the same four corners again and print the pixel error — the tolerance check;
+//!   4. tap a grid of twelve buttons and report hits — the check that actually matters,
+//!      because twelve buttons is what the UI is: if a tap lands on the button the user
+//!      aimed at, the touch stack is finished. Freehand drawing is deliberately *not* a
+//!      pass criterion: a resistive panel is for tapping targets, not for penmanship.
 //!
 //! Everything is printed with a `P2` prefix so the numbers can be pasted into
 //! `docs/bringup-log.md` §3, which still owes a coordinate-transform row.
@@ -104,6 +107,55 @@ fn approx_distance(dx: i32, dy: i32) -> u32 {
     hi + (lo * 3) / 8
 }
 
+/// Twelve buttons, 3 x 4, the size the chat UI will actually use: 64 px is roughly a
+/// fingertip on a 2.8" panel, and 240x320 holds exactly twelve of them with margins.
+const BUTTON_COUNT: usize = 12;
+const BUTTON_COLS: u16 = 3;
+const BUTTON_W: u16 = 64;
+const BUTTON_H: u16 = 64;
+const BUTTON_GAP: u16 = 8;
+const BUTTON_MARGIN_X: u16 = 16;
+const BUTTON_MARGIN_Y: u16 = 20;
+
+const BUTTON_NAMES: [&str; BUTTON_COUNT] = [
+    "BUTTON 1",
+    "BUTTON 2",
+    "BUTTON 3",
+    "BUTTON 4",
+    "BUTTON 5",
+    "BUTTON 6",
+    "BUTTON 7",
+    "BUTTON 8",
+    "BUTTON 9",
+    "BUTTON 10",
+    "BUTTON 11",
+    "BUTTON 12",
+];
+
+/// Where button `index` is drawn. Kept as a function so the tap check and the drawing
+/// cannot disagree about the geometry.
+fn button_rect(index: usize) -> Rect {
+    let col = (index as u16) % BUTTON_COLS;
+    let row = (index as u16) / BUTTON_COLS;
+    Rect::new(
+        BUTTON_MARGIN_X + col * (BUTTON_W + BUTTON_GAP),
+        BUTTON_MARGIN_Y + row * (BUTTON_H + BUTTON_GAP),
+        BUTTON_W,
+        BUTTON_H,
+    )
+}
+
+/// Draw all twelve buttons, highlighting `highlight` in yellow.
+fn draw_button_grid(display: &mut Display<'_>, highlight: usize) {
+    display.fill_screen(BLACK);
+    display.draw_text(8, 4, "TAP THE YELLOW BUTTON", WHITE, BLACK);
+    for index in 0..BUTTON_COUNT {
+        let rect = button_rect(index);
+        let colour = if index == highlight { YELLOW } else { 0x2945 };
+        let _ = display.fill(rect, colour);
+    }
+}
+
 #[main]
 fn main() -> ! {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
@@ -176,13 +228,26 @@ fn main() -> ! {
         }
     };
 
-    let cal = Calibration::from_corners(tl, tr, bl, br);
+    let targets = [
+        (CORNERS[0].0, CORNERS[0].1),
+        (CORNERS[1].0, CORNERS[1].1),
+        (CORNERS[2].0, CORNERS[2].1),
+        (CORNERS[3].0, CORNERS[3].1),
+    ];
+    let cal = Calibration::from_targets(tl, tr, bl, br, targets);
+    // The anchors are in the line on purpose: a calibration that treats inset crosshairs
+    // as the panel edges is the one bug this phase produced, and the anchors make it
+    // visible in the log instead of as a mysterious 24 px offset.
     esp_println::println!(
-        "P2 calibration: x_min={} x_max={} y_min={} y_max={} swap={} invert_x={} invert_y={}",
+        "P2 calibration: x_min={} x_max={} y_min={} y_max={} x_at=({},{}) y_at=({},{}) swap={} invert_x={} invert_y={}",
         cal.x_min,
         cal.x_max,
         cal.y_min,
         cal.y_max,
+        cal.x_at_min,
+        cal.x_at_max,
+        cal.y_at_min,
+        cal.y_at_max,
         cal.swap,
         cal.invert_x,
         cal.invert_y
@@ -219,20 +284,63 @@ fn main() -> ! {
     }
     esp_println::println!("P2 tolerance: worst corner error {worst}px (accept if under 25)");
 
-    // --- 3. live dots ---------------------------------------------------------
+    // --- 3. button taps: does a tap land on the button that was aimed at? -----
     display.fill_screen(BLACK);
-    display.draw_text(20, 12, "DRAW WITH FINGER", YELLOW, BLACK);
-    esp_println::println!("P2 live: draw on the panel, coordinates are printed");
-    loop {
-        if let Some((x, y)) = touch.read_panel(&cal) {
-            let _ = display.fill(
-                Rect::new(x.saturating_sub(2), y.saturating_sub(2), 5, 5),
-                BLUE,
-            );
-            esp_println::println!("P2 live: ({x}, {y})");
-            hold(40);
-        } else {
-            hold(20);
+    display.draw_text(8, 4, "TAP THE YELLOW BUTTON", WHITE, BLACK);
+    esp_println::println!("P2 buttons: tap the yellow button each time it moves");
+
+    let mut hits = 0usize;
+    let mut worst = 0u32;
+    for (i, name) in BUTTON_NAMES.iter().enumerate() {
+        draw_button_grid(&mut display, i);
+        let Some(raw) = wait_for_tap(&mut touch, name) else {
+            esp_println::println!("P2 button {}/{}: no reading", i + 1, BUTTON_COUNT);
+            continue;
+        };
+        match cal.map(raw, PANEL_W, PANEL_H) {
+            Some((x, y)) => {
+                let target = button_rect(i);
+                let inside = x >= target.x
+                    && x < target.x + target.w
+                    && y >= target.y
+                    && y < target.y + target.h;
+                let cx = target.x + target.w / 2;
+                let cy = target.y + target.h / 2;
+                let err = approx_distance(x as i32 - cx as i32, y as i32 - cy as i32);
+                worst = worst.max(err);
+                if inside {
+                    hits += 1;
+                }
+                esp_println::println!(
+                    "P2 button {}/{}: got=({x},{y}) centre=({cx},{cy}) err={err}px hit={}",
+                    i + 1,
+                    BUTTON_COUNT,
+                    if inside { "yes" } else { "NO" }
+                );
+                let _ = display.fill(
+                    Rect::new(x.saturating_sub(2), y.saturating_sub(2), 5, 5),
+                    BLUE,
+                );
+                hold(300);
+            }
+            None => esp_println::println!("P2 button {}/{}: reading rejected", i + 1, BUTTON_COUNT),
         }
+    }
+    esp_println::println!(
+        "P2 buttons: {hits}/{BUTTON_COUNT} hit, worst offset from a button centre {worst}px (accept if all hit)"
+    );
+    display.fill_screen(BLACK);
+    if hits == BUTTON_COUNT {
+        display.draw_text(8, 4, "P2 PASS", GREEN, BLACK);
+        display.draw_text(8, 20, "TOUCH DONE", WHITE, BLACK);
+        esp_println::println!("P2 RESULT: OK - every button was hit");
+    } else {
+        display.draw_text(8, 4, "P2 PARTIAL", RED, BLACK);
+        esp_println::println!("P2 RESULT: {} button(s) missed", BUTTON_COUNT - hits);
+    }
+    esp_println::println!("P2 done - RESET to run again");
+
+    loop {
+        hold(1000);
     }
 }

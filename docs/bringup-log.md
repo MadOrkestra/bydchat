@@ -89,8 +89,10 @@ Discriminators, cheapest first:
 | Controller | **XPT2046** | SPI ADC answers with plausible values, and PENIRQ moves on touch |
 | Address / chip-select | **CS = GPIO33** (no address: it is not an I²C device) | probe step 6 drove it |
 | Bus + pins | **SPI3 (VSPI): SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36** — no reset line used | probe steps 6–8 |
-| Multi-touch | **no** — the XPT2046 scans one axis at a time; single point by design (chip property, not yet exercised) | datasheet behaviour, to be confirmed at P2 |
-| Coordinate transform | _to fill_ — the `p2` demo **registered all four corner taps** (owner, 2026-12-12), but the printed `x_min/x_max/y_min/y_max/swap/invert_x/invert_y` line has not been recorded yet, so no transform is written down here | corner pass works; values pending |
+| Multi-touch | **no** — the XPT2046 scans one axis at a time; single point by design (chip property, not likely to need a test) | datasheet behaviour |
+| Coordinate transform | **measured on board C, 2026-12-12.** Calibration taps (targets inset 24 px from each edge): TL raw (3527, 461), TR (585, 475), BL (3435, 3476), BR (557, 3484) → `x_min=585 x_max=3527 y_min=461 y_max=3476 swap=false invert_x=true invert_y=false`. Raw **x counts down to the right**; raw y counts down the screen. Second pass (same targets) reproduced the raw values within 10–90 counts. | `p2` calibration and tolerance passes, pasted by the owner |
+| Mapping convention | the four taps are **anchors, not panel edges**: a tap aimed at pixel 24 must map to 24, so the transform interpolates between `(x_min → x_at_min)` and `(x_max → x_at_max)`. Treating inset crosshairs as the edges compressed the mapping and produced a systematic ~24 px inward error at every corner (32 px worst) — a demo bug, not hardware. Fixed 2026-12-12; the measured taps now land within **7 px** (host test `board_c_measured_taps_land_within_ten_pixels`) | `crates/cyd-board/src/touch.rs`, same log |
+| Raw span | x 2942 counts across 192 px of travel ≈ 15.3 counts/px; y 3015 counts across 272 px ≈ 11.1 counts/px — so one count is well under a pixel and the panel is not the limiting factor, the fingertip is | derived from the corner taps above |
 | Raw sample quality | samples reach the rails (**x 0…2719, y 1342…4095** in the touch window), i.e. invalid readings are mixed in with real ones: the P2 driver must settle/discard (dummy clock, discard first conversion, median of N) | probe step 7, 2026-12-12 |
 
 ## 4. Pin map: candidates, then the confirmed table

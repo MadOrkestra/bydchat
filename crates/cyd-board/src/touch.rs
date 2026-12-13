@@ -69,27 +69,42 @@ pub fn median(samples: &[u16]) -> Option<u16> {
 
 /// Maps raw counts onto panel pixels. Built from four corner taps so the wiring is
 /// measured rather than guessed.
+///
+/// The reference points are the *pixel coordinates that were tapped* (`x_at_min` etc.),
+/// not the panel edges. That distinction is not pedantry: the acceptance demo aims at
+/// crosshairs inset from the edges, and treating those taps as the panel edges compresses
+/// the whole mapping by that inset — measured on board C on 2026-12-12 as a systematic
+/// 24 px inward error at every corner, i.e. the demo failing its own tolerance test while
+/// the touch controller was behaving perfectly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Calibration {
     pub x_min: u16,
     pub x_max: u16,
     pub y_min: u16,
     pub y_max: u16,
+    /// Panel x that the `x_min` / `x_max` taps were aimed at.
+    pub x_at_min: u16,
+    pub x_at_max: u16,
+    /// Panel y that the `y_min` / `y_max` taps were aimed at.
+    pub y_at_min: u16,
+    pub y_at_max: u16,
     /// Raw X actually runs along the panel's short edge (the XPT2046 reports the axes
     /// the other way round on some boards).
     pub swap: bool,
+    /// Raw counts *decrease* as the panel coordinate increases. Derived, and reported in
+    /// the log; the mapping itself uses the anchors above and needs no flags.
     pub invert_x: bool,
     pub invert_y: bool,
 }
 
 impl Calibration {
-    /// Derive a calibration from taps at the four corners, in order
-    /// top-left, top-right, bottom-left, bottom-right.
+    /// Derive a calibration from four taps, in order top-left, top-right, bottom-left,
+    /// bottom-right, and the panel coordinates those four targets were drawn at.
     ///
     /// Swap is decided by where the corners actually landed: across the top edge the raw
     /// value that changes most is the one that runs horizontally in raw space. If that is
     /// the "y" sample, the wiring is swapped.
-    pub fn from_corners(tl: Raw, tr: Raw, bl: Raw, _br: Raw) -> Self {
+    pub fn from_targets(tl: Raw, tr: Raw, bl: Raw, _br: Raw, targets: [(u16, u16); 4]) -> Self {
         let dx = tl.x.abs_diff(tr.x) as u32 + tl.x.abs_diff(bl.x) as u32;
         let dy = tl.y.abs_diff(tr.y) as u32 + tl.y.abs_diff(bl.y) as u32;
         let swap = dy > dx;
@@ -98,22 +113,30 @@ impl Calibration {
         let (left_h, right_h) = if swap { (tl.y, tr.y) } else { (tl.x, tr.x) };
         let (top_v, bottom_v) = if swap { (tl.x, bl.x) } else { (tl.y, bl.y) };
 
-        let invert_x = left_h > right_h;
-        let invert_y = top_v > bottom_v;
-
-        let xs = [left_h, right_h];
-        let ys = [top_v, bottom_v];
-        let (x_min, x_max) = (xs[0].min(xs[1]), xs[0].max(xs[1]));
-        let (y_min, y_max) = (ys[0].min(ys[1]), ys[0].max(ys[1]));
+        // Which corner's tap produced the raw extreme decides the pixel anchor.
+        let (x_at_min, x_at_max) = if left_h <= right_h {
+            (targets[0].0, targets[1].0)
+        } else {
+            (targets[1].0, targets[0].0)
+        };
+        let (y_at_min, y_at_max) = if top_v <= bottom_v {
+            (targets[0].1, targets[2].1)
+        } else {
+            (targets[2].1, targets[0].1)
+        };
 
         Self {
-            x_min,
-            x_max,
-            y_min,
-            y_max,
+            x_min: left_h.min(right_h),
+            x_max: left_h.max(right_h),
+            y_min: top_v.min(bottom_v),
+            y_max: top_v.max(bottom_v),
+            x_at_min,
+            x_at_max,
+            y_at_min,
+            y_at_max,
             swap,
-            invert_x,
-            invert_y,
+            invert_x: x_at_max < x_at_min,
+            invert_y: y_at_max < y_at_min,
         }
     }
 
@@ -128,33 +151,50 @@ impl Calibration {
         } else {
             (raw.x, raw.y)
         };
-        let (h_inv, v_inv) = (self.invert_x, self.invert_y);
 
-        let x = scale(h_raw, self.x_min, self.x_max, panel_w, h_inv)?;
-        let y = scale(v_raw, self.y_min, self.y_max, panel_h, v_inv)?;
+        let x = anchor(
+            h_raw,
+            self.x_min,
+            self.x_max,
+            self.x_at_min,
+            self.x_at_max,
+            panel_w,
+        )?;
+        let y = anchor(
+            v_raw,
+            self.y_min,
+            self.y_max,
+            self.y_at_min,
+            self.y_at_max,
+            panel_h,
+        )?;
         Some((x, y))
     }
 }
 
-fn scale(value: u16, min: u16, max: u16, extent: u16, invert: bool) -> Option<u16> {
+/// Linear map from the raw span `min..=max` onto the pixel span `at_min..=at_max`, then
+/// clamped to `0..extent`. Signed arithmetic so a decreasing axis needs no special case.
+fn anchor(value: u16, min: u16, max: u16, at_min: u16, at_max: u16, extent: u16) -> Option<u16> {
     if max <= min || extent == 0 {
         return None;
     }
     let value = value.clamp(min, max);
-    let span = (max - min) as u32;
-    let offset = (value - min) as u32;
-    let scaled = (offset * (extent as u32 - 1)) / span;
-    let scaled = scaled as u16;
-    Some(if invert {
-        (extent - 1).saturating_sub(scaled)
-    } else {
-        scaled
-    })
+    let raw_span = (max - min) as i32;
+    let raw_offset = (value - min) as i32;
+    let pixel_span = at_max as i32 - at_min as i32;
+    let pixel = at_min as i32 + (raw_offset * pixel_span) / raw_span;
+    Some(pixel.clamp(0, extent as i32 - 1) as u16)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Targets at the panel edges: what a calibration pass aimed at the corners would use.
+    const EDGE_TARGETS: [(u16, u16); 4] = [(0, 0), (239, 0), (0, 319), (239, 319)];
+
+    /// What the P2 demo actually draws: crosshairs inset so they are fully visible.
+    const INSET_TARGETS: [(u16, u16); 4] = [(24, 24), (216, 24), (24, 296), (216, 296)];
 
     #[test]
     fn rails_are_rejected() {
@@ -188,11 +228,12 @@ mod tests {
     /// Standard wiring: raw x grows to the right, raw y grows downwards.
     #[test]
     fn corners_unswapped_uninverted() {
-        let cal = Calibration::from_corners(
+        let cal = Calibration::from_targets(
             Raw::new(300, 400),
             Raw::new(3800, 420),
             Raw::new(320, 3700),
             Raw::new(3790, 3680),
+            EDGE_TARGETS,
         );
         assert!(!cal.swap, "x spans more across the top edge than y");
         assert!(!cal.invert_x);
@@ -204,11 +245,12 @@ mod tests {
     /// Swapped wiring: what the driver calls "y" is what runs across the screen.
     #[test]
     fn corners_swapped_are_detected() {
-        let cal = Calibration::from_corners(
+        let cal = Calibration::from_targets(
             Raw::new(400, 300),
             Raw::new(420, 3800),
             Raw::new(3700, 320),
             Raw::new(3680, 3790),
+            EDGE_TARGETS,
         );
         assert!(cal.swap);
         assert_eq!(cal.map(Raw::new(400, 300), 240, 320), Some((0, 0)));
@@ -218,11 +260,12 @@ mod tests {
     #[test]
     fn inverted_axes_are_detected_and_respected() {
         // x counts down to the right, y counts up downwards.
-        let cal = Calibration::from_corners(
+        let cal = Calibration::from_targets(
             Raw::new(3800, 3700),
             Raw::new(300, 3680),
             Raw::new(3780, 400),
             Raw::new(320, 420),
+            EDGE_TARGETS,
         );
         assert!(!cal.swap);
         assert!(cal.invert_x);
@@ -234,11 +277,12 @@ mod tests {
 
     #[test]
     fn raw_outside_the_calibrated_span_is_clamped_not_wrapped() {
-        let cal = Calibration::from_corners(
+        let cal = Calibration::from_targets(
             Raw::new(1000, 1000),
             Raw::new(3000, 1000),
             Raw::new(1000, 3000),
             Raw::new(3000, 3000),
+            EDGE_TARGETS,
         );
         // Below min and above max both clamp into the panel.
         assert_eq!(cal.map(Raw::new(500, 500), 240, 320), Some((0, 0)));
@@ -247,23 +291,73 @@ mod tests {
 
     #[test]
     fn rail_readings_map_to_nothing() {
-        let cal = Calibration::from_corners(
+        let cal = Calibration::from_targets(
             Raw::new(1000, 1000),
             Raw::new(3000, 1000),
             Raw::new(1000, 3000),
             Raw::new(3000, 3000),
+            EDGE_TARGETS,
         );
         assert_eq!(cal.map(Raw::new(0, 2000), 240, 320), None);
         assert_eq!(cal.map(Raw::new(2000, 0x0FFF), 240, 320), None);
     }
 
+    /// Board C, 2026-12-12: the real four corner taps, then the second pass aimed at the
+    /// same inset targets. Before anchoring the mapping to the tapped pixels this pass read
+    /// 32 px at worst (every corner ~24 px inward, exactly the inset); with the fix it
+    /// reads under 10 px. These exact numbers are in `docs/bringup-log.md` §3.
+    #[test]
+    fn board_c_measured_taps_land_within_ten_pixels() {
+        let cal = Calibration::from_targets(
+            Raw::new(3527, 461),
+            Raw::new(585, 475),
+            Raw::new(3435, 3476),
+            Raw::new(557, 3484),
+            INSET_TARGETS,
+        );
+        assert!(!cal.swap, "raw x spans the long way across the top edge");
+        assert!(cal.invert_x, "raw x counts down to the right on this panel");
+        assert!(!cal.invert_y);
+        assert_eq!((cal.x_min, cal.x_max), (585, 3527));
+        assert_eq!((cal.y_min, cal.y_max), (461, 3476));
+        assert_eq!((cal.x_at_min, cal.x_at_max), (216, 24));
+        assert_eq!((cal.y_at_min, cal.y_at_max), (24, 296));
+
+        // The four taps from the tolerance pass, in corner order.
+        let taps = [
+            (Raw::new(3519, 460), (24u16, 24u16)),
+            (Raw::new(606, 469), (216, 24)),
+            (Raw::new(3419, 3459), (24, 296)),
+            (Raw::new(585, 3459), (216, 296)),
+        ];
+        for (raw, target) in taps {
+            let (x, y) = cal.map(raw, 240, 320).expect("mapped");
+            let dx = x as i32 - target.0 as i32;
+            let dy = y as i32 - target.1 as i32;
+            let err_sq = dx * dx + dy * dy;
+            assert!(
+                err_sq <= 10 * 10,
+                "tap at {raw:?} mapped to ({x},{y}), target {target:?}, dx={dx} dy={dy}"
+            );
+        }
+
+        // And the mapping must still cover the whole panel: a tap past the calibrated
+        // extremes is clamped to the edge, not compressed towards the inset targets.
+        assert_eq!(cal.map(Raw::new(3527, 461), 240, 320), Some((24, 24)));
+        // Past the calibrated extremes (but still plausible values, not rails): clamp to
+        // the anchor pixels rather than running off the panel or wrapping.
+        assert_eq!(cal.map(Raw::new(4000, 4000), 240, 320), Some((24, 296)));
+        assert_eq!(cal.map(Raw::new(41, 41), 240, 320), Some((216, 24)));
+    }
+
     #[test]
     fn degenerate_calibration_maps_to_nothing() {
-        let cal = Calibration::from_corners(
+        let cal = Calibration::from_targets(
             Raw::new(2000, 2000),
             Raw::new(2000, 2000),
             Raw::new(2000, 2000),
             Raw::new(2000, 2000),
+            EDGE_TARGETS,
         );
         assert_eq!(cal.map(Raw::new(2000, 2000), 240, 320), None);
     }

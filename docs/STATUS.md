@@ -53,9 +53,17 @@ target**, A and B are interop peers. Plan of record:
 - **P1**: six colour bars in the right order, font readable → RGB order and MADCTL 0x48
   correct; `Config::inverted = false` (INVOFF) is the right default; the panel honours
   INVON when asked. Panel *model* still unidentified (no ID register read) and not needed.
-- **P2 (half)**: all four corner taps registered and the live dots tracked the finger, so
-  the driver, rail filter and tap detection work. The *numbers* (calibration endpoints,
-  tolerance, worst-corner error) were never captured — see §5 item 1.
+- **P2 (essentially done)**: corner calibration and tolerance passes ran on board C
+  2026-12-12 and the numbers are recorded in `bringup-log.md` §3 (x 585…3527 counting
+  *down* to the right, y 461…3476, no swap). The first tolerance pass read 32 px worst;
+  the cause was a demo bug — inset crosshairs treated as panel edges — not hardware. With
+  the mapping anchored to the tapped pixels the same taps land within 7 px, which the host
+  test `board_c_measured_taps_land_within_ten_pixels` now pins down.
+- **Touch quality is not the risk it looks like.** 15.3 counts/px horizontally and
+  11.1 vertically means the controller resolves ~1/15 of a pixel, so the fingertip is the
+  only error source; 64 px buttons are comfortable. Freehand drawing was dropped from the
+  acceptance demo on purpose: it measured penmanship, not tap accuracy. `p2` now ends with
+  a 3×4 grid of 64 px buttons and reports hits.
 - The display backlight goes on and off correctly (owner-confirmed).
 
 **Verified in the sandbox (no board):**
@@ -100,10 +108,12 @@ target**, A and B are interop peers. Plan of record:
 
 ## 5. Immediate next actions
 
-1. **Finish P2's numbers (needs the owner + board C).** Flash `p2` and paste the
-   `P2 calibration: …`, `P2 check …` and `P2 tolerance: …` lines; they fill
-   `docs/bringup-log.md` §3 and let a real default calibration be hard-coded instead of
-   measured on every boot.
+1. **Re-run P2 once with the fixed mapping (needs the owner + board C).** The numbers are
+   already recorded, but they were taken with the inset-anchoring bug, so one more pass
+   confirms the fix on hardware. Flash `p2`, tap the four corners twice as before, then tap
+   the twelve 64 px buttons; paste the `P2 calibration:` line (it now prints the anchors),
+   the four `P2 check …` lines, `P2 tolerance: …` and `P2 buttons: …`. The open question is
+   not the maths — it is whether a fingertip reliably hits a 64 px target on this panel.
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh
