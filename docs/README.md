@@ -15,6 +15,7 @@ their own dates.
 | File | What it answers |
 |---|---|
 | [`STATUS.md`](STATUS.md) | **Start here.** The handoff: what exists, what is proven on hardware versus assumed, the open decisions, and the next actions. Rewritten at the end of each session. |
+| [`HANDOFF.md`](HANDOFF.md) | The P5 private-messaging handoff (2026-12-13): what works on hardware, the still-open offline-queue bug and its evidence, and the next steps to try. |
 | [`bringup-log.md`](bringup-log.md) | The board: identity and MACs, verified pin map (§4b), display and touch measurements (§2, §3), the phase sequence log (§6). **The only authority for pin numbers.** |
 | [`research/01-hardware-esp32s3-cyd-touch.md`](research/01-hardware-esp32s3-cyd-touch.md) | What "CYD" really is, which boards are ESP32-S3, pin maps for the S3 touch boards, PSRAM/strapping-pin traps, which board to buy — written against the S3, so read it through `08` |
 | [`research/02-rust-on-esp32s3.md`](research/02-rust-on-esp32s3.md) | Rust on the S3: `esp-hal`/`esp-radio` vs `esp-idf-*`, BLE dual role via `trouble-host`, display/touch crates, GUI options, crypto, measured budgets |
