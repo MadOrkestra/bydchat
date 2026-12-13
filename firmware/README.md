@@ -281,15 +281,22 @@ What to read in the log (every line starts with `P5 `):
 | `peer: … new=yes` | an announce verified and entered the peer table |
 | `pm: from=… kind=0x01 len=… text="…"` | a decrypted private message, body as text (`kind` 0x01 only; every other inner type is logged by kind and length) |
 | `public: from=… ts=… text="…"` | a public message for us, read out of the frame the mesh left in the buffer |
+| `clock: adopted the peer's time, offset … ms` | the peer stamped a frame, so our frames are now stamped in the peer's window instead of with our uptime (research/03 §7 point 9 drops anything more than ±120 s off) |
 | `frame: ignored …` / `unusable: …` | the node dropped something; `unusable` also covers the known gap below |
 | `relay: no central/peripheral link …` | the mesh wanted a forward and there is no second link (always true with one phone) |
 | `status t=…s …` | every 10 s: links, per-role MTU, transport counters and the node's `frames`/`verified`/`bad_signatures`/`unverified` |
 
+The **clock** is learnt, not assumed: this board has no RTC, and a stock peer drops frame
+timestamps more than ±120 s from its own time, so `bitchat_node::Clock` adopts
+`peer_ms − boot_ms` from the first frame the phone stamps and shifts everything we send into
+that window (`status t=… clock=synced(offset=…)`). Until the first inbound frame it reports
+`clock=unsynced(...)` and our stamps are uptime, which the peer will likely reject — that is
+why the line exists rather than a silent guess.
+
 Known gaps, stated rather than worked around: a **reassembled** fragment set arrives as
 `Event::Unusable`, so a peer that fragments its announce is understood and then dropped (that
-is `bitchat-node`'s layer, `docs/STATUS.md` §5); the two identity secrets are compiled-in
-constants (NVS is the next step); and the announce timestamp is boot-relative milliseconds,
-which a stock peer's ±120 s freshness window may reject. Two links are still untestable here.
+is `bitchat-node`'s layer, `docs/STATUS.md` §5); and the two identity secrets are compiled-in
+constants (NVS is the next step). Two links are still untestable here.
 
 ## Build, flash, monitor
 

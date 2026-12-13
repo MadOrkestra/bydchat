@@ -74,7 +74,7 @@
 #![no_std]
 #![no_main]
 
-use bitchat_node::{Event, Identity, Node};
+use bitchat_node::{Clock, Event, Identity, Node};
 use bitchat_proto::{fragment, frame, inner, private_message, signing};
 use bt_hci::param::FilterDuplicates;
 use embassy_executor::Spawner;
@@ -600,6 +600,65 @@ const fn yes_no(value: bool) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// The clock. This board has no RTC, so every frame we send would carry our uptime as
+// "milliseconds since the epoch" and a stock peer drops stamps more than 120 s from its own
+// time (research/03 §7 point 9). Any received frame carries the sender's stamp, so the first
+// announce the phone sends is enough to place ours inside that window; `bitchat_node::Clock`
+// holds the offset and its module docs carry the argument.
+//
+// It sits next to the node because both roles need it and it must not be per-link: the phone
+// appears as one peer whichever role connected, so it has to carry one offset.
+// ---------------------------------------------------------------------------
+
+static CLOCK: NonReentrantMutex<Clock> = NonReentrantMutex::new(Clock::new());
+
+/// Boot-relative milliseconds, the only time this board can measure on its own.
+fn boot_ms() -> u64 {
+    Instant::now().as_millis()
+}
+
+/// Learn the peer's notion of now from a stamp on an inbound frame.
+///
+/// Called before the node sees the frame: the offset is only needed for frames *we* send, and
+/// taking it first means an announce built in the same wake-up is already right. A stamp of 0
+/// is not a time (an encrypted private frame carries none in this port), so it is ignored
+/// rather than adopted as 1970.
+fn clock_observe(peer_ms: u64) {
+    if peer_ms == 0 {
+        return;
+    }
+    let changed = CLOCK.with(|clock| clock.observe(peer_ms, boot_ms()));
+    if changed {
+        let offset = CLOCK.with(|clock| clock.offset_ms()).unwrap_or(0);
+        p5!(
+            "clock: adopted the peer's time, offset {} ms from our uptime (frames we send are now stamped {:?})",
+            offset,
+            CLOCK.with(|clock| clock.synced())
+        );
+    }
+}
+
+/// Our best estimate of the peer's clock, for the frames we originate.
+fn wall_ms() -> u64 {
+    CLOCK.with(|clock| clock.now_ms(boot_ms()))
+}
+
+/// `synced` or `unsynced`, for the status line: whether our timestamps are inside a peer's
+/// window is a fact worth one word, because everything the phone accepts depends on it.
+fn clock_state() -> &'static str {
+    if CLOCK.with(|clock| clock.synced()) {
+        "synced"
+    } else {
+        "unsynced"
+    }
+}
+
+/// The adopted offset, or 0 while unsynced (printed next to [`clock_state`]).
+fn clock_offset_ms() -> i64 {
+    CLOCK.with(|clock| clock.offset_ms()).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
 // The node's side of the transport: one frame in, one [`Action`] out.
 // ---------------------------------------------------------------------------
 
@@ -628,6 +687,16 @@ fn node_on_frame(frame: &mut [u8], out: &mut [u8], role: LinkRole) -> Action {
     let mut ephemeral = [0u8; 32];
     Rng::new().read(&mut ephemeral);
     let now_ms = Instant::now().as_millis();
+
+    // Learn the peer's clock from its stamp before the node reads the frame, so anything we
+    // send in this wake-up (a handshake reply, our next announce) is already stamped in its
+    // window. `frame::decode` is a header parse with no allocation; the node decodes again
+    // because it owns the policy, and this copy is only for the timestamp.
+    if let Ok(header) = frame::decode(frame)
+        && header.sender != node(|n| n.peer_id()).unwrap_or([0u8; 8])
+    {
+        clock_observe(header.timestamp);
+    }
 
     let event = match node(|n| n.on_frame(frame, now_ms, ephemeral, out)) {
         Some(event) => event,
@@ -1964,7 +2033,10 @@ fn log_central_event(event: ConnectionEvent) {
 /// turns a failure into "no announce", which the log then says out loud.
 fn announce_frame(out: &mut [u8]) -> Option<usize> {
     let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
-    let now_ms = Instant::now().as_millis();
+    // The peer's time, not our uptime: `research/03` §7 point 9 has a stock peer drop stamps
+    // more than 120 s from its own clock, so an uptime-stamped announce is invisible to the
+    // brand-new peer that has not stamped a frame for us yet — and once it has, this is right.
+    let now_ms = wall_ms();
     match node(|n| n.announce(now_ms, &mut preimage, out)) {
         Some(Ok(len)) => Some(len),
         Some(Err(e)) => {
@@ -2047,8 +2119,10 @@ async fn status_loop() {
                 None => (0, 0, 0, 0, 0),
             };
         p5!(
-            "status t={}s links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} linked_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
+            "status t={}s clock={}(offset={}ms) links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} linked_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
             start.elapsed().as_secs(),
+            clock_state(),
+            clock_offset_ms(),
             s.links,
             s.peak_links,
             if s.central_up { "up" } else { "down" },

@@ -35,10 +35,12 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod clock;
 pub mod identity;
 pub mod node;
 pub mod session;
 
+pub use clock::Clock;
 pub use identity::{Identity, MAX_NICKNAME, Nickname};
 pub use node::{Event, MAX_SESSIONS, Node};
 pub use session::{Error, Session};

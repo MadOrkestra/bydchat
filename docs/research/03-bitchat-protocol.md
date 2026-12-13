@@ -471,14 +471,22 @@ a codec change without that gate not-done [S73]. The same vector subset is repla
     before believing it (§6); an unverified announce is an identity claim, not an identity.
 12. Accept the prerelease inner type `0x09` as a private file and never originate it (§4).
 
-Point 6 is half met as of 2026-12-13: `crates/bitchat-proto` builds the signing preimage
-(`signing.rs`, vectors included) **and** signs and verifies it (`ed25519.rs`, `ed25519-dalek 3.0`,
-`no_std`, no alloc, seed injected from NVS), so the primitive is done and host-verified against a
-signature produced by OpenSSL. What is missing is the wiring: `bitchat-mesh::node::build_announce`
-still emits `flags = 0` and `crates/bitchat-mesh` does not call the verifier, so the frames this
-firmware sends are unsigned and an incoming signature is unverified. That is a gap in the node
-layer, not in the protocol or the crypto — and until it closes, a stock peer may drop our public
-messages.
+Point 6 is **met** as of 2026-12-13, in two layers. `crates/bitchat-proto` builds the signing
+preimage (`signing.rs`, two accepted preimages including the wire-padded iOS one) **and** signs and
+verifies it (`ed25519.rs`, `ed25519-dalek 3.0`, `no_std`, no alloc, seed injected by the caller);
+`crates/bitchat-mesh` wires it in — `build_announce`/`build_message` sign, an announce is verified
+against the key TLV it carries, every other type against the peer table's key, a forgery is dropped
+**and not relayed**, and an unsigned frame is tolerated but counted (`Stats{bad_signatures,
+unverifiable}`). Both layers are host-tested. What is still missing is that the *transport* feeds
+the seed from flash: `bitchat-node` takes it as a constructor argument and `firmware/src/bin/p5.rs`
+passes a compiled-in constant until `crates/cyd-board/src/store.rs` is given an `esp-storage`
+`impl` (`docs/STATUS.md` §4 decision 2).
+
+Point 9 has a consequence this port had to answer as of 2026-12-13: the frame timestamp is a
+correctness requirement, and the board has no RTC. `bitchat_node::Clock` learns `peer_ms −
+boot_ms` from the stamps on received frames (one announce is enough) and shifts ours into the
+peer's ±120 s window; unsynced it reports so instead of pretending. The argument and its tests are
+in `crates/bitchat-node/src/clock.rs`.
 
 ---
 
