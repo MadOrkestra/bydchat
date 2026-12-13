@@ -36,7 +36,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `crates/cyd-board` | board support: confirmed pin map, `geom` (host-tested), `font` (5×7, const-fn compiled), `display` (chunked, no framebuffer — 153.6 KB does not fit), `touch` (host-tested rail filter, median, calibration), `xpt2046` (hardware feature) |
 | `crates/bitchat-noise` | `#![no_std]`, `forbid(unsafe_code)`, no allocator: Noise `XX_25519_ChaChaPoly_SHA256` per spec §5.2/§5.3 — symmetric state, handshake with prologue and transactional rollback, `Split()` transport with per-direction nonces and AD, typed errors only. 17 host tests, including upstream's own `NoiseTestVectors.json` cases (cacophony and snow transcripts) reproduced byte for byte and handshake lengths 32/96/64. Ephemeral keys are injected, not generated: the TRNG is the caller's job |
 | `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 4 KB ceiling), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). 29 host tests; the golden fragment split reassembles byte-identically and a fragmented announce takes the same path as a whole one |
-| `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing`, `selftest`. 70 host tests including the upstream conformance gate; see its README |
+| `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing` (the preimage), `ed25519` (sign and verify, two dependencies: `sha2`, `ed25519-dalek`), `selftest`. 80 host tests including the upstream conformance gate; see its README |
 | `firmware/src/main.rs` | P0 skeleton: boot banner + 500 ms tick, GPIO4 heartbeat |
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
 | `firmware/src/bin/p1.rs` | P1 acceptance: fills, six colour bars, border, text, counter |
@@ -161,7 +161,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    ./dev.sh monitor
    ```
 
-   Expected: ten `P4 PASS` lines, then `P4 summary: 10/10 passed` and
+   Expected: eleven `P4 PASS` lines, then `P4 summary: 11/11 passed` and
    `P4 RESULT: OK`. Anything else names the case and the first differing byte.
 3. **Wire the three stacks together**, which needs no hardware: `bitchat-node` does not yet
    exist as such — `bitchat-mesh::Node::on_frame` handles plaintext frames, while the Noise

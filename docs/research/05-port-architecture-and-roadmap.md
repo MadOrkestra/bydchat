@@ -89,7 +89,7 @@ Decisions that follow, all testable against golden vectors:
    `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` so the gate runs
    offline and cannot drift, must decode and re-encode byte-identically before any
    device work counts as done. It does: `cargo test -p bitchat-proto --features
-   selftest` is 70 host tests including the gate, and the same vectors are replayed on
+   selftest` is 81 host tests including the gate, and the same vectors are replayed on
    the board by `firmware/src/bin/p4.rs` (2026-12-13).
 
 Where the C firmware remains the better reference: GATT discover/subscribe order,
@@ -222,7 +222,7 @@ unless it says host-only.
 | **P1 — Display** | `cyd-board` with the confirmed pin map; solid colour fills, text, a 5×7 font | colours correct (no BGR swap), full-screen fill, clean text at the clock used | **done** — six bars in the right order, font readable, 10 MHz |
 | **P2 — Touch** | XPT2046 driver (resistive, own SPI bus), rail filter + median, calibration derived from four corner taps | tap coordinates map to drawn buttons within tolerance; multi-touch ignored cleanly | **done** — 12/12 buttons, worst offset 13 px on 64 px targets |
 | **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID, both roles live at once | the bitchat app on a phone sees the service and connects; the negotiated ATT MTU is logged | **run once on the board (2026-12-13)** — app connected as peripheral, ATT MTU 251, real packets received (`docs/bringup-log.md` §6b); two links at once is untestable with one peer |
-| **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; a fuzz target runs on host | **done except the compressed-payload decision** — 70 host tests, gate green; no fuzz target yet |
+| **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments, Ed25519 sign/verify; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; a fuzz target runs on host | **done except the compressed-payload decision** — 80 host tests, gate green; no fuzz target yet |
 | **P5 — Identity & Noise** | `bitchat-noise` (XX + transport), X25519 static key in NVS, **Ed25519 signing** (not started), announce build/parse, Noise XX as initiator and responder | handshake completes against the stock app on the phone | **crate written, not wired** — 17 host tests reproduce upstream's `NoiseTestVectors.json` byte for byte |
 | **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM | a stock iPhone running bitchat sees us in the peer list and messages round-trip with it. Relay across three nodes is out of reach: one board, one phone | not started (`bitchat-mesh` holds the host-tested policy half) |
 | **P7 — UI** | screens: peer list, chat, compose, settings (nick, stealth, TTL), dissector view | usable with touch only, no serial console required | not started |

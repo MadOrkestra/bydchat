@@ -222,7 +222,7 @@ behind its `selftest` feature, and `crates/bitchat-proto/tests/selftest.rs` runs
 same function on the host. So a typo in a vector constant fails `./dev.sh test` rather
 than only failing when somebody next attaches a board.
 
-Expected output — ten cases, then a verdict:
+Expected output — eleven cases, then a verdict:
 
 ```
 P4 PASS frame_v1_public_round_trip
@@ -235,7 +235,7 @@ P4 PASS peer_state_round_trip
 P4 PASS inner_envelope_and_alias
 P4 PASS capabilities_minimal_le
 P4 PASS signing_preimage_foreign_frame
-P4 summary: 10/10 passed
+P4 summary: 11/11 passed
 P4 RESULT: OK - board codec matches upstream vectors
 ```
 

@@ -430,7 +430,7 @@ the 24→~18 type consolidation (announce moved 0x05 → 0x01) and the June 2026
 change, whose PR states old and new peers will *reject each other's* DMs and requires a coordinated
 release [S45]. The nearest thing to a conformance suite is the golden vector file, checked by both iOS
 and Android tests [S11]. This repository now runs that file as a gate rather than as reading material:
-`cargo test -p bitchat-proto --features selftest` executes 70 host tests (count from a run on
+`cargo test -p bitchat-proto --features selftest` executes 81 host tests (count from a run on
 2026-12-13), of which the vector cases must decode, agree with their stated fields **and** re-encode
 byte-identically — every to-the-byte claim in §3 and §4 above is one of them, and `AGENTS.md` §4 makes
 a codec change without that gate not-done [S73]. The same vector subset is replayed on the board by
@@ -471,11 +471,14 @@ a codec change without that gate not-done [S73]. The same vector subset is repla
     before believing it (§6); an unverified announce is an identity claim, not an identity.
 12. Accept the prerelease inner type `0x09` as a private file and never originate it (§4).
 
-Point 6 is the one this port cannot yet claim: `crates/bitchat-proto` builds the signing preimage
-(`signing.rs`, vectors included) but **no Ed25519 signer or verifier is a dependency yet**, so frames
-this firmware emits are unsigned (`crates/bitchat-mesh/src/node.rs` says so in the `build_announce`
-comment). That is a gap in the code, not in the protocol: a stock peer may drop our unsigned public
-messages, and we cannot verify theirs.
+Point 6 is half met as of 2026-12-13: `crates/bitchat-proto` builds the signing preimage
+(`signing.rs`, vectors included) **and** signs and verifies it (`ed25519.rs`, `ed25519-dalek 3.0`,
+`no_std`, no alloc, seed injected from NVS), so the primitive is done and host-verified against a
+signature produced by OpenSSL. What is missing is the wiring: `bitchat-mesh::node::build_announce`
+still emits `flags = 0` and `crates/bitchat-mesh` does not call the verifier, so the frames this
+firmware sends are unsigned and an incoming signature is unverified. That is a gap in the node
+layer, not in the protocol or the crypto — and until it closes, a stock peer may drop our public
+messages.
 
 ---
 

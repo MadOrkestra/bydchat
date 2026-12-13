@@ -12,10 +12,25 @@ description = "bitchat wire format: frame header, padding, TLVs. no_std, host-te
 selftest = []
 
 [dependencies]
-# One dependency, and only because peer IDs are defined as SHA-256 of a public key: the
+# Peer IDs are defined as SHA-256 of a Noise public key, so this is not optional: the
 # vector cannot be satisfied without it. `default-features = false` keeps it `no_std` and
 # drops the `asm`/SIMD paths, which never matter for 32-byte inputs on an ESP32.
 sha2 = { version = "0.11", default-features = false }
+
+# Ed25519: every announce, public message and leave carries a 64-byte signature over the
+# preimage in `signing`, and a peer that verifies will drop unsigned frames.
+#   default-features = false  → no `std`, no `alloc`, no RNG (`rand_core` off): signing is
+#                               deterministic, so a 32-byte seed is all we need.
+#   fast                      → precomputed basepoint tables; code size, and it is the
+#                               difference between ~200 µs and ~3 ms per verification on
+#                               this chip. Worth checking against the flash budget.
+#   zeroize                  → the secret scalar is wiped when the key is dropped.
+#   signature                → the `Signer` trait impl; without it dalek exposes no signer.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+    "fast",
+    "zeroize",
+    "signature",
+] }
 
 [dev-dependencies]
 # Host tests only. The conformance gate needs to read upstream's golden vectors; nothing

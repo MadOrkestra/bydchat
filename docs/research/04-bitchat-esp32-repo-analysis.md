@@ -241,7 +241,7 @@ Where this port got to (2026-12-13, read from the manifests and sources): the No
 `XX_25519_ChaChaPoly_SHA256` on `x25519-dalek` / `chacha20poly1305` / `sha2`, reproducing upstream's
 transcripts byte for byte. The signing part is **half done**: `crates/bitchat-proto/src/signing.rs`
 builds the exact preimage upstream signs (including the legacy wire-padded form a verifier must also
-accept), but no Ed25519 crate is a dependency yet, so nothing is signed or verified — `crates/bitchat-mesh`
+accept) — and `bitchat-proto::ed25519` now signs and verifies with `ed25519-dalek 3.0`, though nothing calls it yet; `crates/bitchat-mesh`
 notes it in `build_announce` and frames leave with `flags = 0`. Prekey bundles are not started. That is
 the largest remaining correctness gap in the port, and it is a code gap, not a decision anyone
 recorded: nothing in `docs/STATUS.md` §4 lists it.

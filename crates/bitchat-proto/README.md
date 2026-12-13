@@ -19,13 +19,14 @@ upstream's golden vectors — see `tests/conformance.rs`.
 | `file` | `0x01` name / `0x02` size (u32 BE) / `0x03` mime (2-byte lengths) plus `0x04` content with a **4-byte** length, legacy 2-byte content length and 8-byte size accepted, repeated content TLVs concatenated via `chunks()` |
 | `peer_state` | `version(1)` + capabilities + 32-byte signing key, with duplicate, length and non-canonical-capabilities rejection |
 | `signing` | the Ed25519 preimage: TTL zeroed, signature and RSR flag removed, payload exactly as received, padded to the *signing* bucket — plus the legacy wire-padded form a verifier must also accept |
-| `selftest` | ten vector cases in one function, behind the `selftest` feature, run by `firmware/src/bin/p4.rs` on the board and by `tests/selftest.rs` on the host |
+| `ed25519` | the signature itself: `KeyPair` from a 32-byte seed, `PublicKey` verify (strict), `sign_frame` over the preimage, and `with_signature` to get the frame that goes on the wire. Two preimages are accepted on verify — the signing-bucket form and the wire-padded one iOS 2.0.0/2.1.0 produced |
+| `selftest` | eleven cases in one function, behind the `selftest` feature, run by `firmware/src/bin/p4.rs` on the board and by `tests/selftest.rs` on the host |
 
 Conformance gate — `cargo +stable test -p bitchat-proto --target <host> --features selftest`,
-which is what `./dev.sh test` and CI run. **70 host tests** as of 2026-12-13, summed from the
-`test result:` lines: 55 unit tests in `src/`, 14 in `tests/conformance.rs`, 1 in
-`tests/selftest.rs` (without `--features selftest` the last one does not exist, so a bare run
-reports 69). What they gate:
+which is what `./dev.sh test` and CI run. **81 host tests** as of 2026-12-13, summed from the
+`test result:` lines: 66 unit tests in `src/` (11 of them Ed25519), 14 in `tests/conformance.rs`,
+1 in `tests/selftest.rs` (without `--features selftest` the last one does not exist, so a bare run
+reports 80). What they gate:
 
 - all three frames in `binaryProtocol.frames` decode, agree with their stated fields, and
   re-encode byte-identically — v1 public message, v1 directed+signed, and v2
@@ -88,10 +89,15 @@ parser on the target (`serde_json` is a dev-dependency only).
 2. `requestSync` / courier / board payloads, if the roadmap needs them before the UI
    (`docs/research/05` §3 defers most of these deliberately).
 
-Done since this section was written: the on-device codec self-test.
-`firmware/src/bin/p4.rs` replays `selftest::run` over UART0, so the same bytes are checked
-on the ESP32 as on the host — written and host-green, not yet run on a board
-(`firmware/README.md`, `docs/STATUS.md` §3).
+3. **Wiring the signature into the node.** `ed25519.rs` signs and verifies, but nothing in
+   `crates/bitchat-mesh` calls it yet: `node::build_announce` still emits `flags = 0`, and an
+   incoming signature is not checked. That is the next code step, not another codec
+   question.
+
+Done since this section was written: the on-device codec self-test
+(`firmware/src/bin/p4.rs` replays `selftest::run` over UART0, so the same bytes are checked
+on the ESP32 as on the host) and Ed25519 itself, verified against a signature produced by
+OpenSSL rather than by this crate.
 
 ## Vector provenance
 

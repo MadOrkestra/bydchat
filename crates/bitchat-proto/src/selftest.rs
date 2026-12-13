@@ -74,6 +74,16 @@ d65b3870036c0926dfff3997079771e260c59e7bdca6";
 const FRAGMENT_ID: &str = "0102030405060708";
 const FRAGMENT_FIRST_HEADER: &str = "01020304050607080000000302";
 
+/// RFC 8032 §7.1 TEST 1 seed, its public key, and a 64-byte signature over
+/// [`ED25519_MESSAGE`] produced by **OpenSSL 3.5.10** (an implementation other than the
+/// one under test). The board run of this case is the only proof that the curve arithmetic
+/// works on Xtensa at all.
+const ED25519_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const ED25519_PUBLIC: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+const ED25519_MESSAGE: &[u8] = b"bitchat-cyd ed25519 vector";
+const ED25519_SIGNATURE: &str = "4547e46a44cc84963957b03d41274013e20057ff1500252675a54b86edb87a79\
+519dd1a750b35bacd61a0930d18c038c82cf2c95e8b5fbfc8f97639dd7aa0b0d";
+
 /// `privateMessagePacket.encodedHex` — message ID plus `"hello from bitchat"`.
 const PRIVATE_MESSAGE: &str =
     "000c6d73672d7665632d30303031011268656c6c6f2066726f6d2062697463686174";
@@ -162,6 +172,10 @@ pub const CASES: &[Case] = &[
     Case {
         name: "signing_preimage_foreign_frame",
         check: signing_preimage_foreign_frame,
+    },
+    Case {
+        name: "ed25519_sign_and_verify",
+        check: ed25519_sign_and_verify,
     },
 ];
 
@@ -504,4 +518,91 @@ fn signing_preimage_foreign_frame() -> Result<(), Failure> {
     let written =
         crate::signing::preimage(&frame, &mut out).map_err(|_| Failure::new(0, 0xF7, 0))?;
     same(&out[..written], &want[..want_len])
+}
+
+/// Ed25519 on the target: the RFC seed must produce the published public key, the
+/// deterministic signature must match an OpenSSL-produced one, and a frame signed here must
+/// verify after a round trip through the wire encoder.
+///
+/// Everything is computed on the board, so a wrong `u64`/`usize` width or a broken
+/// endianness assumption in the curve code shows up here and nowhere else.
+fn ed25519_sign_and_verify() -> Result<(), Failure> {
+    use crate::ed25519::{KeyPair, with_signature};
+    use crate::frame::{self, Frame};
+    use crate::signing;
+
+    let fail = |offset: usize| Failure::new(offset, 0xEE, 0x00);
+
+    let seed = key32(ED25519_SEED).ok_or_else(|| fail(0))?;
+    let keys = KeyPair::from_seed(&seed);
+
+    let public = keys.public_key().as_bytes();
+    same(&public, &key32(ED25519_PUBLIC).ok_or_else(|| fail(1))?)?;
+
+    let mut signature = [0u8; 64];
+    let n = hex_decode(ED25519_SIGNATURE, &mut signature).ok_or_else(|| fail(2))?;
+    if n != 64 {
+        return Err(fail(3));
+    }
+
+    // Deterministic signing: the same bytes OpenSSL produced.
+    same(&keys.sign(ED25519_MESSAGE), &signature)?;
+
+    // Verification of the foreign signature.
+    keys.public_key()
+        .verify(ED25519_MESSAGE, &signature)
+        .map_err(|_| fail(4))?;
+
+    // A tampered message must not verify.
+    if keys
+        .public_key()
+        .verify(b"bitchat-cyd ed25519 vectoR", &signature)
+        .is_ok()
+    {
+        return Err(fail(5));
+    }
+
+    // Frame level: sign the preimage, encode, decode, verify.
+    let sender = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let payload = [0xABu8; 40];
+    let unsigned = Frame {
+        version: 1,
+        kind: 0x02,
+        ttl: 5,
+        timestamp: 1_764_460_800_000,
+        flags: 0,
+        sender: &sender,
+        recipient: None,
+        route: None,
+        payload: &payload,
+        signature: None,
+        consumed: 0,
+    };
+
+    let mut scratch = [0u8; signing::MAX_PREIMAGE_LEN];
+    let frame_signature = keys
+        .sign_frame(&unsigned, &mut scratch)
+        .map_err(|_| fail(6))?;
+    let wire = with_signature(&unsigned, &frame_signature);
+
+    let mut buf = [0u8; 256];
+    let len = frame::encode(&wire, &mut buf).map_err(|_| fail(7))?;
+    if len != 14 + 8 + 40 + 64 {
+        return Err(fail(8));
+    }
+    let received = frame::decode(&buf[..len]).map_err(|_| fail(9))?;
+
+    let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
+    let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
+    keys.public_key()
+        .verify_frame(&received, &mut first, &mut second)
+        .map_err(|_| fail(10))?;
+
+    // A relay decrements the TTL; the author's signature must survive that.
+    let relayed = Frame { ttl: 3, ..received };
+    keys.public_key()
+        .verify_frame(&relayed, &mut first, &mut second)
+        .map_err(|_| fail(11))?;
+
+    Ok(())
 }

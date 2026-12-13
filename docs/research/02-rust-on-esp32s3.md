@@ -137,7 +137,7 @@ hardware):
 export PATH=/opt/cargo/bin:$PATH RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=/tmp/agent-target
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 cargo test --locked -p cyd-board    --target "$HOST"                  # 23 tests
-cargo test --locked -p bitchat-proto --target "$HOST" --features selftest  # 70 tests
+cargo test --locked -p bitchat-proto --target "$HOST" --features selftest  # 81 tests
 cargo test --locked -p bitchat-mesh --target "$HOST"                  # 29 tests
 cargo test --locked -p bitchat-noise --target "$HOST"                 # 17 tests
 ```

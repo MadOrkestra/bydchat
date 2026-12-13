@@ -1,9 +1,10 @@
 //! bitchat wire format.
 //!
-//! `#![no_std]` and dependency-free on purpose: every claim this crate makes is about
-//! bytes, so it is proven on the host against upstream's golden vectors
-//! (`tests/conformance.rs`, `tests/data/wire-format-test-vectors.json`, taken from
-//! `permissionlesstech/bitchat` `docs/`).
+//! `#![no_std]` throughout, with two dependencies and no more: `sha2` (peer IDs *are* a
+//! SHA-256 prefix) and `ed25519-dalek` (announces and public messages are signed). Every
+//! claim this crate makes is about bytes, so it is proven on the host against upstream's
+//! golden vectors (`tests/conformance.rs`, `tests/data/wire-format-test-vectors.json`,
+//! taken from `permissionlesstech/bitchat` `docs/`).
 //!
 //! Two rules from `AGENTS.md` shape the code:
 //!
@@ -22,6 +23,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod ed25519;
 pub mod file;
 pub mod fragment;
 pub mod frame;

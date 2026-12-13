@@ -39,7 +39,7 @@ require two links at once.
 | Assumption in `01`/`02`/`05` | Verdict |
 |---|---|
 | `no_std` esp-hal stack, `linker = "rust-lld"`, one Rust binary | **survives** — verified: the firmware builds and links for `xtensa-esp32-none-elf`, and flashed (P0) |
-| Wire format = upstream v2.x, conformance on golden vectors | **survives**, it was never hardware-dependent — the gate passes, 70 host tests |
+| Wire format = upstream v2.x, conformance on golden vectors | **survives**, it was never hardware-dependent — the gate passes, 80 host tests |
 | `trouble-host` central + peripheral in one process | **survives as a goal**, but is the top risk on this chip (§4) |
 | `mipidsi` + `embedded-graphics` | **dies in practice**: both want a framebuffer. `cyd-board` writes clipped rectangles itself (§3) |
 | 512 KB SRAM + 8 MB octal PSRAM, 153 KB framebuffers | **dies** — no PSRAM: chunked writes only (§3) |
@@ -185,8 +185,8 @@ actions.
 | **P1 display** | **Done.** Chunked drawing from the first commit, 10 MHz — the SPI clock ceiling above that is still unmeasured. |
 | **P2 touch** | **Done.** XPT2046 on its own SPI bus rather than an I²C controller; calibration derived from tapped pixels, rail filter + median in host tests. |
 | **P3 BLE** | Spike (`firmware/src/bin/p3.rs`) **run once on the board, 2026-12-13**: stack boots, advertises + scans at once, the phone's bitchat app connects as the peripheral link, ATT MTU 251, real packets received (`docs/bringup-log.md` §6b). Two links at once is untestable here. |
-| **P4 codec** | **Done except the compressed-payload decision** — 70 host tests including the upstream gate, plus `p4` on target once the owner runs it. |
-| **P5 Noise** | `bitchat-noise` written and host-tested (17 tests, upstream vectors byte for byte) but **not wired** to node/transport; Ed25519 signing not started at all. |
+| **P4 codec** | **Done except the compressed-payload decision** — 80 host tests including the upstream gate and Ed25519 sign/verify; `p4` replays eleven cases on the target once the owner runs it. |
+| **P5 Noise** | `bitchat-noise` written and host-tested (17 tests, upstream vectors byte for byte) but **not wired** to node/transport. Ed25519 signing/verification exists in `bitchat-proto::ed25519` (host-verified against an OpenSSL-produced signature), not yet wired into the node either. |
 | **P6 chat** | Not started. `bitchat-mesh` already holds the host-tested policy half (dedup, reassembly, peer table, relay decision). Acceptance is the board ↔ the bitchat app on the phone; relaying needs a second node and cannot be exercised here. |
 | **P7 UI** | Not started. No PSRAM: no images, no per-message widgets; text and rectangles only, redrawn in place. |
 | **P8 hardening** | Not started. Add "free DRAM after 1 h with BLE up" to the measurements. |

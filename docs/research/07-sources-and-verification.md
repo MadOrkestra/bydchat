@@ -58,7 +58,7 @@ Measured in this repository, with the commands quoted:
 |---|---|---|
 | The toolchain builds this chip | `cargo +esp build --release` — run **here on 2026-12-13** as well as in CI, after `7c3ed2b` made the BLE stack a default feature | all six bins built (`bitchat-cyd`, `probe`, `p1`, `p2`, `p3`, `p4`); CI's clippy is `-D warnings` clean at `6dbe968` |
 | rust-lld links Xtensa, no GCC/binutils needed | the builds above, plus `espflash save-image --chip esp32 --flash-size 4mb` — re-run here 2026-12-13 | accepted; `bitchat-cyd` 85,312 B and `p3` 355,344 B in a 4,128,768-byte app partition |
-| Wire format matches upstream | `cargo +stable test -p bitchat-proto --target <host> --features selftest` — run here 2026-12-13 | **70 tests**, including the conformance gate over the vendored `wire-format-test-vectors.json` |
+| Wire format matches upstream | `cargo +stable test -p bitchat-proto --target <host> --features selftest` — run here 2026-12-13 | **81 tests**, including the conformance gate over the vendored `wire-format-test-vectors.json` and an Ed25519 case whose signature was produced by OpenSSL, not by the library under test |
 | Board support maths is right | `cargo +stable test -p cyd-board --target <host>` — run here | **23 tests** |
 | Mesh policy is right | `cargo +stable test -p bitchat-mesh --target <host>` — run here | **29 tests** |
 | Noise XX matches the official vectors | `cargo +stable test -p bitchat-noise --target <host>` — run here | **17 tests**, reproduces upstream's `bitchatTests/Noise/NoiseTestVectors.json` (cacophony and snow transcripts) byte for byte; empty-payload XX lengths 32/96/64 |
