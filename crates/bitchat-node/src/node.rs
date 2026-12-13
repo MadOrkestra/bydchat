@@ -699,20 +699,38 @@ impl Node {
             .find(|session| session.peer_id() == sender)
         {
             Some(session) => session,
-            None => return Event::Unusable,
+            None => {
+                return Event::Ignored {
+                    kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
+                    reason: mesh::Ignored::NoSession,
+                };
+            }
         };
 
         let mut plaintext = [0u8; MAX_INNER];
         let len = match session.open(frame.payload, &[], &mut plaintext) {
             Ok(len) => len,
-            Err(_) => return Event::Unusable,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
+                    reason: mesh::Ignored::DecryptFailed,
+                };
+            }
         };
         let inner = match Inner::parse(&plaintext[..len]) {
             Ok(inner) => inner,
-            Err(_) => return Event::Unusable,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
+                    reason: mesh::Ignored::BadInner,
+                };
+            }
         };
         if out.len() < inner.body.len() {
-            return Event::Unusable;
+            return Event::Ignored {
+                kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
+                reason: mesh::Ignored::BadInner,
+            };
         }
         out[..inner.body.len()].copy_from_slice(inner.body);
         Event::Private {

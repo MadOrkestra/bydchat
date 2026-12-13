@@ -1,16 +1,20 @@
 # STATUS — read this first
 
-**Last updated:** 2026-12-13. P0/P0.5/P1/P2 passed on hardware. The hardware-free stack
-is built and host-tested: wire format (P4, minus compressed payloads), Noise XX (P5), and
-the mesh node (dedup, fragments, peers, relay policy). P3 (BLE) has now run on the board:
-advertise + scan + one link, ATT MTU 251. `p5` — the first firmware that is a bitchat peer
-(BLE transport + `bitchat-node`) — builds and its size is measured, but it has **never been
-flashed**. CI is green on GitHub.
-**Next action:** the owner flashes `p5`
-(`ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`) with the bitchat app
-open on the phone, and the log lands in `logs/`. Then §5 in order. The dev setup is **one
-board plus a phone running the bitchat app** — that is the only peer there is, so no plan
-may assume a second board.
+**Last updated:** 2026-12-13. P0/P0.5/P1/P2/P3/P4 pass on hardware. `p5` — the first
+firmware that is a real bitchat peer (BLE transport + `bitchat-node`) — has now been flashed
+**seven times** and it works: it finds the phone, links, syncs the clock from the app's
+frames, advertises and announces, and it received a stock app's public messages. Two things
+are now proven over the air: **Noise XX completes with the stock app** (`step=2
+established=yes`, and the session needed the DEFLATE decoder), and the app's announces,
+`requestSync` and public messages are all accepted. What is *not* yet observed is the last
+step: **a private message decrypted on the board** (`pm:` line). The earlier cause of the
+handshake churn is fixed (`§6j`), so that is the one open question before the UI.
+CI is green on GitHub.
+**Next action:** the owner flashes the current `p5`
+(`ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`) and, **with the
+monitor still running**, sends one private message from the app; then §5 in order. The dev
+setup is **one board plus a phone running the bitchat app** — that is the only peer there
+is, so no plan may assume a second board.
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
@@ -82,6 +86,15 @@ peer, and the only reference implementation we can talk to. Plan of record:
   time, accepted a stock bitchat app as a peripheral link, negotiated **ATT MTU 251**, and
   received **13 writes / 1645 bytes** of real packets (168-byte announces, then 104–108-byte
   frames) while using 14,752 of 73,728 bytes of heap.
+- **P5 over the air, seven flashes (2026-12-13, `bringup-log.md` §6c–§6j).** The board is a
+  bitchat peer the stock app talks to: it scans, links as **central**, finds the app's
+  characteristic (`0x0043`, `props=0x9e`), subscribes, writes a signed announce into it, and
+  **Noise XX completes** (`noise: handshake … established=yes sessions=1`) — the session
+  needed the hand-written DEFLATE decoder (`inflated=1`), because the app compresses its
+  handshake fragments. The app's announces, `requestSync` and public messages are accepted,
+  and the app writes back our announces. Costs measured on the board: node 9,680 bytes of
+  static RAM, 14,752 of 49,152 bytes of heap in use, image 596,528 bytes (14.45 %).
+  Not yet seen: a `pm:` line — the private message is the one path still unproven.
 - **Touch quality is not the risk it looks like.** 15.3 counts/px horizontally and
   11.1 vertically means the controller resolves ~1/15 of a pixel, so the fingertip is the
   only error source; 64 px buttons are comfortable. Freehand drawing was dropped from the
@@ -94,7 +107,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
   --locked -- -D warnings` is clean for the whole workspace. `cargo
   +stable test` is green for all five host crates: `cyd-board` 38, `bitchat-proto` 80
   (`--features selftest` adds the on-target case, 81), `bitchat-mesh` 45, `bitchat-noise`
-  17, `bitchat-node` 27 (11 unit + 16 loopback) — 217 cases in total.
+  17, `bitchat-node` 28 (11 unit + 17 loopback) — 218 cases in total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -214,17 +227,23 @@ peer, and the only reference implementation we can talk to. Plan of record:
    `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`, with the bitchat app
    open on the phone. Then read, in this order:
 
-   1. `P5 link up: role=peripheral …` and `P5 mtu: … att_mtu=251` — the phone connected.
-   2. `P5 announce: sending our signed announce …` then `P5 announce: refreshing ours …`
-      every 10 s — we are announcing and repeating.
-   3. `P5 clock: adopted the peer's time, offset … ms` — the phone stamped a frame and our
+   1. `P5 link up: role=central …` then `P5 mtu: central link negotiated att_mtu=251` — the
+      board found the phone and linked to it (as central: the scan finds the app, the app
+      does not scan for us).
+   2. `P5 clock: adopted the peer's time, offset … ms` — the phone stamped a frame and our
       timestamps are now inside its ±120 s window (`clock=synced` in the status line).
-   4. `P5 peer: … new=yes` — our announce verified on the phone side is *their* log, not
-      ours; on ours this line means *their* announce verified here.
-   5. `P5 public: sending "hello from bitchat-cyd (P5)"` and, on the phone, that message in
-      the public chat **from the nickname `cyd`** — that is P6's acceptance criterion met.
-   6. Nothing at all after `link up` means the phone never wrote to the characteristic; check
-      `P5 gatt: write handle=… bitchat_char=yes|no` and the CCCD line (`subscribed=yes`).
+   3. `P5 noise: starting XX with …` then `P5 noise: handshake role=central step=2 …
+      established=yes sessions=1` — **XX completed and a session exists.** `step=3` is the
+      same thing when the *app* opens the handshake and we answer; `step=1` means we answered
+      its message 1 and are waiting for message 3.
+   4. `P5 peer: … new=yes` — *their* announce verified here (the phone's log is its own).
+   5. Send a private message from the app → `P5 pm: from=… kind=0x01 len=… text="…"`. That is
+      the last unproven path; the public chat was proven on an earlier flash.
+   6. If an encrypted frame arrives and does not open, the log now names the step:
+      `reason=NoSession` (no session for that sender), `reason=DecryptFailed` (the ciphertext
+      will not open — a key-direction problem), `reason=BadInner` (opened, but the inside is
+      not an inner payload). Anything else: `P5 gatt: write handle=… bitchat_char=yes|no` and
+      the CCCD line (`subscribed=yes`) say whether the app reached us at all.
 
    The known gaps (compiled-in identity secrets, no WiFi so no real clock beyond the peer's,
    one link so a relay is dropped) are listed in the bin's module docs and the README.

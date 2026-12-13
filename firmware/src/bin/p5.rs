@@ -1587,7 +1587,11 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         let mut announce_waiting_logged = false;
         let mut since_ms: u32 = 0;
 
-        let mut mtu_seen = conn.raw().att_mtu();
+        // 0, not the current MTU: the exchange may already have happened by now (the phone sends
+        // ATT_EXCHANGE_MTU_REQ right after subscribing), and seeding this with the live value
+        // means the `mtu != mtu_seen` branch below never fires — which is exactly why every
+        // `p5` status line said `peripheral=up(mtu=23)` on a link whose MTU was 251.
+        let mut mtu_seen = 0;
 
         let reason = loop {
             let mtu = conn.raw().att_mtu();
@@ -2102,17 +2106,24 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
             None => p5!("announce: could not be built for the central link"),
         }
 
-        let mut mtu_seen = conn.att_mtu();
+        // Seeded with 0 for the reason given in the peripheral loop: at this point the exchange
+        // has usually already finished, so anything else hides the very change it watches for.
+        let mut mtu_seen = 0;
         loop {
             let mtu = conn.att_mtu();
             if mtu != mtu_seen {
+                let first = mtu_seen == 0;
                 mtu_seen = mtu;
                 set_mtu(LinkRole::Central, mtu);
-                p5!(
-                    "mtu: central link negotiated att_mtu={} (one write carries {} value bytes)",
-                    mtu,
-                    write_limit(mtu)
-                );
+                // The first read is the ATT default whenever the peer has not exchanged yet, and
+                // announcing that as a negotiation would be a lie.
+                if !first || mtu > 23 {
+                    p5!(
+                        "mtu: central link negotiated att_mtu={} (one write carries {} value bytes)",
+                        mtu,
+                        write_limit(mtu)
+                    );
+                }
             }
 
             // Taken into `frame` for the same reason as in the peripheral role: it is free at

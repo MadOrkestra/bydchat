@@ -278,16 +278,18 @@ What to read in the log (every line starts with `P5 `):
 | `announce: waiting for the ATT MTU exchange` | the link is still at ATT MTU 23, where 20 value bytes fit and the announce is ~169 — wait for the peer's exchange |
 | `announce: refreshing ours …` | the 10 s cadence: a stock peer expires peers it stops hearing, and the announce built at link-up may predate the clock sync |
 | `noise: starting XX with …` | we opened a Noise handshake with a peer we just met, retried every 15 s until a session exists (the phone never initiates one) |
-| `noise: handshake step … established=yes` | XX completed, so a private message can be decrypted |
+| `noise: handshake role=… step=1 …` | a peer's fresh XX message 1 arrived and we answered it with message 2 (we are the responder) |
 | `rx: … bytes from … (peripheral link)` | one frame arrived as a write and went to the node |
-| `noise: handshake step … established=yes sessions=1` | the Noise `XX` handshake finished and a session exists |
+| `noise: handshake role=… step=2 … established=yes` | we dialled, that was their message 2, our message 3 left, and the session exists |
+| `noise: handshake role=… step=3 … established=yes` | we answered, that was their message 3, and the session exists |
 | `peer: … new=yes` | an announce verified and entered the peer table |
 | `pm: from=… kind=0x01 len=… text="…"` | a decrypted private message, body as text (`kind` 0x01 only; every other inner type is logged by kind and length) |
 | `public: from=… ts=… text="…"` | a public message for us: raw UTF-8 text, signed, delivered whole or reassembled |
 | `sync: peer asked for a sync (0x21), answering with our announce` | the app sent `requestSync` (link-local) and we answered it with an announce, which is what that frame asks for |
 | `clock: adopted the peer's time, offset … ms` | the peer stamped a frame, so our frames are now stamped in the peer's window instead of with our uptime (research/03 §7 point 9 drops anything more than ±120 s off) |
 | `frame: ignored kind=0x… reason=… head=…` | the node dropped a frame and now says **why**: the mesh's verdict (duplicate, fragment pending, unknown type, bad signature, malformed, TTL expired), the type byte and the first 16 payload bytes — "ignored" alone cannot be acted on |
-| `unusable: …` | the frame decodes but nothing can be done with it: no session for the sender, an inner payload that will not parse, or a rebuilt frame that does not fit this binary's two 576-byte buffers |
+| `frame: ignored kind=0x11 reason=NoSession\|DecryptFailed\|BadInner` | an encrypted frame that did not open, and *which* step failed: no session for that sender, a ciphertext that will not open under it (a key mismatch — the halves disagree about who sends with which key), or something inside that is not an inner payload. `DecryptFailed` is the one to read carefully |
+| `unusable: …` | the frame decodes but nothing can be done with it, and the log cannot say more: a rebuilt frame that does not fit this binary's two 1088-byte buffers, or a handshake payload that fits no XX step |
 | `relay: no central/peripheral link …` | the mesh wanted a forward and there is no second link (always true with one phone) |
 | `status t=…s …` | every 10 s: links, per-role MTU, transport counters and the node's `frames`/`verified`/`bad_signatures`/`unverified`/`inflated`. `inflated` counts compressed frames expanded — a stock app compresses, so this rising is healthy |
 

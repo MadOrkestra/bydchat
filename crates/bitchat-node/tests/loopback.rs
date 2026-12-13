@@ -14,6 +14,7 @@
 //! unfragmented frame produces, once — with its signature checked, its TTL decremented once and
 //! its dedup entry shared with the whole-frame path.
 
+use bitchat_mesh::node::Ignored;
 use bitchat_mesh::node::TYPE_FRAGMENT;
 use bitchat_node::{Event, Identity, Node};
 use bitchat_proto::frame::{self, Flags, Frame};
@@ -208,7 +209,12 @@ fn a_tampered_ciphertext_is_refused_and_leaves_the_nonce_alone() {
     let at = 14 + 8 + 8 + 3;
     tampered[at] ^= 0x01;
     let (event, _) = deliver(&mut bob, &tampered, 0xB2, &mut out);
-    assert_eq!(event, Event::Unusable, "a bad tag is not a message");
+    assert_eq!(
+        ignored_reason(&event),
+        Some(Ignored::DecryptFailed),
+        "a bad tag is not a message, and the log must say the ciphertext failed rather than \
+         lump it in with a missing session: {event:?}"
+    );
     assert_eq!(
         bob.session(&alice_id).unwrap().nonces().1,
         0,
@@ -282,9 +288,11 @@ fn a_private_message_without_a_session_is_refused_not_misread() {
     };
     let mut buf = frame[..frame_bytes].to_vec();
     let received = buf.len();
+    let event = bob.on_frame(&mut buf, received, 0, [0u8; 32], &mut [0u8; 256]);
     assert_eq!(
-        bob.on_frame(&mut buf, received, 0, [0u8; 32], &mut [0u8; 256]),
-        Event::Unusable
+        ignored_reason(&event),
+        Some(Ignored::NoSession),
+        "an encrypted frame with no session is named as such: {event:?}"
     );
 }
 

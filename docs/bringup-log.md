@@ -425,6 +425,51 @@ One diagnostic bug came out of this run and is fixed: the drop line decoded the 
 perfectly printed `header did not decode`. `p5` now snapshots the header and the first 16 payload
 bytes before handing the frame over.
 
+## 6j. Seventh P5 run — the handshake holds, the private message is still out of reach (2026-12-13)
+
+Owner-flashed the step-fix. Console: `logs/flash-p5-20261213T162822Z.log` (86 lines — the
+monitor was stopped around `t=10s`, so the capture ends before anything arrived):
+
+```text
+link up: role=central mtu=23 (before the exchange)
+gatt: client up on the central link, att_mtu=251
+gatt: peer characteristic handle=0x0043 props=0x9e writable=yes notifies=yes
+announce: sending our signed announce … as a write to handle 0x0043 (163 bytes)
+rx: 168 bytes … clock: adopted the peer's time, offset 1797179345700 ms
+peer: [e0,ab,…] new=yes (announce checked and tabled; sessions=0)
+noise: starting XX with [e0,ab,…] (62 byte frame, XX message 1)
+rx: 182 bytes … frame: ignored kind=0x20 reason=FragmentPending len=182 (…payload=152…)
+rx:  94 bytes …
+noise: handshake role=central step=2 peer=Some([e0,ab,…]) reply_len=94 established=yes sessions=1
+```
+
+| Fact | What it settles |
+|---|---|
+| `step=2 … established=yes sessions=1` | The reworked `on_handshake` still completes the initiator path, and the console now says *which* XX message it was |
+| no `unusable` for the whole run | The churn seen in §6i is gone for this window; the app did not restart XX |
+| `mtu: central link negotiated att_mtu=251` absent, `central=up(mtu=23)` in the status line | A reporting bug, now fixed: the MTU watcher was seeded with the live MTU, so the "changed" branch could never fire and every status line understated the link (see below) |
+
+**Why a private message still has not been observed:** the capture stops at `t=10s` with
+`rx_frames=3` (their announce, and the two fragments of their XX message 2). Nothing was
+sent after that point, or it was sent after the monitor closed. The run proves the session;
+it says nothing about `pm:`.
+
+**What was changed because of this run** (no hardware behaviour is claimed for it):
+
+1. The encrypted path used to collapse three different failures into `unusable`. It now
+   reports `Ignored::NoSession`, `Ignored::DecryptFailed` and `Ignored::BadInner`
+   (`crates/bitchat-mesh`), so the next run says *which* step a private message dies in —
+   `DecryptFailed` would mean the two halves disagree about who sends with which key, and no
+   amount of retrying fixes that.
+2. A fresh XX message 1 is accepted only at exactly 32 bytes of payload. Message 1 is `e`
+   plus an optional payload and carries no MAC, so a 96-byte message 2 also "reads" as a
+   valid message 1 — the last resort in `on_handshake` must not answer that with garbage.
+   Found by the new loopback test, which addressed a frame to the wrong peer and watched the
+   fall-through accept a message 2 as message 1.
+3. Both MTU watchers are seeded with 0 instead of the live MTU. The phone sends
+   `ATT_EXCHANGE_MTU_REQ` right after subscribing, so the value was already 251 when the
+   watcher started and the status line reported 23 forever.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

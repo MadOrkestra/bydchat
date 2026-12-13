@@ -77,6 +77,17 @@ pub enum Ignored {
     /// (no free assembly slot). `docs/research/03` §3.5 — `index >= total` or `total == 0` is a
     /// malformed set, not an allocation request.
     FragmentRejected(ReassemblyError),
+    /// An encrypted frame from a peer we hold no Noise session with. One cause: the session
+    /// never finished. Another: it finished and was then evicted. Either way the sender thinks
+    /// a session exists, so this is worth naming instead of lumping with the two failures below.
+    NoSession,
+    /// An encrypted frame whose ciphertext would not open under that session's key. The nonce is
+    /// left untouched (`docs/bringup-log.md` §6h), so this is what a key mismatch in one
+    /// direction looks like: our halves disagree about who sends with which key.
+    DecryptFailed,
+    /// Opened, but the bytes inside are not a `bitchat` inner payload, or do not fit the caller's
+    /// buffer. The session is fine, so this points at the inner format rather than the crypto.
+    BadInner,
 }
 
 /// What the caller should do with the frame it just handed over.
