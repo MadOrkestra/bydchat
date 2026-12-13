@@ -88,6 +88,18 @@ BLE plumbing and product features only.
 - Conformance gate: any change to the codec runs the upstream golden vectors and
   must round-trip byte-identically. A codec change without a vector test is not
   done.
+- **Public traffic carries digests, never content.** A public frame is a
+  broadcast: anyone in radio range receives it and any peer may relay it, so our
+  boards publish `SHA-256(content)` as lowercase hex (64 characters) and nothing
+  else — no message text, no device or person names, no description of what is
+  being tested. Use `bitchat_node::Digest` (`Digest::of(content)`); it has no
+  constructor that accepts a body without hashing it, and `Digest::parse` is the
+  inbound check. A peer that was told what to expect can still verify the hash,
+  which is the point. This constrains what *we* emit, not what we accept: a stock
+  app may publish anything and we still display it. The same rule covers the
+  nickname, which travels in the announce and is equally public — `c1`/`c2` are
+  fine, a person or place is not. A public-channel change without a test is not
+  done.
 - `cargo fmt` + `cargo clippy -D warnings` before proposing a change; `defmt` for
   logs, not `println`.
 

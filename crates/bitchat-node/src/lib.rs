@@ -38,10 +38,12 @@ extern crate std;
 pub mod clock;
 pub mod identity;
 pub mod node;
+pub mod public;
 pub mod session;
 
 pub use bitchat_mesh::node::Ignored;
 pub use clock::Clock;
 pub use identity::{Identity, MAX_NICKNAME, Nickname};
 pub use node::{Event, MAX_SESSIONS, Node};
+pub use public::{Digest, NotADigest};
 pub use session::{Error, Session};

@@ -89,6 +89,7 @@ dependencies = [
  "bitchat-mesh",
  "bitchat-noise",
  "bitchat-proto",
+ "sha2",
 ]
 
 [[package]]

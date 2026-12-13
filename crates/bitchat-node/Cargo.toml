@@ -12,3 +12,6 @@ description = "The node: identity, Noise sessions and the frames that carry them
 bitchat-proto = { path = "../bitchat-proto" }
 bitchat-noise = { path = "../bitchat-noise" }
 bitchat-mesh = { path = "../bitchat-mesh" }
+# `public::Digest`: the public channel carries SHA-256 digests, never content (AGENTS.md §4).
+# Same version and `no_std` setup as bitchat-proto's use of it, so no second copy enters the tree.
+sha2 = { version = "0.11", default-features = false }
