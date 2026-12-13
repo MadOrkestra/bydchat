@@ -77,8 +77,17 @@ services:
     # The board. Board C is a classic ESP32 behind a CH340 bridge: it shows up as
     # /dev/ttyUSB0 on Linux and /dev/cu.usbserial-* on macOS (which cannot pass it
     # into a container at all -- use ./flash-host.sh there). Set ESPFLASH_PORT.
+    #
+    # The second device is the *peer* board: with two boards attached, one can run p5
+    # while the other runs a peer firmware, which is the only way to test anything that
+    # needs two of our own nodes (a relay, two simultaneous links, peer churn) -- see
+    # docs/STATUS.md. It is deliberately loud when absent: compose fails with
+    # "error gathering device information" rather than silently running with one board,
+    # because a two-node test that quietly degrades to one node is a wasted measurement.
+    # Unplugged? Point ESPFLASH_PORT_2 at the remaining port, or comment the line out.
     devices:
       - "${ESPFLASH_PORT:-/dev/ttyACM0}:${ESPFLASH_PORT:-/dev/ttyACM0}"
+      - "${ESPFLASH_PORT_2:-/dev/ttyUSB1}:${ESPFLASH_PORT_2:-/dev/ttyUSB1}"
 
     # Needed to open the serial node: pass the owning group's GID, e.g.
     #   DIALOUT_GID=$(stat -c '%g' /dev/ttyUSB0) docker compose run --rm dev
