@@ -1835,6 +1835,30 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             p5!("peer: {:02x?} said goodbye (frame type 0x03)", peer);
             Action::Nothing
         }
+        Event::Group {
+            from,
+            group_id,
+            nickname,
+            nickname_len,
+            len,
+            relay,
+        } => {
+            // A decrypted private group message (frame 0x25): the content is in `out[..len]`.
+            let mut text = [0u8; TEXT_LOG];
+            let n = sanitise(&out[..len], &mut text);
+            p5!(
+                "group: from={:02x?} group={:02x?} nick=\"{}\" text=\"{}\"",
+                from,
+                group_id,
+                ascii(&nickname[..nickname_len]),
+                ascii(&text[..n])
+            );
+            // Group messages are fanout: forward the whole frame (TTL already decremented).
+            match relay {
+                Some(_) => Action::Relay(received),
+                None => Action::Nothing,
+            }
+        }
         Event::Relay { ttl, len } => {
             // `len` is the length in `frame`, which is the received length for a frame that
             // arrived whole and the rebuilt length for one the node put back together — the
@@ -2607,7 +2631,7 @@ fn console_command(text: &str) {
     match command {
         "" => {}
         "help" => p5!(
-            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | status | announce | help"
+            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | status | announce | help"
         ),
         "status" => console_status(),
         "announce" => {
@@ -2617,6 +2641,18 @@ fn console_command(text: &str) {
         _ => {
             if let Some(rest) = command.strip_prefix("pub ") {
                 console_pub(rest);
+                return;
+            }
+            if command == "gnew" {
+                console_gnew();
+                return;
+            }
+            if let Some(rest) = command.strip_prefix("gjoin ") {
+                console_gjoin(rest);
+                return;
+            }
+            if let Some(rest) = command.strip_prefix("gdm ") {
+                console_gdm(rest);
                 return;
             }
             if let Some(rest) = command.strip_prefix("dmto ") {
@@ -2699,6 +2735,122 @@ fn console_status() {
 /// `dmc`/`dmp` name a direction, and with [`SLOTS`] peripheral slots a direction is not yet a
 /// link: the first slot of that role with a session wins, and the log line says which one it was
 /// so a DM that lands on the wrong peer is visible rather than mysterious.
+/// Parse `text` as lowercase/uppercase hex into `out`, returning the byte count.
+fn parse_hex(text: &str, out: &mut [u8]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) || bytes.len() / 2 > out.len() {
+        return None;
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        let hi = hex_nibble(bytes[at])?;
+        let lo = hex_nibble(bytes[at + 1])?;
+        out[at / 2] = (hi << 4) | lo;
+        at += 2;
+    }
+    Some(at / 2)
+}
+
+/// `gnew`: create a private group — random 16-byte ID and 32-byte key from the TRNG — and print
+/// both as hex so they can be handed to another board (`gjoin`). The key never leaves the board
+/// except by an explicit console command.
+fn console_gnew() {
+    let mut id = [0u8; bitchat_node::group::GROUP_ID_LEN];
+    let mut key = [0u8; bitchat_node::group::GROUP_KEY_LEN];
+    Rng::new().read(&mut id);
+    Rng::new().read(&mut key);
+    let g = bitchat_node::Group { id, key, epoch: 0 };
+    if node(|n| n.join_group(g)).unwrap_or(false) {
+        p5!(
+            "console: new group id={:02x?} key={:02x?} — share both with a peer's gjoin",
+            id,
+            key
+        );
+    } else {
+        p5!("console: the group table is full (4) — groups are not persisted yet");
+    }
+}
+
+/// `gjoin <32-hex id> <64-hex key>`: store a shared group key.
+fn console_gjoin(rest: &str) {
+    let Some((id_text, key_text)) = rest.split_once(' ') else {
+        p5!("console: gjoin needs <32-hex id> <64-hex key>");
+        return;
+    };
+    let mut id = [0u8; bitchat_node::group::GROUP_ID_LEN];
+    let mut key = [0u8; bitchat_node::group::GROUP_KEY_LEN];
+    let (Some(id_len), Some(key_len)) =
+        (parse_hex(id_text, &mut id), parse_hex(key_text, &mut key))
+    else {
+        p5!("console: gjoin needs hex ids");
+        return;
+    };
+    if id_len != bitchat_node::group::GROUP_ID_LEN || key_len != bitchat_node::group::GROUP_KEY_LEN
+    {
+        p5!("console: id must be 16 bytes (32 hex), key 32 bytes (64 hex)");
+        return;
+    }
+    let g = bitchat_node::Group { id, key, epoch: 0 };
+    if node(|n| n.join_group(g)).unwrap_or(false) {
+        p5!("console: joined group {:02x?} (key stored, epoch 0)", id);
+    } else {
+        p5!("console: the group table is full (4)");
+    }
+}
+
+/// `gdm <32-hex id> <text>`: seal a group message (frame 0x25) and broadcast it on every live
+/// link, like `pub`.
+fn console_gdm(rest: &str) {
+    let Some((id_text, text)) = rest.split_once(' ') else {
+        p5!("console: gdm needs <32-hex id> <text>");
+        return;
+    };
+    if text.trim().is_empty() {
+        p5!("console: gdm needs some text");
+        return;
+    }
+    let mut id = [0u8; bitchat_node::group::GROUP_ID_LEN];
+    if parse_hex(id_text, &mut id) != Some(bitchat_node::group::GROUP_ID_LEN) {
+        p5!(
+            "console: {:?} is not a 16-byte group id (32 hex chars)",
+            id_text
+        );
+        return;
+    }
+    let mut nonce = [0u8; bitchat_node::group::NONCE_LEN];
+    Rng::new().read(&mut nonce);
+    let mut frame = [0u8; OUT_BUF];
+    let len = match node(|n| n.send_group(&id, text.as_bytes(), 7, wall_ms(), &nonce, &mut frame)) {
+        Some(Ok(len)) => len,
+        Some(Err(e)) => {
+            p5!(
+                "console: could not seal the group message: {:?} (unknown group id?)",
+                e
+            );
+            return;
+        }
+        None => {
+            p5!("console: the node is not initialised");
+            return;
+        }
+    };
+    let mut queued = 0;
+    let mut index = 0;
+    while index < ROLE_SLOTS {
+        let link = LinkId::from_index(index);
+        if stats(|s| s.up(link)) && queue_outbound(link, BROADCAST_PEER, &frame[..len]) {
+            queued += 1;
+        }
+        index += 1;
+    }
+    p5!(
+        "console: sent a {} byte group message to {:02x?} — queued on {} link(s)",
+        len,
+        id,
+        queued
+    );
+}
+
 /// Post to the public channel: `pub [#channel] <text>`.
 ///
 /// The owner's rule for anything a board publishes is that the body is a bare SHA-256 digest,

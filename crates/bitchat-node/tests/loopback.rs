@@ -67,6 +67,7 @@ fn deliver_at(
         Event::Handshake { len, .. } => len,
         Event::Private { len, .. } => len,
         Event::Public { len, .. } => len,
+        Event::Group { len, .. } => len,
         _ => 0,
     };
     (event, out[..len].to_vec())
@@ -1298,4 +1299,65 @@ fn an_encrypted_frame_rejected_with_no_session_decrypts_when_replayed_after_hand
         other => panic!("expected the replayed frame to decrypt, got {other:?}"),
     }
     assert_eq!(&body, b"queued while offline");
+}
+
+/// Two nodes that share a group key exchange a 0x25 message: A seals it, B opens it, verifies
+/// the inner signature, and is told to relay it onward (fanout) with the TTL decremented.
+#[test]
+fn a_group_message_round_trips_between_two_nodes() {
+    let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
+    let mut bob = Node::new(Identity::new([2u8; 32], &[2u8 ^ 0x5A; 32], "bob"));
+    let group = bitchat_node::Group {
+        id: [0xAB; 16],
+        key: [0xCD; 32],
+        epoch: 0,
+    };
+    assert!(alice.join_group(group));
+    assert!(bob.join_group(group));
+    let alice_id = alice.peer_id();
+
+    let mut out = [0u8; 2048];
+    let mut buf = [0u8; 2048];
+    let n = alice
+        .send_group(
+            &group.id,
+            b"hi group",
+            7,
+            1_766_000_000_000,
+            &[9u8; 12],
+            &mut out,
+        )
+        .unwrap();
+    buf[..n].copy_from_slice(&out[..n]);
+    let (event, text) = deliver(&mut bob, &buf[..n], 0xB4, &mut out);
+    match event {
+        Event::Group {
+            from,
+            group_id,
+            nickname,
+            nickname_len,
+            len,
+            relay,
+        } => {
+            assert_eq!(from, alice_id);
+            assert_eq!(group_id, [0xAB; 16]);
+            assert_eq!(&nickname[..nickname_len], b"alice");
+            assert_eq!(&text[..len], b"hi group");
+            assert_eq!(relay, Some(6), "group messages are flooded with TTL-1");
+        }
+        other => panic!("expected a group message, got {other:?}"),
+    }
+    // (The TTL decrement happens in place in the node's own receive buffer, which
+    // `deliver_at` copies — the relay TTL above is what the transport is told to use.)
+
+    // A node without the key cannot open it.
+    let mut carol = Node::new(Identity::new([3u8; 32], &[3u8 ^ 0x5A; 32], "carol"));
+    let (event, _) = deliver(&mut carol, &buf[..n], 0xB5, &mut out);
+    assert!(matches!(
+        event,
+        Event::Ignored {
+            kind: Some(0x25),
+            ..
+        }
+    ));
 }

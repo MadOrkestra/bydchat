@@ -41,6 +41,7 @@ use bitchat_proto::inflate;
 use bitchat_proto::inner::Inner;
 use bitchat_proto::peer_id::PEER_ID_LEN;
 
+use crate::group;
 use crate::identity::{Identity, MAX_NICKNAME};
 use crate::session::{Error, Session};
 
@@ -53,6 +54,8 @@ pub const DEFAULT_TTL: u8 = 7;
 
 /// Largest inner plaintext this node will encrypt or accept in one call.
 pub const MAX_INNER: usize = 512;
+/// How many private groups (shared keys) a node holds.
+pub const MAX_GROUPS: usize = 4;
 
 /// What [`Node::on_frame`] or one of the `send_*` methods did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,6 +86,18 @@ pub enum Event {
     Public {
         from: [u8; PEER_ID_LEN],
         timestamp: u64,
+        len: usize,
+        relay: Option<u8>,
+    },
+    /// A decrypted private group message (frame 0x25). `len` payload bytes are in `out[..len]`
+    /// as [`Plaintext`] fields borrowed from it — see [`group::open`]; the caller gets the
+    /// parsed fields via `out` plus this event's ids. `relay` is the TTL to forward the whole
+    /// frame with, if it should travel on (group messages are fanout, like public ones).
+    Group {
+        from: [u8; PEER_ID_LEN],
+        group_id: [u8; group::GROUP_ID_LEN],
+        nickname: [u8; 32],
+        nickname_len: usize,
         len: usize,
         relay: Option<u8>,
     },
@@ -135,6 +150,8 @@ pub struct Node {
     identity: Identity,
     mesh: mesh::Node,
     sessions: [Option<Session>; MAX_SESSIONS],
+    /// Private groups we hold the shared key for (frame 0x25).
+    groups: [Option<group::Group>; MAX_GROUPS],
     outgoing: Option<Pending>,
     incoming: Option<Pending>,
     /// Compressed frames expanded since construction. Not mesh policy — the mesh never learns a
@@ -149,6 +166,7 @@ impl Node {
             identity,
             mesh: mesh::Node::new(id),
             sessions: [const { None }; MAX_SESSIONS],
+            groups: [const { None }; MAX_GROUPS],
             outgoing: None,
             incoming: None,
             inflated: 0,
@@ -444,7 +462,142 @@ impl Node {
                 self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
             }
             mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
+            group::TYPE_GROUP_MESSAGE => self.on_group(buf, received, out),
             _ => self.on_mesh_frame(buf, received, now_ms, ephemeral, out),
+        }
+    }
+
+    /// Store a group's shared key. Returns false when the table is full.
+    pub fn join_group(&mut self, g: group::Group) -> bool {
+        if let Some(slot) = self.groups.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(g);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The shared key for a group ID, if we hold it.
+    pub fn group_key(&self, id: &[u8; group::GROUP_ID_LEN]) -> Option<&group::Group> {
+        self.groups.iter().flatten().find(|g| &g.id == id)
+    }
+
+    /// Build an unsigned `0x25` group frame: seal `content` for `group_id` and wrap it.
+    /// `nonce` is caller randomness (the board's TRNG; this crate has none).
+    pub fn send_group(
+        &mut self,
+        group_id: &[u8; group::GROUP_ID_LEN],
+        content: &[u8],
+        ttl: u8,
+        now_ms: u64,
+        nonce: &[u8; group::NONCE_LEN],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let group = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|g| &g.id == group_id)
+            .copied()
+            .ok_or(Error::NoSession)?;
+        let nickname = self.identity.nickname.as_bytes();
+        let mut payload = [0u8; 1280];
+        // message id: 16 hex chars of the timestamp, the same UTF-8 shape a DM's id has
+        let payload_len = group::seal(
+            &group::SealInput {
+                key: &group.key,
+                group_id: &group.id,
+                epoch: group.epoch,
+                message_id: &hex16(now_ms),
+                nickname,
+                content,
+                timestamp_ms: now_ms,
+                signer: &self.identity.signing,
+                nonce,
+            },
+            &mut payload,
+        )
+        .map_err(|_| Error::BufferTooSmall)?;
+        let id = self.peer_id();
+        group::build_frame(&id, ttl, now_ms, &payload[..payload_len], out)
+            .map_err(|_| Error::BufferTooSmall)
+    }
+
+    /// A `0x25` frame arrived: decrypt with the group key if we hold it, verify the inner
+    /// signature, deliver the content, and say whether to relay the frame onward.
+    fn on_group(&mut self, buf: &mut [u8], received: usize, out: &mut [u8]) -> Event {
+        let (sender, ttl, payload_len) = match frame::decode(&buf[..received]) {
+            Ok(f) => {
+                let mut sender = [0u8; PEER_ID_LEN];
+                sender.copy_from_slice(f.sender);
+                (sender, f.ttl, f.payload.len())
+            }
+            Err(_) => {
+                return Event::Ignored {
+                    kind: Some(group::TYPE_GROUP_MESSAGE),
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
+        };
+        // The payload is copied out so the TTL decrement below can mutate `buf`.
+        let payload_start = received - payload_len;
+        let mut payload = [0u8; 1280];
+        if payload_len > payload.len() || payload_len > received {
+            return Event::Unusable;
+        }
+        payload[..payload_len].copy_from_slice(&buf[payload_start..received]);
+        let payload = &payload[..payload_len];
+        // Fanout like a public message: decrement the TTL in place (byte 2 of the header) and
+        // relay unless it has reached 1.
+        let relay = if ttl > 1 {
+            buf[2] = ttl - 1;
+            Some(ttl - 1)
+        } else {
+            None
+        };
+        let envelope = match group::decode_envelope(payload) {
+            Ok(e) => e,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: Some(group::TYPE_GROUP_MESSAGE),
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
+        };
+        let mut id = [0u8; group::GROUP_ID_LEN];
+        id.copy_from_slice(envelope.group_id);
+        let Some(g) = self.group_key(&id).copied() else {
+            return Event::Ignored {
+                kind: Some(group::TYPE_GROUP_MESSAGE),
+                reason: mesh::Ignored::UnknownType(group::TYPE_GROUP_MESSAGE),
+            };
+        };
+        let mut scratch = [0u8; 1280];
+        let plain = match group::open(&g.key, payload, &mut scratch) {
+            Ok(p) => p,
+            Err(_) => {
+                return Event::Ignored {
+                    kind: Some(group::TYPE_GROUP_MESSAGE),
+                    reason: mesh::Ignored::Malformed,
+                };
+            }
+        };
+        // `plain` borrows `scratch`; copy what the event and `out` need before returning.
+        let mut nickname = [0u8; 32];
+        let nickname_len = core::cmp::min(plain.nickname.len(), nickname.len());
+        nickname[..nickname_len].copy_from_slice(&plain.nickname[..nickname_len]);
+        let len = plain.content.len();
+        if out.len() < len {
+            return Event::Unusable;
+        }
+        out[..len].copy_from_slice(plain.content);
+        Event::Group {
+            from: sender,
+            group_id: id,
+            nickname,
+            nickname_len,
+            len,
+            relay,
         }
     }
 
@@ -910,4 +1063,15 @@ impl Node {
         // (`docs/bringup-log.md` §6o).
         frame::encode(&frame, out).map_err(|_| Error::BufferTooSmall)
     }
+}
+
+/// 16 lowercase hex chars of a u64 — the message-id shape a stock app expects (UTF-8 UUID-like).
+fn hex16(value: u64) -> [u8; 16] {
+    let hex = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, byte) in value.to_be_bytes().iter().enumerate() {
+        out[2 * i] = hex[(byte >> 4) as usize];
+        out[2 * i + 1] = hex[(byte & 0x0f) as usize];
+    }
+    out
 }
