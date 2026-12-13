@@ -94,7 +94,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
   --locked -- -D warnings` is clean for the whole workspace. `cargo
   +stable test` is green for all five host crates: `cyd-board` 38, `bitchat-proto` 80
   (`--features selftest` adds the on-target case, 81), `bitchat-mesh` 45, `bitchat-noise`
-  17, `bitchat-node` 24 (11 unit + 13 loopback) — 204 cases in total.
+  17, `bitchat-node` 27 (11 unit + 16 loopback) — 217 cases in total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -141,10 +141,18 @@ peer, and the only reference implementation we can talk to. Plan of record:
    message history have no record keys yet.
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
-4. **Compressed payloads:** upstream sets a "compressed" flag and uses raw DEFLATE. This
-   port must decide whether to inflate at all (see `crates/bitchat-proto` README, "What is
-   next") — an `no_std` inflater is a real dependency, and refusing compressed frames
-   costs interop with peers that send them.
+4. **Compressed payloads — answered (2026-12-13), by the wire rather than by preference.**
+   The question was whether to inflate at all; the fourth `p5` run (`bringup-log.md` §6f)
+   showed a stock app sending its **noiseHandshake fragments** with the `isCompressed` flag —
+   one compressed, one not — so refusing compressed frames would have meant never completing
+   XX with that peer. `crates/bitchat-proto/src/inflate.rs` is a hand-written RFC 1951 decoder
+   (no `no_std` dependency, no allocator, the caller's output buffer *is* the back-reference
+   dictionary, which is what avoids miniz's 32 KiB LZ table), pinned by real `zlib` vectors
+   including the 218-byte padding-heavy payload that shape produced, plus truncation and
+   single-byte-corruption sweeps. `Node::inflate_frame` expands a compressed frame in place and
+   clears the flag before anything else sees it, so fragments, announces and messages all take
+   the uncompressed path — `docs/research/03` §3.3 bit `0x04`, §3.1 for the original-length
+   prefix (2 bytes v1, 4 v2, skipped rather than trusted).
 5. **A reassembled fragment set — answered (2026-12-13).** A `0x20` set is rebuilt inside
    `bitchat_node::Node::on_frame`, copied into the caller's receive buffer, and re-entered
    through the same router a whole frame takes, so a fragmented announce, message or
@@ -199,7 +207,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    peripheral, write when we are the central), one frame per write/notification into
    `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the
    10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
-   builds, `fmt`/`clippy -D warnings` are clean, the image is 592,112 of 4,128,768 bytes and
+   builds, `fmt`/`clippy -D warnings` are clean, the image is 597,280 of 4,128,768 bytes and
    **flashed once, fixed**: the first run died before the radio because the node's own
    construction needed a 22.9 KB stack temporary (`bringup-log.md` §6c). The node is now
    9,688 bytes, it is built first in `main`, and a host test guards the budget. To flash it:

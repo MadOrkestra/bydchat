@@ -37,6 +37,7 @@ use bitchat_mesh::peer::Change;
 use bitchat_mesh::reassembly::Complete;
 use bitchat_noise::{HandshakeState, Role};
 use bitchat_proto::frame::{self, Flags, Frame};
+use bitchat_proto::inflate;
 use bitchat_proto::inner::Inner;
 use bitchat_proto::peer_id::PEER_ID_LEN;
 
@@ -113,6 +114,9 @@ pub struct Node {
     sessions: [Option<Session>; MAX_SESSIONS],
     outgoing: Option<Pending>,
     incoming: Option<Pending>,
+    /// Compressed frames expanded since construction. Not mesh policy — the mesh never learns a
+    /// frame was compressed — so it is counted here, where the work happens.
+    inflated: u32,
 }
 
 impl Node {
@@ -124,7 +128,14 @@ impl Node {
             sessions: [const { None }; MAX_SESSIONS],
             outgoing: None,
             incoming: None,
+            inflated: 0,
         }
+    }
+
+    /// How many compressed frames this node has inflated. Zero on a link whose peers do not
+    /// compress, which is the interesting number when a peer's frames stop being understood.
+    pub fn inflated_count(&self) -> u32 {
+        self.inflated
     }
 
     pub fn peer_id(&self) -> [u8; PEER_ID_LEN] {
@@ -341,6 +352,21 @@ impl Node {
             }
         };
 
+        // A compressed payload is inflated and the frame is rebuilt before anything else looks
+        // at it, so every layer above sees plain bytes: a compressed *fragment* puts its
+        // fragment header inside the DEFLATE stream (that is what a stock peer sends —
+        // `docs/bringup-log.md` §6f), and a compressed message or announce is one too. Doing it
+        // here rather than in each handler is the only way one place can be wrong.
+        if frame::decode(&buf[..received])
+            .map(|header| header.is_compressed())
+            .unwrap_or(false)
+        {
+            return match self.inflate_frame(buf, received, out) {
+                Some(len) => self.on_frame(buf, len, now_ms, ephemeral, out),
+                None => Event::Unusable,
+            };
+        }
+
         match kind {
             mesh::TYPE_NOISE_HANDSHAKE => {
                 self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
@@ -424,6 +450,78 @@ impl Node {
             // `Unusable` rather than a wildcard so a future frame type cannot vanish silently.
             Outcome::Encrypted { .. } => Event::Unusable,
         }
+    }
+
+    /// Inflate a compressed frame in place: the payload is replaced by its expanded bytes and the
+    /// flag is cleared, so the frame is then indistinguishable from one that was never
+    /// compressed. Returns the new frame length, or `None` if the stream or the space is bad.
+    ///
+    /// The DEFLATE stream is preceded by the original payload length, two bytes on v1 and four
+    /// on v2 (`docs/research/03` §3.1). That prefix is *not* trusted: it is skipped, and the
+    /// decoder counts what it actually wrote. `out` is the caller's scratch — the same buffer a
+    /// decrypted body goes into — so an expansion bigger than the buffers a transport lent this
+    /// node is refused rather than truncated.
+    fn inflate_frame(&mut self, buf: &mut [u8], received: usize, out: &mut [u8]) -> Option<usize> {
+        let header = frame::decode(&buf[..received]).ok()?;
+        let prefix = if header.version == 1 { 2 } else { 4 };
+        let body = header.payload.get(prefix..)?;
+        let inflated = inflate::inflate_into(body, out).ok()?;
+
+        // Everything the header borrows from `buf` has to survive the re-encode, so it is copied
+        // out first — the header pieces are small, a route is at most a few hops, and a
+        // signature is only present on signed frames (never on the fragments that need this).
+        let mut sender = [0u8; PEER_ID_LEN];
+        let n = core::cmp::min(header.sender.len(), PEER_ID_LEN);
+        sender[..n].copy_from_slice(&header.sender[..n]);
+        let mut recipient = [0u8; PEER_ID_LEN];
+        let has_recipient = header.recipient.is_some();
+        if let Some(bytes) = header.recipient {
+            let n = core::cmp::min(bytes.len(), PEER_ID_LEN);
+            recipient[..n].copy_from_slice(&bytes[..n]);
+        }
+        let mut signature = [0u8; frame::SIGNATURE_LEN];
+        let has_signature = header.signature.is_some();
+        if let Some(bytes) = header.signature {
+            let n = core::cmp::min(bytes.len(), frame::SIGNATURE_LEN);
+            signature[..n].copy_from_slice(&bytes[..n]);
+        }
+        let mut route = [0u8; 8];
+        let route_len = core::cmp::min(header.route.map(|r| r.len()).unwrap_or(0), route.len());
+        let has_route = header.route.is_some();
+        if let Some(bytes) = header.route {
+            route[..route_len].copy_from_slice(&bytes[..route_len]);
+        }
+        let (version, kind, ttl, timestamp) =
+            (header.version, header.kind, header.ttl, header.timestamp);
+
+        let rebuilt = Frame {
+            version,
+            kind,
+            ttl,
+            timestamp,
+            flags: header.flags & !Flags::IS_COMPRESSED,
+            sender: &sender,
+            recipient: if has_recipient {
+                Some(&recipient)
+            } else {
+                None
+            },
+            route: if has_route {
+                Some(&route[..route_len])
+            } else {
+                None
+            },
+            payload: &out[..inflated],
+            signature: if has_signature {
+                Some(&signature)
+            } else {
+                None
+            },
+            consumed: 0,
+        };
+        let len = frame::encode(&rebuilt, buf).ok()?;
+        self.inflated = self.inflated.saturating_add(1);
+        Some(len)
     }
 
     /// A fragment set completed: put the rebuilt frame through the path a directly received

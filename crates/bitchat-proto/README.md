@@ -81,18 +81,21 @@ parser on the target (`serde_json` is a dev-dependency only).
 
 ## What is next
 
-1. **The compressed-payload path**: `binaryProtocol`'s `wirePayloadInterop` case carries a
-   raw-DEFLATE *stored block* (the `00 fc 01 fc 00 03 ff` header in the vector). Deciding
-   whether this port decompresses at all — and with what, in `no_std` — is a design
-   question before it is a code question. Open decision 4 in `docs/STATUS.md` §4; refusing
-   compressed frames costs interoperability with peers that send them.
+1. ~~**The compressed-payload path**~~ — **done**, because a peer forced it: the app sends its
+   `noiseHandshake` fragments with the `isCompressed` flag (`docs/bringup-log.md` §6f), so a
+   node that cannot inflate cannot answer a handshake. `src/inflate.rs` is a hand-written RFC
+   1951 decoder — no `no_std` dependency, no allocator, and the caller's output buffer serves
+   as the back-reference dictionary (which is what removes miniz's 32 KiB LZ table). It is
+   pinned by real `zlib` output, including the 218-byte padding-heavy payload that shape
+   produced, plus a truncation sweep and a single-byte-corruption sweep.~~
+   What is still open: *compressing* what we send. Nothing here writes DEFLATE, and the port
+   sends everything uncompressed, which a peer accepts.
 2. `requestSync` / courier / board payloads, if the roadmap needs them before the UI
    (`docs/research/05` §3 defers most of these deliberately).
 
-3. **Wiring the signature into the node.** `ed25519.rs` signs and verifies, but nothing in
-   `crates/bitchat-mesh` calls it yet: `node::build_announce` still emits `flags = 0`, and an
-   incoming signature is not checked. That is the next code step, not another codec
-   question.
+3. ~~**Wiring the signature into the node.**~~ — **done** (commit `e237598`): `bitchat-mesh`
+   signs announces and public messages, verifies announces against their own key TLV and other
+   types against the peer table, drops a forgery without relaying it.
 
 Done since this section was written: the on-device codec self-test
 (`firmware/src/bin/p4.rs` replays `selftest::run` over UART0, so the same bytes are checked

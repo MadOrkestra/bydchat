@@ -800,3 +800,71 @@ fn handshake_and_private_frames_carry_the_callers_clock() {
         "the answer to a handshake is stamped too"
     );
 }
+
+/// A peer that compresses cannot be talked to without inflating, and a stock app does compress.
+///
+/// Fourth `p5` run (`docs/bringup-log.md` §6f): the phone sent its XX answer as a *compressed*
+/// fragment (`flags = 0x05`, payload 153 bytes, original length 218) next to an uncompressed
+/// one, so the fragment header sat inside a DEFLATE stream and this port refused the set. The
+/// vectors below are real `zlib` output: a public message compressed whole, and the same frame
+/// fragmented into two compressed fragments — the exact shape that used to fail.
+const COMPRESSED_PUBLIC: &str =
+    "0102070000019b2dcd7c00040014aaaaaaaaaaaaaaaa00104bcecf2d284a2d2e4e4d51c848cdc9c90700";
+const COMPRESSED_FRAGMENT_0: &str = "0120070000019b2dcd7c00040020aaaaaaaaaaaaaaaa002113543276094d2bef60606060626264626760609cad7bb606c81558050600";
+const COMPRESSED_FRAGMENT_1: &str = "0120070000019b2dcd7c00040023aaaaaaaaaaaaaaaa001f13543276094d2bef60606460625ab52a393fb7a028b5b838354521233527271f00";
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_compressed_public_message_is_inflated_and_delivered() {
+    let mut phone = node(0x31, "phone");
+    let mut out = [0u8; 576];
+    let (event, text) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut out);
+    match event {
+        Event::Public { len, .. } => assert_eq!(&text[..len], b"compressed hello"),
+        other => panic!("expected a public message, got {other:?}"),
+    }
+    assert_eq!(
+        phone.inflated_count(),
+        1,
+        "the frame was expanded, not guessed at"
+    );
+}
+
+#[test]
+fn two_compressed_fragments_reassemble_into_the_message() {
+    let mut phone = node(0x32, "phone");
+    let mut out = [0u8; 576];
+
+    let (first, _) = deliver(&mut phone, &hex(COMPRESSED_FRAGMENT_0), 0x55, &mut out);
+    assert!(
+        matches!(
+            ignored_reason(&first),
+            Some(bitchat_mesh::node::Ignored::FragmentPending)
+        ),
+        "half a set delivers nothing: {first:?}"
+    );
+
+    let (second, text) = deliver(&mut phone, &hex(COMPRESSED_FRAGMENT_1), 0x55, &mut out);
+    match second {
+        Event::Public { len, .. } => assert_eq!(&text[..len], b"compressed hello"),
+        other => panic!("expected the reassembled message, got {other:?}"),
+    }
+    assert_eq!(phone.inflated_count(), 2);
+}
+
+/// A DEFLATE stream that lies about producing more than the caller lent must be refused, not
+/// truncated: the same message sent with a scratch buffer too small for it.
+#[test]
+fn a_frame_that_expands_past_the_buffers_is_unusable() {
+    let mut phone = node(0x33, "phone");
+    let mut tiny = [0u8; 8];
+    let (event, _) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut tiny);
+    assert!(matches!(event, Event::Unusable), "got {event:?}");
+    assert_eq!(phone.inflated_count(), 0);
+}

@@ -343,6 +343,27 @@ the wrong offset; and four incomplete sets can no longer stall reassembly for 30
 slot is reclaimed instead of refusing the new set, which is how a peer with no ack would otherwise
 deadlock the board.
 
+## 6g. Resolved: the peer compresses, so the port had to learn DEFLATE (2026-12-13)
+
+The fourth run's `frag:` lines named it: every fragment frame that failed carried `flags=0x05`
+(`hasRecipient | isCompressed`) and a 2-byte original length in front of a DEFLATE stream, while
+the fragment that parsed carried `flags=0x01`. So the app compresses its handshake fragments —
+`205`-byte chunk + 13-byte header = 218 bytes expanded, 151 on the wire, which is only worth
+doing because the padded chunk is a run of `0x82`.
+
+`crates/bitchat-proto/src/inflate.rs` is now a hand-written RFC 1951 decoder: no `no_std`
+dependency, no allocator, canonical Huffman tables on the stack and **the caller's output buffer
+used as the back-reference dictionary** (so no 32 KiB LZ table — a distance beyond what has been
+written is a corrupt stream, which is also the bounds check). `Node::inflate_frame` expands a
+compressed frame in place and clears the flag, so fragments, announces and messages all take the
+uncompressed path afterwards.
+
+Evidence that it is right, not just plausible: the unit vectors are real `zlib` output, including
+a 218-byte fragment payload built to the shape the log shows; the node-level tests feed a
+compressed public message and a two-fragment compressed message through `Node::on_frame` and get
+the text out; and the existing sweeps (every truncation, every single-byte corruption) prove the
+decoder fails typed instead of panicking.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

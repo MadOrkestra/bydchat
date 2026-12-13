@@ -289,7 +289,7 @@ What to read in the log (every line starts with `P5 `):
 | `frame: ignored kind=0x… reason=… head=…` | the node dropped a frame and now says **why**: the mesh's verdict (duplicate, fragment pending, unknown type, bad signature, malformed, TTL expired), the type byte and the first 16 payload bytes — "ignored" alone cannot be acted on |
 | `unusable: …` | the frame decodes but nothing can be done with it: no session for the sender, an inner payload that will not parse, or a rebuilt frame that does not fit this binary's two 576-byte buffers |
 | `relay: no central/peripheral link …` | the mesh wanted a forward and there is no second link (always true with one phone) |
-| `status t=…s …` | every 10 s: links, per-role MTU, transport counters and the node's `frames`/`verified`/`bad_signatures`/`unverified` |
+| `status t=…s …` | every 10 s: links, per-role MTU, transport counters and the node's `frames`/`verified`/`bad_signatures`/`unverified`/`inflated`. `inflated` counts compressed frames expanded — a stock app compresses, so this rising is healthy |
 
 The **clock** is learnt, not assumed: this board has no RTC, and a stock peer drops frame
 timestamps more than ±120 s from its own time, so `bitchat_node::Clock` adopts
@@ -401,7 +401,7 @@ the board through the CH340 bridge and its tick line appeared on UART0 at 115200
 P1 and P2 passed on the same board the same day (§2, §3).
 
 `p5`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
-reports **592,112 / 4,128,768 bytes (14.34 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
+reports **597,280 / 4,128,768 bytes (14.47 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
 the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition. DRAM is the
 tight resource on this chip, not flash: `dram_seg` is 128 KB and holds `.data`, `.bss` **and**
 the main stack, and the node's static tables (22,936 bytes) plus the larger `#[esp_hal::main]`

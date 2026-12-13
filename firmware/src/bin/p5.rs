@@ -200,9 +200,13 @@ const FRAME_BUF: usize = OUT_BUF;
 /// not fit, so 512 plus a frame header is the number that matters and the slack keeps a body
 /// exactly 512 bytes long from being refused. See [`FRAME_BUF`] for why they match.
 ///
-/// DRAM is the binding constraint on this board (see [`HEAP_BYTES`]), so this is deliberately
-/// not 1 KB.
-const OUT_BUF: usize = 576;
+/// It is also where a **compressed** frame is expanded (`Node::inflate_frame` inflates into this
+/// buffer and rebuilds the frame), so it has to hold the *expanded* payload, not the compressed
+/// one: a stock peer compresses its fragments (`docs/bringup-log.md` §6f) at a 469-byte chunk,
+/// which expands to 13 + 469 = 482 of fragment payload — and a whole compressed frame can expand
+/// to `MAX_FRAME`. 1088 is that ceiling plus a header, and an expansion beyond it is refused as
+/// `Event::Unusable` rather than truncated.
+const OUT_BUF: usize = 1088;
 
 /// Our signed announce is put together here before it is sent: a v1 header (22 bytes) +
 /// announce TLVs (~83) + a 64-byte Ed25519 signature ≈ 169 bytes, which is exactly what the
@@ -2332,7 +2336,7 @@ async fn status_loop() {
                 None => (0, 0, 0, 0, 0),
             };
         p5!(
-            "status t={}s clock={}(offset={}ms) links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} linked_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
+            "status t={}s clock={}(offset={}ms) links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} linked_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={} inflated={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
             start.elapsed().as_secs(),
             clock_state(),
             clock_offset_ms(),
@@ -2356,6 +2360,7 @@ async fn status_loop() {
             bad_sigs,
             unverifiable,
             sessions,
+            node(|n| n.inflated_count()).unwrap_or(0),
             s.frames_in,
             s.frames_out,
             s.fragments_out,

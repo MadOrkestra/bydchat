@@ -27,6 +27,7 @@ pub mod ed25519;
 pub mod file;
 pub mod fragment;
 pub mod frame;
+pub mod inflate;
 pub mod inner;
 pub mod padding;
 pub mod peer_id;
