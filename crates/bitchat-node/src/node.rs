@@ -467,6 +467,11 @@ impl Node {
         }
     }
 
+    /// The peers we have tabled from announces: (peer id, nickname bytes).
+    pub fn peers(&self) -> impl Iterator<Item = ([u8; PEER_ID_LEN], &[u8])> {
+        self.mesh.peers.iter().map(|p| (p.id, p.nickname()))
+    }
+
     /// Store a group's shared key. Returns false when the table is full.
     pub fn join_group(&mut self, g: group::Group) -> bool {
         if let Some(slot) = self.groups.iter_mut().find(|s| s.is_none()) {

@@ -178,7 +178,11 @@ const HCI_SLOTS: usize = 4;
 /// still leaves ~22 KB unused. The status line prints live use: raise this against
 /// `heap_used=` and the stack figures rather than by guess. NVS/identity persistence will
 /// want heap too.
-const HEAP_BYTES: usize = 36 * 1024;
+// 32 KiB, not 36: the P7 UI future (screen redraw with its formatting temporaries) shares the
+// main stack with the two role loops, and at 36 KiB the UI build tripped the stack guard on
+// ProCpu within seconds of boot (2026-12-13). Runtime heap use is ~15-19 KB, so 32 KiB still
+// leaves ~13 KB free; the trade is documented at the top of this file's memory note.
+const HEAP_BYTES: usize = 32 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
 
@@ -542,6 +546,58 @@ static STATS: NonReentrantMutex<Stats> = NonReentrantMutex::new(Stats::new());
 
 fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
     STATS.with(f)
+}
+
+/// P7: run the touch UI instead of (only) the serial console. Build-time, like the identity:
+/// `BITCHAT_UI=1 cargo +esp build --bin p5`.
+const UI_ENABLED: bool = match option_env!("BITCHAT_UI") {
+    Some(v) => matches!(v.as_bytes(), b"1"),
+    None => false,
+};
+
+/// One line of the on-screen message log.
+struct UiLine {
+    peer: [u8; 8],
+    kind: u8,
+    len: usize,
+    text: [u8; 64],
+}
+
+struct UiLog {
+    lines: [Option<UiLine>; 12],
+    next: usize,
+}
+
+impl UiLog {
+    const fn new() -> Self {
+        Self {
+            lines: [const { None }; 12],
+            next: 0,
+        }
+    }
+}
+
+static UI_LOG: NonReentrantMutex<UiLog> = NonReentrantMutex::new(UiLog::new());
+static COMPOSE: NonReentrantMutex<([u8; 96], usize)> = NonReentrantMutex::new(([0u8; 96], 0));
+static SELECTED: NonReentrantMutex<Option<[u8; 8]>> = NonReentrantMutex::new(None);
+
+/// Record one delivered message for the screen (public, DM, group).
+fn ui_push(peer: [u8; 8], kind: u8, text: &[u8]) {
+    if !UI_ENABLED {
+        return;
+    }
+    let len = core::cmp::min(text.len(), 64);
+    let mut line = UiLine {
+        peer,
+        kind,
+        len,
+        text: [0u8; 64],
+    };
+    line.text[..len].copy_from_slice(&text[..len]);
+    UI_LOG.with(|log| {
+        log.lines[log.next] = Some(line);
+        log.next = (log.next + 1) % log.lines.len();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,6 +1709,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     return Action::Nothing;
                 }
             };
+            ui_push(from, kind, &text[..n]);
             p5!(
                 "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
                 from,
@@ -1753,6 +1810,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 }
                 _ => ("", ascii(&text[..n])),
             };
+            ui_push(from, 0x02, &out[..len]);
             if channel.is_empty() {
                 p5!(
                     "public: from={:02x?} ts={} len={} text=\"{}\"",
@@ -1846,6 +1904,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // A decrypted private group message (frame 0x25): the content is in `out[..len]`.
             let mut text = [0u8; TEXT_LOG];
             let n = sanitise(&out[..len], &mut text);
+            ui_push(from, 0x25, &text[..n]);
             p5!(
                 "group: from={:02x?} group={:02x?} nick=\"{}\" text=\"{}\"",
                 from,
@@ -2550,8 +2609,52 @@ async fn main(_spawner: Spawner) {
     let console_rx = console_rx.into_async();
     p5!("console: ready on UART0 at 115200 — type help and press enter");
 
-    // 8. Runner + both roles + status line + console, all forever.
-    let _ = join(
+    // 8. P7: the touch UI, when the build asks for it (BITCHAT_UI=1). Pins and calibration are
+    // bringup-log §4b / §3; the display and touch have their own SPI buses, so they do not
+    // disturb the radio or the console.
+    let ui = if UI_ENABLED {
+        use cyd_board::display::{Config as DisplayConfig, Display};
+        use cyd_board::touch::{Calibration, Raw};
+        use cyd_board::xpt2046::Touch;
+        use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+        use esp_hal::spi::master::{Config as SpiConfig, Spi};
+        use esp_hal::time::Rate;
+
+        let _bl = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
+        let dc = Output::new(peripherals.GPIO2, Level::Low, OutputConfig::default());
+        let cs = Output::new(peripherals.GPIO15, Level::High, OutputConfig::default());
+        let lcd_spi = Spi::new(
+            peripherals.SPI2,
+            SpiConfig::default().with_frequency(Rate::from_mhz(10)),
+        )
+        .expect("display spi")
+        .with_sck(peripherals.GPIO14)
+        .with_mosi(peripherals.GPIO13);
+        let mut display = Display::new(lcd_spi, dc, cs);
+        display.init(&DisplayConfig::default());
+        let t_cs = Output::new(peripherals.GPIO33, Level::High, OutputConfig::default());
+        let t_irq = Input::new(
+            peripherals.GPIO36,
+            InputConfig::default().with_pull(Pull::Up),
+        );
+        let t_spi = Spi::new(
+            peripherals.SPI3,
+            SpiConfig::default().with_frequency(Rate::from_khz(1000)),
+        )
+        .expect("touch spi")
+        .with_sck(peripherals.GPIO25)
+        .with_mosi(peripherals.GPIO32)
+        .with_miso(peripherals.GPIO39);
+        let touch = Touch::new(t_spi, t_cs, t_irq);
+        // silence the unused-calibration warning path: the loop builds its own
+        let _ = (Calibration::from_targets, Raw { x: 0, y: 0 });
+        Some(ui_loop(display, touch))
+    } else {
+        None
+    };
+
+    // 9. Runner + both roles + status line + console (+ UI), all forever.
+    let core = join(
         runner.run_with_handler(&EVENTS),
         join(
             peripheral_role(&stack),
@@ -2560,8 +2663,15 @@ async fn main(_spawner: Spawner) {
                 join(status_loop(), console_loop(console_rx)),
             ),
         ),
-    )
-    .await;
+    );
+    match ui {
+        Some(ui) => {
+            let _ = join(core, ui).await;
+        }
+        None => {
+            let _ = core.await;
+        }
+    }
 
     // Unreachable: every branch above loops forever.
     p5!("fatal: the host runner stopped; BLE is down");
@@ -3044,6 +3154,240 @@ async fn halt() -> ! {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// P7: the touch UI. Peer list on top, message log in the middle, an on-screen
+// keyboard at the bottom; SND sends the compose line as a DM to the selected
+// peer (or as a public digest when no peer is selected — the owner's rule that
+// a board never publishes content), CLR clears the line, << backspaces.
+// ---------------------------------------------------------------------------
+
+const KEY_ROWS: [&[u8]; 4] = [b"1234567890", b"qwertyuiop", b"asdfghjkl", b"zxcvbnm,."];
+/// Bottom row: wide keys, 60 px each: space, backspace, clear, send.
+const KEY_ROW4: [(&str, u8); 4] = [("_", b' '), ("<<", 8), ("CLR", 255), ("SND", 254)];
+const KEY_H: u16 = 24;
+const KEY_W: u16 = 24;
+const KEY_Y: u16 = 176;
+const PEER_ROWS: u16 = 5;
+const PEER_Y: u16 = 8;
+const LOG_Y: u16 = 64;
+const LOG_ROWS: u16 = 10;
+const COMPOSE_Y: u16 = 168;
+
+fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
+    let black = 0x0000u16;
+    let white = 0xFFFFu16;
+    let yellow = 0xFFE0u16;
+    let grey = 0x8410u16;
+    display.fill_screen(black);
+    let t = alloc::format!("bitchat {} - peers (tap = DM target)", NICKNAME);
+    display.draw_text(2, 0, &t, yellow, black);
+
+    // Peer rows.
+    let peers: alloc::vec::Vec<([u8; 8], alloc::string::String)> = node(|n| {
+        n.peers()
+            .map(|(id, nick)| {
+                (
+                    id,
+                    alloc::string::String::from_utf8_lossy(nick).into_owned(),
+                )
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    let selected = SELECTED.with(|s| *s);
+    for (i, (id, nick)) in peers.iter().take(PEER_ROWS as usize).enumerate() {
+        let y = PEER_Y + i as u16 * 10;
+        let (fg, bg) = if selected == Some(*id) {
+            (black, yellow)
+        } else {
+            (white, grey)
+        };
+        let line = alloc::format!("{} {:02x?}", nick, id);
+        display.draw_text(2, y, &line, fg, bg);
+    }
+
+    // Message log, newest last.
+    display.draw_text(2, LOG_Y - 8, "log:", grey, black);
+    let log: alloc::vec::Vec<([u8; 8], u8, alloc::string::String)> = UI_LOG.with(|log| {
+        let mut v = alloc::vec::Vec::new();
+        for slot in log.lines.iter().flatten() {
+            v.push((
+                slot.peer,
+                slot.kind,
+                alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
+            ));
+        }
+        v
+    });
+    for (i, (peer, kind, text)) in log.iter().rev().take(LOG_ROWS as usize).enumerate() {
+        let y = LOG_Y + i as u16 * 10;
+        let tag = match kind {
+            0x02 => "pub",
+            0x25 => "grp",
+            _ => "dm ",
+        };
+        let line = alloc::format!("{} {:02x?} {}", tag, peer, text);
+        display.draw_text(2, y, &line, white, black);
+    }
+
+    // Compose line.
+    let (buf, len) = COMPOSE.with(|c| *c);
+    let text = alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned();
+    let line = alloc::format!("> {}", text);
+    display.draw_text(2, COMPOSE_Y, &line, yellow, black);
+
+    // Keyboard.
+    for (r, row) in KEY_ROWS.iter().enumerate() {
+        for (c, ch) in row.iter().enumerate() {
+            let x = c as u16 * KEY_W;
+            let y = KEY_Y + r as u16 * KEY_H;
+            display.fill(
+                cyd_board::geom::Rect::new(x + 1, y + 1, KEY_W - 2, KEY_H - 2),
+                grey,
+            );
+            let label = alloc::format!("{}", *ch as char);
+            display.draw_text(x + 8, y + 8, &label, white, grey);
+        }
+    }
+    let y = KEY_Y + 4 * KEY_H;
+    for (i, (label, _code)) in KEY_ROW4.iter().enumerate() {
+        let x = i as u16 * 60;
+        display.fill(
+            cyd_board::geom::Rect::new(x + 1, y + 1, 58, KEY_H - 2),
+            grey,
+        );
+        display.draw_text(x + 14, y + 8, label, white, grey);
+    }
+}
+
+/// Handle one tap at panel coords; returns true if the screen changed.
+fn ui_tap(x: u16, y: u16) -> bool {
+    if (PEER_Y..PEER_Y + PEER_ROWS * 10).contains(&y) {
+        let idx = ((y - PEER_Y) / 10) as usize;
+        let peers: alloc::vec::Vec<[u8; 8]> =
+            node(|n| n.peers().map(|(id, _)| id).collect()).unwrap_or_default();
+        if let Some(id) = peers.get(idx) {
+            SELECTED.with(|s| *s = Some(*id));
+            p5!("ui: selected peer {:02x?} as the DM target", id);
+            return true;
+        }
+        return false;
+    }
+    if (KEY_Y..KEY_Y + 4 * KEY_H).contains(&y) {
+        let r = ((y - KEY_Y) / KEY_H) as usize;
+        let c = (x / KEY_W) as usize;
+        if let Some(ch) = KEY_ROWS.get(r).and_then(|row| row.get(c)) {
+            COMPOSE.with(|comp| {
+                if comp.1 < comp.0.len() {
+                    comp.0[comp.1] = *ch;
+                    comp.1 += 1;
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+    if (KEY_Y + 4 * KEY_H..KEY_Y + 5 * KEY_H).contains(&y) {
+        let i = (x / 60) as usize;
+        let Some((_label, code)) = KEY_ROW4.get(i) else {
+            return false;
+        };
+        match *code {
+            b' ' => COMPOSE.with(|c| {
+                if c.1 < c.0.len() {
+                    c.0[c.1] = b' ';
+                    c.1 += 1;
+                }
+            }),
+            8 => COMPOSE.with(|c| {
+                if c.1 > 0 {
+                    c.1 -= 1;
+                }
+            }),
+            255 => COMPOSE.with(|c| c.1 = 0),
+            254 => {
+                // SND: DM to the selected peer, else a public post of the digest.
+                let (buf, len) = COMPOSE.with(|c| *c);
+                if len == 0 {
+                    return false;
+                }
+                let text = alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned();
+                COMPOSE.with(|c| c.1 = 0);
+                match SELECTED.with(|s| *s) {
+                    Some(peer) => {
+                        p5!("ui: sending DM to {:02x?}: {}", peer, text);
+                        // aim the console's dm at that peer, then send
+                        LAST_SESSION.with(|s| *s = Some((peer, LinkId::central(0))));
+                        console_dm(&text, None);
+                    }
+                    None => {
+                        p5!("ui: posting digest of: {}", text);
+                        console_pub(&text);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
+    false
+}
+
+static UI_SEEN: NonReentrantMutex<usize> = NonReentrantMutex::new(0);
+
+fn ui_log_changed() -> bool {
+    let next = UI_LOG.with(|log| log.next);
+    UI_SEEN.with(|s| {
+        let old = *s;
+        *s = next;
+        old != next
+    })
+}
+
+/// The P7 loop: draw, poll the touchscreen, redraw only after a change.
+async fn ui_loop(
+    mut display: cyd_board::display::Display<'static>,
+    mut touch: cyd_board::xpt2046::Touch<'static>,
+) {
+    use cyd_board::touch::Calibration;
+    // Measured on this board, bringup-log section 3 run 2: raw corners at panel 24/216 x 24/296.
+    let cal = Calibration::from_targets(
+        cyd_board::touch::Raw { x: 3519, y: 495 },
+        cyd_board::touch::Raw { x: 549, y: 486 },
+        cyd_board::touch::Raw { x: 3429, y: 3390 },
+        cyd_board::touch::Raw { x: 536, y: 3443 },
+        [(24, 24), (216, 24), (24, 296), (216, 296)],
+    );
+    let mut dirty = true;
+    let mut was_pressed = false;
+    loop {
+        if dirty {
+            ui_draw(&mut display);
+            dirty = false;
+        }
+        let pressed = touch.pressed();
+        if pressed
+            && !was_pressed
+            && let Some((x, y)) = touch.read_panel(&cal)
+        {
+            p5!("ui: tap at ({},{})", x, y);
+            if ui_tap(x, y) {
+                dirty = true;
+            }
+        }
+        was_pressed = pressed;
+        if pressed {
+            while touch.pressed() {
+                Timer::after(Duration::from_millis(20)).await;
+            }
+        }
+        Timer::after(Duration::from_millis(40)).await;
+        if ui_log_changed() {
+            dirty = true;
+        }
+    }
+}
+
 // Peripheral role: TWO slots. Advertise the service, accept a connection, serve it, and speak
 // bitchat on it — twice, because a board has to be able to hold both the phone that dials it and
 // the other board that dials it.
