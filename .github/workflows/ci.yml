@@ -55,6 +55,12 @@ jobs:
           # command below passes `--target` explicitly to override it.
           workspaces: ". -> /tmp/target"
 
+      # First and cheapest: a lock file that disagrees with a manifest makes every
+      # `--locked` command below fail with the same unhelpful message, and the real cause
+      # (a dependency change committed without its Cargo.lock) is easier to spot here.
+      - name: lock file is in sync
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - name: cargo fmt
         run: cargo fmt --all --check
 
