@@ -555,6 +555,56 @@ const UI_ENABLED: bool = match option_env!("BITCHAT_UI") {
     None => false,
 };
 
+/// Which panel controller init to use. Build-time, like the identity: the classic yellow
+/// board is an ILI9341, the black/green "CYD2USB" boards (2.8" + resistive + micro-USB and
+/// USB-C) are ST7789s that need the CYD2USB start-up or they stay white (bringup-log §2).
+/// `BITCHAT_PANEL=cyd2usb cargo +esp build --bin p5`.
+/// Raw touch ranges for this board, `BITCHAT_CAL="x_min,x_max,y_min,y_max"`, as printed by
+/// `p2`'s calibration pass. Falls back to the yellow board's measured values.
+fn panel_calibration() -> [u16; 4] {
+    let text = match option_env!("BITCHAT_CAL") {
+        Some(v) => v,
+        None => return [549, 3519, 495, 3390],
+    };
+    let mut out = [0u16; 4];
+    let mut n = 0;
+    let mut acc: u32 = 0;
+    let mut seen_digit = false;
+    for b in text.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                acc = acc * 10 + (b - b'0') as u32;
+                seen_digit = true;
+            }
+            b',' | b' ' => {
+                if seen_digit && n < 4 {
+                    out[n] = acc.min(u16::MAX as u32) as u16;
+                    n += 1;
+                }
+                acc = 0;
+                seen_digit = false;
+            }
+            _ => {}
+        }
+    }
+    if seen_digit && n < 4 {
+        out[n] = acc.min(u16::MAX as u32) as u16;
+        n += 1;
+    }
+    if n == 4 { out } else { [549, 3519, 495, 3390] }
+}
+
+const PANEL: cyd_board::display::Panel = match option_env!("BITCHAT_PANEL") {
+    Some(v) => {
+        if matches!(v.as_bytes(), b"cyd2usb" | b"CYD2USB") {
+            cyd_board::display::Panel::Cyd2Usb
+        } else {
+            cyd_board::display::Panel::Ili9341
+        }
+    }
+    None => cyd_board::display::Panel::Ili9341,
+};
+
 /// One line of the on-screen message log.
 struct UiLine {
     peer: [u8; 8],
@@ -2667,7 +2717,10 @@ async fn main(_spawner: Spawner) {
         .with_sck(peripherals.GPIO14)
         .with_mosi(peripherals.GPIO13);
         let mut display = Display::new(lcd_spi, dc, cs);
-        display.init(&DisplayConfig::default());
+        display.init(&DisplayConfig {
+            panel: PANEL,
+            ..DisplayConfig::default()
+        });
         let t_cs = Output::new(peripherals.GPIO33, Level::High, OutputConfig::default());
         let t_irq = Input::new(
             peripherals.GPIO36,
@@ -3476,16 +3529,26 @@ async fn ui_loop(
     mut touch: cyd_board::xpt2046::Touch<'static>,
 ) {
     use cyd_board::touch::Calibration;
-    // Measured on this board, bringup-log section 3 run 2: raw corners at panel 24/216 x 24/296.
-    // Extended to the panel edges: the panel has no dead zone, but `map` clamps raw to the
-    // anchor span, which made the outer 24 px unreachable (left keyboard column, top room row).
-    let cal = Calibration::from_targets(
-        cyd_board::touch::Raw { x: 3519, y: 495 },
-        cyd_board::touch::Raw { x: 549, y: 486 },
-        cyd_board::touch::Raw { x: 3429, y: 3390 },
-        cyd_board::touch::Raw { x: 536, y: 3443 },
-        [(24, 24), (216, 24), (24, 296), (216, 296)],
-    )
+    // Touch calibration. The anchors are the inset targets p2 draws (panel 24/216 x 24/296),
+    // and the raw ranges come from `BITCHAT_CAL="x_min,x_max,y_min,y_max"` — the numbers p2
+    // prints on that board — defaulting to the yellow board's measured values (bringup-log
+    // §3 run 2). Extended to the panel edges: the panel has no dead zone, but `map` clamps
+    // raw to the anchor span, which made the outer 24 px unreachable (left keyboard column,
+    // top room row).
+    let [x_min, x_max, y_min, y_max] = panel_calibration();
+    let cal = Calibration {
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        x_at_min: 216,
+        x_at_max: 24,
+        y_at_min: 24,
+        y_at_max: 296,
+        swap: false,
+        invert_x: true,
+        invert_y: false,
+    }
     .extend_to_edges(240, 320);
     let mut dirty = true;
     let mut was_pressed = false;

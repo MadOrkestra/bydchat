@@ -20,11 +20,27 @@ use crate::{PANEL_H, PANEL_W};
 /// Longest single glyph cell: advance × line pitch, in pixels.
 const CELL_PX: usize = GLYPH_ADVANCE as usize * LINE_ADVANCE as usize;
 
+/// Which controller init the panel needs. The pins are identical on both; only the
+/// start-up sequence differs, and a wrong sequence leaves the glass white with the
+/// backlight on (bringup-log §1e/§2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Panel {
+    /// The classic CYD: ILI9341-family, MADCTL MX|BGR. Confirmed on the yellow board.
+    #[default]
+    Ili9341,
+    /// The `CYD2USB` flavour (2.8" + resistive touch + micro-USB *and* USB-C): an ST7789
+    /// that wants BGR with no mirror, `RAMCTRL 0xB0`, its own porches/gammas and
+    /// inversion **off** (witnessmenow/ESP32-Cheap-Yellow-Display `DisplayConfig/CYD2USB`).
+    Cyd2Usb,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Config {
     /// Send INVON. ST7789-class IPS panels usually want `true`, ILI9341-class `false`
     /// (which is the default). Measured on hardware: bringup-log §2.
     pub inverted: bool,
+    /// Which controller init to run.
+    pub panel: Panel,
 }
 
 pub struct Display<'d> {
@@ -69,6 +85,13 @@ impl<'d> Display<'d> {
     /// MX|BGR (0x48 — confirmed on this panel: docs/bringup-log.md §2), inversion per
     /// config, display on.
     pub fn init(&mut self, config: &Config) {
+        match config.panel {
+            Panel::Ili9341 => self.init_ili9341(config),
+            Panel::Cyd2Usb => self.init_cyd2usb(config),
+        }
+    }
+
+    fn init_ili9341(&mut self, config: &Config) {
         self.cs.set_low();
         wait_ms(20);
         self.cmd(0x01); // software reset
@@ -82,6 +105,55 @@ impl<'d> Display<'d> {
         wait_ms(10);
         self.cmd(0x29); // display on
         wait_ms(50);
+        self.cs.set_high();
+    }
+
+    /// The `CYD2USB` ST7789 start-up, transcribed from TFT_eSPI's `ST7789_Init.h` with the
+    /// CYD2USB settings (`TFT_RGB_ORDER TFT_BGR`, `TFT_INVERSION_OFF`). The reference
+    /// sequence paints red first, before the sleep-out; kept, because the panel was
+    /// confirmed to come up with it on hardware (bringup-log §2, 2026-12-14).
+    fn init_cyd2usb(&mut self, config: &Config) {
+        self.cs.set_low();
+        // The reference sequence paints red before waking the panel. `fill` releases CS on
+        // the way out, so take it back — otherwise everything below is sent to a
+        // de-selected panel and the glass stays white (found on hardware 2026-12-14).
+        self.fill(Rect::new(0, 0, PANEL_W, PANEL_H), 0xF800);
+        self.cs.set_low();
+        self.cmd(0x11); // sleep out
+        wait_ms(120);
+        self.cmd(0x13); // normal display mode on
+        self.cmd_data(0x36, &[0x08]); // MADCTL: BGR only, no mirror
+        self.cmd_data(0xB6, &[0x0A, 0x82]); // display function control
+        self.cmd_data(0xB0, &[0x00, 0xE0]); // RAM control
+        self.cmd_data(0x3A, &[0x55]); // 16 bits per pixel
+        wait_ms(10);
+        self.cmd_data(0xB2, &[0x0C, 0x0C, 0x00, 0x33, 0x33]); // porch control
+        self.cmd_data(0xB7, &[0x35]); // gate control
+        self.cmd_data(0xBB, &[0x28]); // VCOMS
+        self.cmd_data(0xC0, &[0x0C]); // LCM control
+        self.cmd_data(0xC2, &[0x01, 0xFF]); // VDV and VRH enable
+        self.cmd_data(0xC3, &[0x10]); // VRH set
+        self.cmd_data(0xC4, &[0x20]); // VDV set
+        self.cmd_data(0xC6, &[0x0F]); // frame rate control
+        self.cmd_data(0xD0, &[0xA4, 0xA1]); // power control
+        self.cmd_data(
+            0xE0,
+            &[
+                0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x32, 0x44, 0x42, 0x06, 0x0E, 0x12, 0x14, 0x17,
+            ],
+        ); // positive gamma
+        self.cmd_data(
+            0xE1,
+            &[
+                0xD0, 0x00, 0x02, 0x07, 0x0A, 0x28, 0x31, 0x54, 0x47, 0x0E, 0x1C, 0x17, 0x1B, 0x1E,
+            ],
+        ); // negative gamma
+        self.cmd(if config.inverted { 0x21 } else { 0x20 }); // CYD2USB: inversion off
+        self.cmd_data(0x2A, &[0x00, 0x00, 0x00, 0xEF]); // column window 0..239
+        self.cmd_data(0x2B, &[0x00, 0x00, 0x01, 0x3F]); // row window 0..319
+        wait_ms(120);
+        self.cmd(0x29); // display on
+        wait_ms(120);
         self.cs.set_high();
     }
 

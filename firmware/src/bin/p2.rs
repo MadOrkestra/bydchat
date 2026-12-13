@@ -34,6 +34,20 @@ use esp_hal::main;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
 use esp_hal::time::{Duration, Instant, Rate};
 
+/// Which panel controller init to use — build-time, like the identity. The yellow board is
+/// an ILI9341; the black/green CYD2USB boards are ST7789s that need the CYD2USB start-up
+/// (`BITCHAT_PANEL=cyd2usb`), otherwise they stay white (bringup-log §2).
+const PANEL: cyd_board::display::Panel = match option_env!("BITCHAT_PANEL") {
+    Some(v) => {
+        if matches!(v.as_bytes(), b"cyd2usb" | b"CYD2USB") {
+            cyd_board::display::Panel::Cyd2Usb
+        } else {
+            cyd_board::display::Panel::Ili9341
+        }
+    }
+    None => cyd_board::display::Panel::Ili9341,
+};
+
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[panic_handler]
@@ -188,7 +202,10 @@ fn main() -> ! {
         }
     };
     let mut display = Display::new(lcd_spi, dc, cs);
-    display.init(&Config::default());
+    display.init(&Config {
+        panel: PANEL,
+        ..Config::default()
+    });
 
     // Touch: VSPI (SPI3), its own bus — see bringup-log §4b.
     let t_cs = Output::new(p.GPIO33, Level::High, OutputConfig::default());

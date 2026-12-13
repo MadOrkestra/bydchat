@@ -1,6 +1,11 @@
 # STATUS — read this first
 
-**Last updated:** 2026-12-14 (late session). P0–P7 are implemented and hardware-tested:
+**Last updated:** 2026-12-14 (late session). **Display solved for all three boards**: the
+green (`ec:64:c9:90:f9:28`) and black (`c0:cd:d6:85:75:9c`) boards are the **CYD2USB**
+flavour — same pins as the yellow board but an **ST7789** panel that needs the CYD2USB
+start-up (`BITCHAT_PANEL=cyd2usb`) or it stays white. Their touch is the XPT2046 and works;
+each board carries its own calibration (`BITCHAT_CAL=x_min,x_max,y_min,y_max`, measured by
+`p2`). All three now run the P7 UI with touch. See `bringup-log.md` §1c/§1e/§2. P0–P7 are implemented and hardware-tested:
 `p5` links to the phone and to a second board at once (two peripheral slots), Noise XX
 completes, DMs/receipts/queued-offline all work board-to-board, public flooding and
 `#channels` work, group chats (frame `0x25`, ChaCha20-Poly1305) work board-to-board, and

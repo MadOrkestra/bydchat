@@ -105,8 +105,14 @@ impl Calibration {
     /// value that changes most is the one that runs horizontally in raw space. If that is
     /// the "y" sample, the wiring is swapped.
     pub fn from_targets(tl: Raw, tr: Raw, bl: Raw, _br: Raw, targets: [(u16, u16); 4]) -> Self {
-        let dx = tl.x.abs_diff(tr.x) as u32 + tl.x.abs_diff(bl.x) as u32;
-        let dy = tl.y.abs_diff(tr.y) as u32 + tl.y.abs_diff(bl.y) as u32;
+        // Swap is decided from the TOP edge alone: that edge is horizontal on the glass, so
+        // whichever raw axis moves most along it is the horizontal one. Summing both edges
+        // (the old rule) mis-reads a panel whose vertical raw span happens to exceed its
+        // horizontal span, and then the whole transform comes out rotated — measured on the
+        // CYD2USB boards 2026-12-14: across the top edge x moved 2,904 counts while y moved
+        // 15, but y's total span (3,157) beat x's (2,973) and the fit was 344 px out.
+        let dx = tl.x.abs_diff(tr.x) as u32;
+        let dy = tl.y.abs_diff(tr.y) as u32;
         let swap = dy > dx;
 
         // In raw space, "horizontal" is y when swapped.
@@ -326,6 +332,30 @@ mod tests {
     fn median_needs_one_plausible_sample() {
         assert_eq!(median(&[0, 0x0FFF, 0, 0, 0]), None);
         assert_eq!(median(&[1500]), Some(1500));
+    }
+
+    /// Axis-swap detection from the top edge only (2026-12-14, CYD2USB boards).
+    ///
+    /// Measured taps on the green board: TL (3528, 464), TR (624, 449), BL (3550, 3595),
+    /// BR (555, 3606). Across the top edge raw x moves 2,904 counts and raw y moves 15 — so
+    /// the axes are NOT swapped — but the vertical span (3,157) exceeds the horizontal span
+    /// (2,973), which made the old two-edge rule choose `swap = true` and fit the transform
+    /// 344 px off. The fit must come out unswapped and tight.
+    #[test]
+    fn swap_is_decided_from_the_top_edge_not_the_total_span() {
+        let taps = [
+            Raw { x: 3528, y: 464 },
+            Raw { x: 624, y: 449 },
+            Raw { x: 3550, y: 3595 },
+            Raw { x: 555, y: 3606 },
+        ];
+        let cal = Calibration::from_targets(taps[0], taps[1], taps[2], taps[3], INSET_TARGETS);
+        assert!(
+            !cal.swap,
+            "top edge says unswapped; the total-span rule said swapped"
+        );
+        let worst = worst_corner_error(&cal, taps, INSET_TARGETS, (240, 320)).unwrap();
+        assert!(worst <= 10, "corner taps land {worst}px from their targets");
     }
 
     /// The P7 keyboard bug (2026-12-14): anchors inset at 24/216 px made `map` clamp every

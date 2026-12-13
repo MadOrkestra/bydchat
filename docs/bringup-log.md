@@ -80,8 +80,9 @@ P0 on those two.
 | `6c:c8:40:5c:54:fc` | **yellow** | primary (c1) until 2026-12-14 | panel driven correctly, XPT2046 touch works, calibration in §3 measured on this board | the outlier — full P7 UI acceptance ran here |
 | `00:70:07:81:4b:ec` | — | secondary (old c2) | white screen (backlight on, no image), no touch response | radio-only test node |
 | `c0:cd:d6:85:75:9c` | — | secondary (previous c2) | white screen, no touch response — same symptom as the old secondary | radio-only test node |
-| `ec:64:c9:90:f9:28` | **green** (owner, 2026-12-14, "I think" — low confidence), on `/dev/ttyUSB0` | new primary, probe target | **probed 2026-12-14**: backlight responds (panel lights/darkens on the BL steps) but the panel stays **white** through every pinned candidate — see §1d | radio-only test node; UI only on the yellow board |
-| `00:70:07:81:4b:ec` | **black** (re-enumerated on `/dev/ttyUSB1` 2026-12-14 after replug) | new secondary | same probe result as the green board: backlight works, no image (§1d) | radio-only test node |
+| `ec:64:c9:90:f9:28` | **green**, on `/dev/ttyUSB0` | CYD2USB node c1 | CYD2USB ST7789 start-up, XPT2046 touch, both confirmed 2026-12-14 (§2) | full node: P7 UI + touch + mesh |
+| `c0:cd:d6:85:75:9c` | **black** (the two-USB unit swapped in 2026-12-14), on `/dev/ttyUSB1` | CYD2USB node c2 | same as green; own touch calibration (§2) | full node |
+| `00:70:07:81:4b:ec` | black (retired unit, unplugged) | — | never showed an image under any init; that unit was swapped out | retired |
 
 ## 1d. The green and black boards' panels are not on the classic-CYD SPI map (2026-12-14)
 
@@ -159,12 +160,13 @@ Follow-ups after the black board was swapped for another two-USB unit (`c0:cd:d6
   slot) and again on the fresh board; replaying that combination alone, and replaying it
   with the ILI9341-full prelude, is white. Treated as a transition artefact.
 
-**Status: unresolved, and out of software guesses.** The display answers no controller
-init that exists for a 240x320 panel, no read-id, and no touch controller is present on
-any documented pin pair. What would settle it, in order of value: the **seller's demo
-.bin** (flash it back, then read its configuration or its behaviour), a photo of the LCD
-ribbon and its seating, or a return/exchange. The boards remain usable as **radio-only
-nodes**, and all UI work continues on the yellow board.
+**Status: SOLVED (2026-12-14).** The boards are the **CYD2USB** flavour — 2.8" + resistive
+touch + micro-USB *and* USB-C, which witnessmenow's decision tree classifies as "CYD, but
+CYD2USB flavor". Same pins as the yellow board, but an **ST7789** panel that stays white
+under any ILI9341 init; its CYD2USB start-up (see §2) paints. Touch is the XPT2046 on
+25/32/39/33 as expected — the earlier "no touch" reading came from a mapping bug, not from
+absent hardware. Both boards now run the P7 UI with working touch, using per-board
+calibrations (`BITCHAT_CAL`) from `p2`.
 
 ## 2. Display
 
@@ -195,6 +197,41 @@ nodes**, and all UI work continues on the yellow board.
 | Raw span | x 2942 counts across 192 px of travel ≈ 15.3 counts/px; y 3015 counts across 272 px ≈ 11.1 counts/px — so one count is well under a pixel and the panel is not the limiting factor, the fingertip is | derived from the corner taps above |
 | Raw sample quality | samples reach the rails (**x 0…2719, y 1342…4095** in the touch window), i.e. invalid readings are mixed in with real ones: the P2 driver must settle/discard (dummy clock, discard first conversion, median of N) | probe step 7, 2026-12-12 |
 | Dead zone | **there is none — on the hardware.** The XPT2046 keeps reporting plausible values past the outermost calibration anchors all the way to the panel edge (raw x≈3890 at pixel 0 is a real reading, not a rail). The 24 px edge dead zone seen in the P7 UI on 2026-12-14 was an artifact of the mapper, not the panel: `Calibration::map` clamped raw to the anchor span, so every edge tap collapsed onto the anchor pixel (x=24) and the left keyboard column (x=0..23) was unreachable. Fixed by `Calibration::extend_to_edges`, which extrapolates the same linear map to the panel edges; host test `extend_to_edges_keeps_anchors_and_unlocks_the_edges` | code analysis + host test, 2026-12-14 |
+
+**Solved 2026-12-14: the black and green boards are the `CYD2USB` flavour.** Same pins as
+the yellow board, but the panel is an **ST7789** that needs the CYD2USB start-up
+(`witnessmenow/ESP32-Cheap-Yellow-Display`, `DisplayConfig/CYD2USB/User_Setup.h`:
+`ST7789_DRIVER`, `TFT_RGB_ORDER TFT_BGR`, `TFT_INVERSION_OFF`, BL 21, 14/13/12, CS 15,
+DC 2, RST -1, HSPI), transcribed from TFT_eSPI's `ST7789_Init.h`: SLPOUT, NORON,
+MADCTL **0x08** (BGR, no mirror), `0xB6`=0A 82, RAMCTRL `0xB0`=00 E0, COLMOD 0x55,
+PORCTRL 0C 0C 00 33 33, GCTRL 35, VCOMS 28, LCMCTRL 0C, VDVVRHEN 01 FF, VRHS 10,
+VDVSET 20, FRCTR2 0F, PWCTRL1 A4 A1, the two 14-byte gamma tables, INVON then INVOFF,
+CASET/RASET 0..239 / 0..319, DISPON — plus the reference's red pre-fill before the
+sleep-out. Confirmed on both boards: RED, GREEN, BLUE and WHITE all paint.
+
+Two bugs found while porting it into `crates/cyd-board`:
+
+- `Display::fill` releases CS on return, so the init's red pre-fill de-selected the panel
+  and every following command was dropped — the glass stayed white. The init now takes CS
+  back after the pre-fill.
+- `Calibration::from_targets` decided the axis swap from the sum of both edges; on these
+  panels the vertical raw span (~3,157 counts) is slightly larger than the horizontal
+  (~2,973), so it chose swapped and the fit was 344 px out. It now compares the **top
+  edge** only (x moved 2,904 counts there, y moved 15). Host test
+  `swap_is_decided_from_the_top_edge_not_the_total_span`.
+
+Touch calibrations measured with `p2` on each board (12/12 buttons hit, worst offset
+15–16 px; anchors at panel 24/216 x 24/296, swap=false, invert_x=true, invert_y=false):
+
+| Board | MAC | x_min | x_max | y_min | y_max | self-check |
+|---|---|---|---|---|---|---|
+| green | `ec:64:c9:90:f9:28` | 608 | 3494 | 484 | 3624 | 4 px |
+| black | `c0:cd:d6:85:75:9c` | 481 | 3416 | 469 | 3513 | 6 px |
+| yellow | `6c:c8:40:5c:54:fc` | 549 | 3519 | 495 | 3390 | 12/12, worst 13 px |
+
+Build selection: `BITCHAT_PANEL=cyd2usb` picks the ST7789 start-up, `BITCHAT_CAL=x_min,
+x_max,y_min,y_max` supplies the board's touch ranges. Both boards run the P7 UI with
+working touch (owner-confirmed 2026-12-14).
 
 ## 4. Pin map: candidates, then the confirmed table
 
