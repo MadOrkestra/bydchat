@@ -18,9 +18,17 @@ use bitchat_proto::fragment;
 pub const MAX_CONCURRENT: usize = 4;
 /// Largest frame that can be reassembled here. Above this the frame has to be rejected:
 /// there is no allocator to grow into.
-pub const MAX_FRAME: usize = 4096;
-/// Fragments one assembly may have. 4096 / 64 = 64, so this matches the buffer at our
-/// own chunk size and still bounds the bookkeeping.
+///
+/// 1024, not upstream's 1 MiB, and not the 4096 this started at. A frame can only be as large
+/// as the characteristic that carried it: this board's GATT value is 512 bytes and the ATT MTU
+/// the phone negotiates is 251, so 1024 already covers twice the largest frame any peer can
+/// hand us. The ceiling is not free — every slot owns `MAX_FRAME` bytes of `.bss` on a board
+/// with no PSRAM, and four 4 KiB slots were 16 KiB of DRAM spent on frames that cannot arrive
+/// (and, on the first `p5` boot, a `.bss` large enough to make the node's own construction
+/// overflow the stack). A set that claims more is `Error::TooLarge`, logged as unusable.
+pub const MAX_FRAME: usize = 1024;
+/// Fragments one assembly may have. 1024 / 64 = 16, so this matches the buffer at our own
+/// chunk size and still bounds the bookkeeping: a peer using 208-byte chunks needs six.
 pub const MAX_FRAGMENTS: usize = MAX_FRAME / 64;
 /// Assemblies older than this are dropped. Upstream: 30 s.
 pub const TIMEOUT_MS: u64 = 30_000;

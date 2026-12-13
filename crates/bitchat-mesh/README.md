@@ -10,7 +10,7 @@ because the board has 520 KB of SRAM, ~320 KB of it usable DRAM, and no PSRAM
 | Module | State |
 |---|---|
 | `dedup` | upstream's key `<sender>-<timestamp>-<type>-<SHA256(payload)[0:4]>` as one fixed-size `Key` (`sender` 8 bytes, `timestamp` 8, `type` 1, first four bytes of the payload hash); fixed 64-entry table, 300 s window, duplicates counted, evictions counted |
-| `reassembly` | fragment sets: 4 concurrent assemblies, 30 s timeout, 4 KB frame ceiling, `index < total` enforced, repeated fragments counted and ignored, chunks compacted into index order on completion |
+| `reassembly` | fragment sets: 4 concurrent assemblies, 30 s timeout, 1 KB frame ceiling (twice the largest frame a 512-byte GATT value can carry), `index < total` enforced, repeated fragments counted and ignored, chunks compacted into index order on completion |
 | `peer` | the announce-derived table: 8 slots, nickname truncated at 24 bytes, keys and capabilities copied in, and the one check that matters — the frame's sender must equal `SHA-256(noise key)[0..8]` or the announce is refused |
 | `node` | one frame in, one decision out: dedup, **signature check**, announce → table, leave (`0x03`) → drop the peer, message → deliver *and* flood, fragment → reassemble then re-enter, TTL decremented in place, unknown types counted and relayed. `Stats` counters for a single log line, and `build_announce`/`build_message` produce *signed* frames (`Scratch` carries the two buffers a build needs) |
 
@@ -29,7 +29,8 @@ from the peer table. Three outcomes, and the middle one is the interesting one:
 Unsigned frames are still accepted (upstream does not oblige every type to be signed), but
 they never count as verified, so the log distinguishes "trusted" from "tolerated". The
 verification preimages are the two `bitchat-proto::signing` defines, and `Node::on_frame`
-keeps 4 KB of stack for them; the firmware task stack is sized accordingly.
+keeps the signing preimage (`MAX_PREIMAGE_LEN`, ~2 KB) on the stack for them; the firmware
+sizes its buffers and task stack accordingly.
 
 ## Why the key is not the whole frame
 

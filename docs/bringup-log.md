@@ -239,6 +239,35 @@ Two smaller findings for later phases: the app writes packets larger than the
 plus notifications; and `gatt: other request (no handle accessor in 0.8)` is
 `trouble-host` 0.8 lacking accessors, not a protocol error.
 
+## 6c. First P5 run — the node's own construction overflows the stack (2026-12-13)
+
+Owner-flashed `p5` (the first binary that is a bitchat peer). It did **not** get as far
+as the radio: it panicked ~300 ms after the second-stage bootloader handed over.
+
+```text
+P5 panic: panicked at esp-hal-1.3.0/src/soc/mod.rs:457:5:
+stack pointer out of range: sp=0x3ffd4dc0, bottom=0x3ffda320, top=0x3ffe0000
+```
+
+| Fact | Evidence |
+|---|---|
+| The stack guard works and our panic handler runs | the line above is *our* handler printing esp-hal's message; the board then idled instead of rebooting |
+| The stack overflowed by one node-sized temporary | `bottom − sp = 0x5560 = 21,856` bytes below the stack region, against `size_of::<bitchat_node::Node>() = 22,936` at that build |
+| Why: the node was built *after* the host stack and the GATT tables | `let mut resources = HostResources::new()` and the server tables were already live in `main`'s frame when `node_init()` ran; `Some(Node::new(identity))` then needed a whole-node temporary, and `dram_seg` had only 48 bytes of slack |
+| `.stack` is not a configured size — it is whatever `.data` + `.bss` leave | 23,968 bytes at the time; `llvm-size -A` now reports 37,024 after the fix below |
+| Two root causes, both real | the node was 22,936 bytes dominated by the fragment reassembler's **4 × 4 KiB** slots for frames that can never arrive (a 512-byte characteristic cannot deliver 4 KiB), and the temporary was built at the worst point in `main` |
+
+Fixes, in the order they matter: `bitchat_mesh::reassembly::MAX_FRAME` is **1024** (twice the
+largest frame a 512-byte GATT value can carry) so the node is **9,688 bytes**; `node_init()`
+now runs as the first thing `main` does, before the allocator and the host stack; and a host
+test (`the_node_fits_the_stack_that_has_to_hold_a_temporary_of_it`) holds the budget so a
+future field cannot silently break the boot again. The boot log now prints the node's size.
+
+**Lesson recorded for the rest of the port:** on this chip the stack is the leftover of DRAM
+after `.data` and `.bss`, `esp-rtos` runs the embassy executor *on that stack* (so a
+function-local array is stack, not future), and a value returned by value needs stack the
+size of the value. Build large statics first, and count the temporary.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

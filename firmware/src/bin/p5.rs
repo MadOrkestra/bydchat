@@ -150,16 +150,17 @@ const HCI_SLOTS: usize = 4;
 /// 48 KiB rather than `p3`'s 72 KiB, and the reason is a measurement, not a preference:
 /// `dram_seg` on the classic ESP32 is 128 KB (`esp-bootloader-esp-idf`'s `memory.x`:
 /// `192K − RESERVE_DRAM`, the BT stack's reservation) and it has to hold `.data`, `.bss`
-/// **and** the main stack. `p3` at 72 KiB had ~28 KB of stack left and no node; this binary
-/// adds one `bitchat_node::Node` (22,936 bytes of RAM, dominated by the fragment
-/// reassembler's 4 × 4 KB), a bigger `#[esp_hal::main]` future (the two role futures live in
-/// a static pool) and the 512-byte characteristic, and at 72 KiB, then 64 KiB, it overflowed
-/// the region (by 4,704 bytes, then past the linker's 8 KB minimum-stack assertion). At
-/// 48 KiB it links with a stack that can take `Node::on_frame`'s 4 KB of signing preimage on
-/// top of everything else — see the phase report for the exact measured numbers. `p3`'s own
-/// run measured 14,752 of 73,728 bytes live (`logs/flash-p3-run1-2026-12-13.log`), so this
-/// still leaves more than 3x headroom, and the status line prints live use: raise this
-/// against `heap_used=` rather than by guess. NVS/identity persistence will want heap too.
+/// **and** the main stack — the stack is whatever is left over, so every KiB of heap is a KiB
+/// the stack does not get. At 72 KiB and then 64 KiB this binary overflowed the region (by
+/// 4,704 bytes, then past the linker's 8 KB minimum-stack assertion); at 48 KiB
+/// `.bss` is 75,104 bytes and the linker leaves `.stack` 37,024 (`llvm-size -A`), which is
+/// what `main`, both role tasks and every temporary in them share — `esp-rtos` runs the
+/// embassy executor on the main stack, so a function-local array is stack, not future.
+/// The node is now 9,688 bytes (`Node` size is printed at boot), so 48 KiB also leaves the
+/// stack room for a node-sized temporary; `p3`'s run measured 14,752 of 73,728 bytes of heap
+/// live (`logs/flash-p3-run1-2026-12-13.log`), i.e. 3x headroom here. The status line prints
+/// live use: raise this against `heap_used=` and the stack figures rather than by guess.
+/// NVS/identity persistence will want heap too.
 const HEAP_BYTES: usize = 48 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
@@ -1234,6 +1235,19 @@ async fn main(_spawner: Spawner) {
     // monitor, nothing below it ran and the problem is the console, not BLE.
     p5!("boot: esp-hal init ok (cpu 240MHz, ble_lp_clk=Xtal)");
 
+    // 0. The node first, and for a stack reason rather than a hardware one: `Node::new` returns
+    //    the whole node by value, so it exists as a temporary before it is written into the
+    //    static, and that temporary is as large as the node. Built here it sits on a `main`
+    //    frame that holds nothing else yet; built after `HostResources` and the GATT tables it
+    //    overflows the main stack (which is what the first `p5` boot did: sp 21,856 bytes below
+    //    the stack bottom, i.e. one node-sized temporary). Nothing in it touches the radio,
+    //    the heap or the scheduler, so the order is free.
+    node_init();
+    p5!(
+        "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
+        core::mem::size_of::<Node>()
+    );
+
     // 1. Allocator first: the controller, the HCI transport and trouble-host all allocate.
     esp_alloc::heap_allocator!(size: HEAP_BYTES);
 
@@ -1299,9 +1313,8 @@ async fn main(_spawner: Spawner) {
         GATT_VALUE_LEN
     );
 
-    // 6. The node, built before any task can see a frame, from the development constants at
-    //    the top of this file.
-    node_init();
+    // 6. What the node became — it was built at the top of `main` (step 0), before any task
+    //    could see a frame, from the development constants at the top of this file.
     match node(|n| n.peer_id()) {
         Some(peer_id) => p5!(
             "node: peer_id={:02x?} nickname=\"{}\" (identity is a compiled-in development constant; NVS is the next step)",

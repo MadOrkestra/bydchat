@@ -657,3 +657,28 @@ fn a_public_message_from_an_unknown_author_is_delivered_but_counted() {
     assert_eq!(&text, b"nobody has met me");
     assert_eq!(phone.stats().unverifiable, before.unverifiable + 1);
 }
+
+/// The node has to fit a stack that also has to hold a temporary of it.
+///
+/// `Node::new` returns the whole node by value, so wherever it is called the compiler needs
+/// room for a value that size before it lands in a static. The first `p5` boot proved what
+/// happens otherwise: on a 23.8 KB main stack the 22.9 KB temporary walked `sp` 21,856 bytes
+/// past the bottom and esp-hal's guard panicked before the radio was even up. This test is the
+/// budget, so a future field cannot quietly break the boot. It is 9,688 bytes today; 12 KiB
+/// leaves room for the temporary, the caller's frame and its arguments on the smallest stack
+/// the linker will hand the firmware (24 KB at a 48 KiB heap).
+#[test]
+fn the_node_fits_the_stack_that_has_to_hold_a_temporary_of_it() {
+    let size = core::mem::size_of::<Node>();
+    assert!(
+        size <= 12 * 1024,
+        "Node is {size} bytes; the main stack is ~24 KB and has to hold a temporary of it"
+    );
+    // The largest piece is the reassembler's static slots (`MAX_FRAME` per slot), so name it.
+    let reassembly = bitchat_mesh::reassembly::MAX_FRAME * bitchat_mesh::reassembly::MAX_CONCURRENT;
+    assert!(
+        size > reassembly,
+        "the reassembler's {reassembly} bytes are not the bulk of {size}, which is fine but means \
+         the budget above needs re-checking"
+    );
+}
