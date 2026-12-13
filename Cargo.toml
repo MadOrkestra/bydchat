@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["firmware", "crates/cyd-board", "crates/bitchat-proto", "crates/bitchat-mesh"]
+members = ["firmware", "crates/cyd-board", "crates/bitchat-proto", "crates/bitchat-mesh", "crates/bitchat-noise"]
 
 # `cargo build` from the repo root builds the firmware only. Pure crates
 # (bitchat-proto, bitchat-noise, cyd-board) join later and are built/tested on the
