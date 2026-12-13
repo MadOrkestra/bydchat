@@ -107,6 +107,15 @@ peer, and the only reference implementation we can talk to. Plan of record:
   and the app writes back our announces. Costs measured on the board: node 9,680 bytes of
   static RAM, 14,752 of 49,152 bytes of heap in use, image 596,528 bytes (14.45 %).
   Not yet seen: a `pm:` line — the private message is the one path still unproven.
+- **Two boards, and the app lists both (2026-12-13, `bringup-log.md` §6za).** A second CYD
+  (`00:70:07:81:4b:ec`) runs the same `p5` with its own identity generation, so the bench now
+  has **c1** and **c2** as two distinct peers (`BITCHAT_IDENTITY_GEN` / `BITCHAT_NICKNAME`, both
+  build-time). Fixing that exposed the real reason the app said "nobody around": the announce was
+  built at link-up, before any frame arrived, so its stamp was our uptime (~1970) and the app
+  dropped it; the 30 s refresh that would have corrected it usually never ran, because the phone
+  ends central-role links at 25–30 s. `p5` now re-announces on the tick that follows the clock
+  being adopted — both boards appear in the app after that. Still unproven: a **c1↔c2** link,
+  which needs the phone out of the picture (a live link makes `p5` drop its advertiser).
 - **Touch quality is not the risk it looks like.** 15.3 counts/px horizontally and
   11.1 vertically means the controller resolves ~1/15 of a pixel, so the fingertip is the
   only error source; 64 px buttons are comfortable. Freehand drawing was dropped from the

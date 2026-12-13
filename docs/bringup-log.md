@@ -894,6 +894,42 @@ so it shrank the main stack enough that the node-sized temporary in `main` (or t
 frame at a time instead of copying the table. `.bss` is back to the 19:22 build's, which booted
 fine. All suites, build, clippy, fmt green (2026-12-13).
 
+## 6za (third addendum). Two boards on the bench, and why the app said "nobody around" (2026-12-13)
+
+Console: `logs/appopen-c1-20261213.log`, `logs/reboot-c1-20261213.log`,
+`logs/reboot-c2-20261213.log`. Second board added through a second CH340 port
+(`compose.yaml`, `ESPFLASH_PORT_2`), so two of our own nodes now exist:
+
+| | port | MAC | nickname | peer_id | identity generation |
+|---|---|---|---|---|---|
+| c1 | `/dev/ttyUSB0` | `6c:c8:40:5c:54:fc` | `c1` | `ed 13 df d8 ce 30 ca 6c` | 3 |
+| c2 | `/dev/ttyUSB1` | `00:70:07:81:4b:ec` | `c2` | `cb 52 1c 9d 98 e1 dd 6c` | 4 |
+
+`p5`'s seeds are derived from `IDENTITY_GEN`, so one binary flashed onto two boards gave them
+one peer ID *and* one key pair — the mesh would treat them as one peer. Both constants are now
+build-time overridable (`BITCHAT_IDENTITY_GEN`, `BITCHAT_NICKNAME`); defaults are unchanged.
+The peer IDs above were reproduced independently in Python (X25519 public → SHA-256 → 8 bytes),
+which also found the ceiling: the increment lands in the seed's last byte and X25519 clamping
+clears exactly that byte's top bit, so generations 0…29 differ while generation 30 (`0x80`)
+clamps onto a scalar generation 222 already uses.
+
+**The bug this exposed, and the cause of the owner's "nobody around":** our announce was built
+at link-up, *before* any frame had arrived, and therefore stamped with our uptime — ~2 ms after
+1970 — which a stock peer drops as outside its ±120 s window. The only second chance was
+`ANNOUNCE_PERIOD` (30 s), and the phone terminates a central-role link at 25–30 s (§6x), so the
+retry regularly never came: the log showed a completed session (`handshake … established=yes
+sessions=1`), the app writing frames to us, and the app still listing nobody. Fix: when the
+peer's clock is first adopted, `clock_observe` sets `ANNOUNCE_AFTER_SYNC`, and both role loops
+re-announce on their next 200 ms tick. With the fix, c1 appeared in the app within seconds of
+the flash; c2 followed on its next peripheral connection (in that role we can only speak when
+the phone dials and subscribes). Observed, not inferred: owner confirmed both listed.
+
+Two traps paid for here: `espflash monitor --after no-reset` leaves the chip **in the serial
+bootloader**, so the app is not running while it is attached — two "silent board" captures were
+that, not a dead firmware. And with a link up, `p5` drops its advertiser (§ "advertiser dropped
+so the phone does not recycle the link"), so two boards cannot discover each other while the
+phone holds both: a c1↔c2 test needs the app out of the picture.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

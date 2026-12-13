@@ -845,6 +845,16 @@ static STASH: NonReentrantMutex<Option<alloc::boxed::Box<Stash>>> = NonReentrant
 static DRAINING: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 /// Set when a handshake completes with `established`, so the role loop retries the stash once.
 static SESSION_JUST_UP: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
+/// Set when the peer's clock is first adopted, so the role loop re-announces immediately.
+///
+/// The announce is built at link-up, before any frame has arrived, so it carries our *uptime* —
+/// two milliseconds after 1970 — and a stock peer drops it as outside its ±120 s window. Until
+/// this flag existed the only second chance was [`ANNOUNCE_PERIOD`] (30 s), and the phone
+/// terminates a central-role link at 25–30 s, so that chance regularly never came: the app
+/// showed "nobody around" while holding an open session with us
+/// (`docs/bringup-log.md`, 2026-12-13). Announcing again as soon as the clock is known closes
+/// the window at its cause rather than racing a timer against the peer's patience.
+static ANNOUNCE_AFTER_SYNC: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 
 /// Retry every parked encrypted frame through the node now that a session exists, sending any
 /// reply through the `$send` expression (which sees the reply as `$reply`). Inlined at each role
@@ -925,6 +935,7 @@ fn clock_observe(peer_ms: u64) {
     if peer_ms == 0 {
         return;
     }
+    let was_synced = CLOCK.with(|clock| clock.synced());
     let changed = CLOCK.with(|clock| clock.observe(peer_ms, boot_ms()));
     if changed {
         let offset = CLOCK.with(|clock| clock.offset_ms()).unwrap_or(0);
@@ -933,7 +944,17 @@ fn clock_observe(peer_ms: u64) {
             offset,
             CLOCK.with(|clock| clock.synced())
         );
+        // First time we know the peer's clock: everything we announced before this carried our
+        // uptime, so replace it with a frame the peer will actually accept.
+        if !was_synced && CLOCK.with(|clock| clock.synced()) {
+            ANNOUNCE_AFTER_SYNC.with(|flag| *flag = true);
+        }
     }
+}
+
+/// Take the "announce again now that the clock is known" request, if one is pending.
+fn take_announce_after_sync() -> bool {
+    ANNOUNCE_AFTER_SYNC.with(core::mem::take)
 }
 
 /// Our best estimate of the peer's clock, for the frames we originate.
@@ -2147,18 +2168,22 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                 // a timer is the only thing that moves it (see `ANNOUNCE_PERIOD`).
                 Either::Second(()) => {
                     since_ms += POLL_PERIOD.as_millis() as u32;
-                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
+                    // The cadence, or the peer's clock having just become known: the frame built
+                    // before that stamp carried our uptime, which a stock peer drops.
+                    let clock_known = take_announce_after_sync();
+                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 || clock_known {
                         since_ms = 0;
+                        let why = if clock_known {
+                            "the peer's clock is now known"
+                        } else {
+                            "the cadence"
+                        };
                         match announce_frame(&mut announce) {
                             Some(len) => {
                                 announce_len = len;
                                 announce_pending = true;
                                 announce_waiting_logged = false;
-                                p5!(
-                                    "announce: refreshing ours ({} bytes, every {} s while linked)",
-                                    len,
-                                    ANNOUNCE_PERIOD.as_secs()
-                                );
+                                p5!("announce: refreshing ours ({} bytes, {})", len, why);
                             }
                             None => p5!("announce: refresh could not be built; will retry"),
                         }
@@ -2729,15 +2754,23 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                 // first inbound stamp carries our uptime.
                 Either3::Third(()) => {
                     since_ms += POLL_PERIOD.as_millis() as u32;
-                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
+                    // Cadence, or the peer's clock having just become known — the announce sent
+                    // before the first inbound stamp carries our uptime and is dropped.
+                    let clock_known = take_announce_after_sync();
+                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 || clock_known {
                         since_ms = 0;
+                        let why = if clock_known {
+                            "the peer's clock is now known"
+                        } else {
+                            "the cadence"
+                        };
                         match announce_frame(&mut announce) {
                             Some(len) => {
                                 p5!(
-                                    "announce: refreshing ours to {:?} ({} bytes, every {} s while linked)",
+                                    "announce: refreshing ours to {:?} ({} bytes, {})",
                                     peer,
                                     len,
-                                    ANNOUNCE_PERIOD.as_secs()
+                                    why
                                 );
                                 if send_central(&client, handle, mtu, &announce[..len]).await {
                                     stats(|s| s.announces += 1);
