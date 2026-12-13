@@ -41,8 +41,12 @@ pub enum Error {
     BadIndex,
     /// More fragments than [`MAX_FRAGMENTS`], or a chunk that overruns the buffer.
     TooLarge,
-    /// Every slot is busy with another assembly.
+    /// Reserved: a slot is always reclaimable now, so this is never returned (kept so the
+    /// error type stays exhaustive for callers matching on it).
     Busy,
+    /// The set completed, but what it rebuilt is itself a fragment frame: `docs/research/03`
+    /// §3.5, one level of reassembly and never two.
+    Nested,
 }
 
 #[derive(Clone, Copy)]
@@ -256,7 +260,31 @@ impl Reassembler {
                 return Ok(Some(i));
             }
         }
-        Ok(None)
+
+        // Every slot is taken. Refusing here is how a peer with no ack deadlocks us: it retries
+        // a set we already hold half of, that half never completes (the piece we are missing is
+        // the one it will not resend until it sees a reply), and four such sets stop all
+        // reassembly for `TIMEOUT_MS`. The oldest set is therefore reclaimed instead — bounded
+        // work, no growth, and the frame it was building is lost either way.
+        let oldest = (0..MAX_CONCURRENT)
+            .min_by_key(|i| self.slots[*i].started_ms)
+            .unwrap_or(0);
+        self.used[oldest] = false;
+        self.abandoned = self.abandoned.saturating_add(1);
+        self.slots[oldest] = Slot {
+            id,
+            total: parsed.total,
+            kind: parsed.original_type,
+            written: 0,
+            offsets: [0; MAX_FRAGMENTS],
+            lens: [0; MAX_FRAGMENTS],
+            got: [false; MAX_FRAGMENTS],
+            received: 0,
+            started_ms: now_ms,
+            data: [0; MAX_FRAME],
+        };
+        self.used[oldest] = true;
+        Ok(Some(oldest))
     }
 }
 
@@ -473,20 +501,37 @@ mod tests {
     }
 
     #[test]
-    fn slots_are_finite() {
+    fn a_fifth_assembly_reclaims_the_oldest_instead_of_growing() {
         let mut reassembler = Reassembler::new();
         let mut out = [0u8; MAX_FRAME];
+        // Each assembly is one fragment of the golden set, with a distinct ID and a distinct
+        // start time so "oldest" is well defined.
         for i in 0..MAX_CONCURRENT {
             let mut payload = hex(FRAGMENTS[0]);
-            payload[0] = i as u8; // a distinct fragment ID per assembly
-            reassembler.accept(&payload, 1, &mut out).unwrap();
+            payload[0] = i as u8;
+            reassembler
+                .accept(&payload, 100 + i as u64, &mut out)
+                .unwrap();
         }
+        assert_eq!(reassembler.active(), MAX_CONCURRENT);
+
         let mut extra = hex(FRAGMENTS[0]);
         extra[0] = 0xEE;
+        // Accepted, not refused: a peer that retries a set we cannot finish must not be able to
+        // stop all reassembly for the timeout. Still bounded — one slot, one set.
+        reassembler.accept(&extra, 200, &mut out).unwrap();
+        assert_eq!(reassembler.active(), MAX_CONCURRENT, "slots stay finite");
+        assert_eq!(reassembler.abandoned(), 1, "the oldest set was reclaimed");
+
+        // The reclaimed slot really did start over: the oldest ID is no longer held, and the
+        // newest is halfway through its own set rather than mixing with the old one.
+        let mut oldest = hex(FRAGMENTS[0]);
+        oldest[0] = 0;
         assert_eq!(
-            reassembler.accept(&extra, 1, &mut out).unwrap_err(),
-            Error::Busy,
-            "a fifth assembly is refused, not buffered somewhere unbounded"
+            reassembler.accept(&oldest, 300, &mut out).unwrap(),
+            None,
+            "a fragment of the reclaimed set starts it again"
         );
+        assert_eq!(reassembler.abandoned(), 2);
     }
 }

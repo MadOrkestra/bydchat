@@ -921,6 +921,39 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 bytes[..n].copy_from_slice(&decoded.payload[..n]);
                 (n, bytes)
             });
+            // For a fragment, the *fields* matter more than the hex: a set that cannot be built
+            // is either a peer bug or our parse being off by some bytes, and only the numbers say
+            // which. `ver`/`flags` are here because a header this port reads differently from the
+            // sender is exactly how a fragment ends up with an impossible index.
+            if let Ok(header) = frame::decode(&frame[..received])
+                && header.kind == 0x20
+            {
+                match fragment::parse(header.payload) {
+                    Ok(f) => p5!(
+                        "frag: id={:02x?} index={} total={} type=0x{:02x} chunk={} (ver={} flags=0x{:02x} ttl={} payload={} consumed={})",
+                        f.id,
+                        f.index,
+                        f.total,
+                        f.original_type,
+                        f.chunk.len(),
+                        header.version,
+                        header.flags,
+                        header.ttl,
+                        header.payload.len(),
+                        header.consumed
+                    ),
+                    Err(e) => p5!(
+                        "frag: header refused ({:?}) payload={} head={:02x?} (ver={} flags=0x{:02x} ttl={} consumed={})",
+                        e,
+                        header.payload.len(),
+                        &header.payload[..core::cmp::min(header.payload.len(), 13)],
+                        header.version,
+                        header.flags,
+                        header.ttl,
+                        header.consumed
+                    ),
+                }
+            }
             match head {
                 Some((n, bytes)) => p5!(
                     "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} role={}",

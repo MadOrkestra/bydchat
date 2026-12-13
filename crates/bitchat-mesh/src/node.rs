@@ -42,7 +42,7 @@ use bitchat_proto::signing::MAX_PREIMAGE_LEN;
 
 use crate::dedup::{Key, Seen};
 use crate::peer::{Change, Error as PeerError, PeerTable};
-use crate::reassembly::{Complete, Reassembler};
+use crate::reassembly::{Complete, Error as ReassemblyError, Reassembler};
 
 pub const TYPE_ANNOUNCE: u8 = 0x01;
 pub const TYPE_MESSAGE: u8 = 0x02;
@@ -71,10 +71,12 @@ pub enum Ignored {
     TtlExpired,
     /// A fragment that completed nothing, or a set that could not be accepted.
     FragmentPending,
-    /// A fragment set that was refused: an impossible index or total, a chunk that would
-    /// overrun the reassembly buffer, no free slot, or a rebuilt frame that is itself a
-    /// fragment (`docs/research/03` §3.5 — one level of reassembly, never two).
-    FragmentRejected,
+    /// A fragment set that was refused, with the reassembler's own verdict so the caller can
+    /// say *which* rule failed: `BadIndex` (index ≥ total, or a second set claiming one ID with
+    /// a different total), `Truncated`, `TooLarge` (a chunk or a set past the buffer), `Busy`
+    /// (no free assembly slot). `docs/research/03` §3.5 — `index >= total` or `total == 0` is a
+    /// malformed set, not an allocation request.
+    FragmentRejected(ReassemblyError),
 }
 
 /// What the caller should do with the frame it just handed over.
@@ -229,13 +231,17 @@ impl Node {
                     // already spent 4 KB of on signing preimages. One level is all that is
                     // legitimate, so one level is all that is handed back.
                     if rebuilt_is_fragment(out, complete.len) {
-                        return Outcome::Ignored(Ignored::FragmentRejected);
+                        // One level of reassembly, never two. `Truncated` is the honest label:
+                        // the rebuilt frame is a fragment frame, which is not a whole frame.
+                        return Outcome::Ignored(Ignored::FragmentRejected(
+                            ReassemblyError::Nested,
+                        ));
                     }
                     self.stats.reassembled = self.stats.reassembled.saturating_add(1);
                     Outcome::Reassembled(complete)
                 }
                 Ok(None) => Outcome::Ignored(Ignored::FragmentPending),
-                Err(_) => Outcome::Ignored(Ignored::FragmentRejected),
+                Err(e) => Outcome::Ignored(Ignored::FragmentRejected(e)),
             };
         }
 
@@ -1087,7 +1093,7 @@ mod tests {
         let (completion, _) = reassemble(&mut node, &inner[..n], [0xD1; 8]);
         assert_eq!(
             completion,
-            Outcome::Ignored(Ignored::FragmentRejected),
+            Outcome::Ignored(Ignored::FragmentRejected(ReassemblyError::Nested)),
             "a fragment of a fragment is not a frame this node puts together"
         );
         assert_eq!(node.stats().reassembled, 0);

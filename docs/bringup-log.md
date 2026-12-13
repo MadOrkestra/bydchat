@@ -313,6 +313,36 @@ Also fixed in the same commit: the `frame: ignored … head=…` line decoded th
 receive buffer* instead of `buf[..received]`, so the payload head it printed was stale garbage
 and the length was always 576. The reason and type byte were correct; only the hex was not.
 
+## 6f. Fourth P5 run — the handshake is fragmented, and one fragment is refused (2026-12-13)
+
+Owner-flashed the build with `requestSync` answered and the hello removed, then sent a private
+message. Console: `logs/flash-p5-20261213T161121Z.log`. The log is now precise about the failure:
+
+```text
+rx: 183 bytes … → frame: ignored kind=0x20 reason=FragmentRejected len=183
+                   head=[00,da,f3,53,b1,bd,c7,94, f4,c4, 9c,81, 81, ...]
+rx:  94 bytes … → frame: ignored kind=0x20 reason=FragmentPending  len=94
+                   head=[4e,24,3d,de,02,62,e4,37, 00,01, 00,02, 10, 82,82,82]
+```
+
+The second line decodes perfectly: fragment **index 1 of 2**, original type **0x10
+(noiseHandshake)**, i.e. the app fragments its XX answer into two writes — so the header layout
+this port implements is right. The first line does not: `index = 0xf4c4 = 62,660` against
+`total = 0x9c81 = 40,065`, which can only be `BadIndex`. Because that piece is refused, the set
+never completes, no session is established, and the private message has nowhere to go.
+
+Also established by this run: the `requestSync` answer works (`sync: peer asked for a sync (0x21),
+answering with our announce`, five times, each followed by the app writing an announce back), the
+CCCD reports `subscribed=yes`, and the clock is synced on every status line.
+
+What changed as a result: `Ignored::FragmentRejected` now carries the reassembler's own error
+(`BadIndex`, `Truncated`, `TooLarge`, `Nested`) instead of one vague variant; `p5` prints the
+parsed fragment fields **and** the frame's `version`/`flags`/`ttl`/`payload`/`consumed` for every
+0x20 frame, so the next run says whether the sender is malformed or this port reads its header at
+the wrong offset; and four incomplete sets can no longer stall reassembly for 30 s — the oldest
+slot is reclaimed instead of refusing the new set, which is how a peer with no ack would otherwise
+deadlock the board.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
