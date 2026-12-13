@@ -147,21 +147,26 @@ const HCI_SLOTS: usize = 4;
 /// Heap in internal DRAM. `heap_allocator!` backs this with an array in `.bss` — no PSRAM on
 /// this board.
 ///
-/// 48 KiB rather than `p3`'s 72 KiB, and the reason is a measurement, not a preference:
+/// 36 KiB rather than `p3`'s 72 KiB, and the reason is a measurement, not a preference:
 /// `dram_seg` on the classic ESP32 is 128 KB (`esp-bootloader-esp-idf`'s `memory.x`:
 /// `192K − RESERVE_DRAM`, the BT stack's reservation) and it has to hold `.data`, `.bss`
 /// **and** the main stack — the stack is whatever is left over, so every KiB of heap is a KiB
 /// the stack does not get. At 72 KiB and then 64 KiB this binary overflowed the region (by
-/// 4,704 bytes, then past the linker's 8 KB minimum-stack assertion); at 48 KiB
-/// `.bss` is 75,104 bytes and the linker leaves `.stack` 37,024 (`llvm-size -A`), which is
-/// what `main`, both role tasks and every temporary in them share — `esp-rtos` runs the
-/// embassy executor on the main stack, so a function-local array is stack, not future.
-/// The node is now 9,688 bytes (`Node` size is printed at boot), so 48 KiB also leaves the
-/// stack room for a node-sized temporary; `p3`'s run measured 14,752 of 73,728 bytes of heap
-/// live (`logs/flash-p3-run1-2026-12-13.log`), i.e. 3x headroom here. The status line prints
-/// live use: raise this against `heap_used=` and the stack figures rather than by guess.
-/// NVS/identity persistence will want heap too.
-const HEAP_BYTES: usize = 48 * 1024;
+/// 4,704 bytes, then past the linker's 8 KB minimum-stack assertion); at 48 KiB `.stack` was
+/// 37,024 bytes and the eighth flash overran it while verifying a 168-byte announce on the
+/// **peripheral** route — the first run where the phone connected to us instead of the other
+/// way round, i.e. a deeper call tree (`docs/bringup-log.md` §6l). 36 KiB leaves `.stack`
+/// 46,624 bytes, measured (`llvm-size -A`), against 37,024 at 48 KiB.
+///
+/// What `main`, both role tasks and every temporary in them share is this stack: `esp-rtos`
+/// runs the embassy executor on it, so a function-local array is stack, not future. The
+/// receive path's biggest temporary is now one `MAX_PREIMAGE_LEN` (2 KB) scratch on the signed
+/// branches only, not 4 KB on every frame. `p3`'s run measured 14,752 of 73,728 bytes of heap
+/// live (`logs/flash-p3-run1-2026-12-13.log`) and `p5`'s runs 14,752 of 49,152, so 36 KiB
+/// still leaves ~22 KB unused. The status line prints live use: raise this against
+/// `heap_used=` and the stack figures rather than by guess. NVS/identity persistence will
+/// want heap too.
+const HEAP_BYTES: usize = 36 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
 

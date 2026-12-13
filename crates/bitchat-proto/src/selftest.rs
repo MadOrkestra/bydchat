@@ -592,16 +592,16 @@ fn ed25519_sign_and_verify() -> Result<(), Failure> {
     }
     let received = frame::decode(&buf[..len]).map_err(|_| fail(9))?;
 
-    let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
-    let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
+    // One scratch: verification rebuilds the legacy preimage into the same buffer.
+    let mut scratch = [0u8; signing::MAX_PREIMAGE_LEN];
     keys.public_key()
-        .verify_frame(&received, &mut first, &mut second)
+        .verify_frame(&received, &mut scratch)
         .map_err(|_| fail(10))?;
 
     // A relay decrements the TTL; the author's signature must survive that.
     let relayed = Frame { ttl: 3, ..received };
     keys.public_key()
-        .verify_frame(&relayed, &mut first, &mut second)
+        .verify_frame(&relayed, &mut scratch)
         .map_err(|_| fail(11))?;
 
     Ok(())

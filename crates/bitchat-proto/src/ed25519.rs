@@ -129,21 +129,20 @@ impl PublicKey {
 
     /// Verify the signature a frame arrived with, accepting both preimage forms.
     ///
-    /// `first` and `second` are scratch; both must hold [`signing::MAX_PREIMAGE_LEN`] bytes.
-    /// The second is only used for frames whose signing and wire buckets disagree.
-    pub fn verify_frame(
-        &self,
-        frame: &Frame<'_>,
-        first: &mut [u8],
-        second: &mut [u8],
-    ) -> Result<(), Error> {
+    /// `scratch` must hold [`signing::MAX_PREIMAGE_LEN`] bytes. One buffer serves both accepted
+    /// forms: the wire-padded one is only rebuilt into it when the first does not verify, which
+    /// is what keeps this affordable on a firmware task stack.
+    pub fn verify_frame(&self, frame: &Frame<'_>, scratch: &mut [u8]) -> Result<(), Error> {
         let signature = frame.signature.ok_or(Error::Invalid)?;
-        let (canonical_len, legacy_len) = signing::verification_preimages(frame, first, second)?;
-        if self.verify(&first[..canonical_len], signature).is_ok() {
+        let canonical_len = signing::canonical_preimage(frame, scratch)?;
+        if self.verify(&scratch[..canonical_len], signature).is_ok() {
             return Ok(());
         }
-        match legacy_len {
-            Some(len) => self.verify(&second[..len], signature),
+        // Only the legacy form rebuilds, and only into the buffer just used: one
+        // `MAX_PREIMAGE_LEN` scratch is enough for both, which is what lets the firmware
+        // afford this on the receive path (`docs/bringup-log.md` §6l).
+        match signing::legacy_preimage(frame, scratch)? {
+            Some(len) => self.verify(&scratch[..len], signature),
             None => Err(Error::Invalid),
         }
     }
@@ -287,9 +286,8 @@ mod tests {
         let received = frame::decode(&buf[..n]).unwrap();
         assert_eq!(received.signature, Some(&signature[..]));
         let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
-        let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
         keys.public_key()
-            .verify_frame(&received, &mut first, &mut second)
+            .verify_frame(&received, &mut first)
             .unwrap();
     }
 
@@ -305,9 +303,8 @@ mod tests {
 
         let relayed = Frame { ttl: 3, ..wire };
         let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
-        let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
         keys.public_key()
-            .verify_frame(&relayed, &mut first, &mut second)
+            .verify_frame(&relayed, &mut first)
             .expect("a relayed frame keeps its author's signature valid");
     }
 
@@ -322,10 +319,8 @@ mod tests {
         tampered[7] ^= 0x80;
         let wire = with_signature(&frame(&tampered), &signature);
         let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
-        let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
         assert_eq!(
-            keys.public_key()
-                .verify_frame(&wire, &mut first, &mut second),
+            keys.public_key().verify_frame(&wire, &mut first),
             Err(Error::Invalid)
         );
     }
@@ -352,18 +347,15 @@ mod tests {
         let signed = with_signature(&unsigned, &legacy_signature);
 
         let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
-        let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
         keys.public_key()
-            .verify_frame(&signed, &mut first, &mut second)
+            .verify_frame(&signed, &mut first)
             .expect("the wire-padded form is one of the two accepted preimages");
 
         // The canonical form of the same frame is what we produce ourselves.
         let own = keys.sign_frame(&unsigned, &mut canonical).unwrap();
         assert_ne!(own, legacy_signature);
         let signed = with_signature(&unsigned, &own);
-        keys.public_key()
-            .verify_frame(&signed, &mut first, &mut second)
-            .unwrap();
+        keys.public_key().verify_frame(&signed, &mut first).unwrap();
     }
 
     #[test]
@@ -380,10 +372,9 @@ mod tests {
     fn an_unsigned_frame_cannot_be_verified() {
         let keys = keypair();
         let mut first = [0u8; signing::MAX_PREIMAGE_LEN];
-        let mut second = [0u8; signing::MAX_PREIMAGE_LEN];
         assert_eq!(
             keys.public_key()
-                .verify_frame(&frame(&[0u8; 8]), &mut first, &mut second),
+                .verify_frame(&frame(&[0u8; 8]), &mut first),
             Err(Error::Invalid)
         );
     }

@@ -220,12 +220,6 @@ impl Node {
         if signed {
             self.stats.signed = self.stats.signed.saturating_add(1);
         }
-        // Verification needs the two accepted preimages at once (the signing-bucket form and
-        // the wire-padded form iOS 2.0.0/2.1.0 signed). 4 KB of stack, freed before the frame
-        // is acted on; the firmware task stack is sized for it.
-        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
-        let mut legacy_preimage = [0u8; MAX_PREIMAGE_LEN];
-
         if self.seen.check_and_insert(key, now_ms) {
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
             return Outcome::Ignored(Ignored::Duplicate);
@@ -275,12 +269,15 @@ impl Node {
                     // that must have signed it. A present-but-invalid signature is a forgery
                     // attempt or a bug, and neither deserves a table entry.
                     if signed {
+                        // One `MAX_PREIMAGE_LEN` scratch, not two, and only on the signed path:
+                        // this used to be 4 KB reserved at the top of `on_frame` for every frame
+                        // including fragments, and on the peripheral route that spike wrote past
+                        // the 37 KB task stack (`docs/bringup-log.md` §6l).
+                        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
                         let checked = announce
                             .signing_key
                             .and_then(|key| PublicKey::from_bytes(key).ok())
-                            .map(|key| {
-                                key.verify_frame(&frame, &mut preimage, &mut legacy_preimage)
-                            });
+                            .map(|key| key.verify_frame(&frame, &mut preimage));
                         match checked {
                             Some(Ok(())) => {
                                 self.stats.verified = self.stats.verified.saturating_add(1);
@@ -329,7 +326,10 @@ impl Node {
             match self.peers.get(&sender).map(|peer| peer.signing_key) {
                 Some(key) => match PublicKey::from_bytes(&key) {
                     Ok(key) => {
-                        match key.verify_frame(&frame, &mut preimage, &mut legacy_preimage) {
+                        // One scratch, declared here rather than at the top of the function: an
+                        // unsigned frame must not cost 2 KB of a stack that has other users.
+                        let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+                        match key.verify_frame(&frame, &mut preimage) {
                             Ok(()) => {
                                 self.stats.verified = self.stats.verified.saturating_add(1);
                             }

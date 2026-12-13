@@ -268,6 +268,13 @@ peer, and the only reference implementation we can talk to. Plan of record:
 
 ## 6. Traps already paid for (do not rediscover)
 
+- **A big array in the receive path is stack, not future.** `esp-rtos` runs the embassy executor
+  on the main task stack, and the linker gives that stack whatever `.bss` leaves (`.stack` is
+  46,624 bytes with the heap at 36 KiB; check with `llvm-size -A`). Two overflows so far: the
+  node's own construction (`bringup-log.md` §6c) and 4 KB of signing-preimage scratch reserved
+  for *every* frame on the peripheral route (§6l). The verify path now materialises one
+  preimage at a time and only for signed frames.
+
 - The ESP32-C6 reference firmware is **not** wire-compatible with current apps; its
   `0x01 = message` matches no upstream version. Use upstream vectors (`04` §4.2).
 - Padding applies to **Noise frames only**, 256-byte stride; not to every packet.

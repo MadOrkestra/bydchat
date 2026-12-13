@@ -470,6 +470,48 @@ it says nothing about `pm:`.
    `ATT_EXCHANGE_MTU_REQ` right after subscribing, so the value was already 251 when the
    watcher started and the status line reported 23 forever.
 
+## 6l. Eighth P5 run — the phone connected to **us**, and the stack overflowed (2026-12-13)
+
+Owner-flashed the padded-XX build. Console: `logs/flash-p5-20261213T164329Z.log`. This time the
+roles were the other way round — the **app** was the central — and the board died before it
+could answer a handshake:
+
+```text
+link up: role=peripheral peer=Address(…) mtu=23 (ATT default until the peer exchanges)
+mtu: peripheral link negotiated att_mtu=251 (one notification carries 248 value bytes)
+gatt: peer wrote the CCCD (2 bytes) subscribed=yes (a subscription re-sends our announce)
+gatt: write handle=0x0009 offset=0 len=168 bitchat_char=yes
+rx: 168 bytes … (peripheral link)
+clock: adopted the peer's time, offset 1797180253144 ms
+P5 panic: … Detected a write to the stack guard value on ProCpu
+```
+
+| Fact | What it settles |
+|---|---|
+| `role=peripheral` | The app does connect to us; both roles must work, and the peripheral route is a *deeper* call tree (the GATT server handler is several frames below the role loop) |
+| `subscribed=yes`, `write handle=0x0009 … 168 bytes` | Our 512-byte characteristic, the CCCD and the app's announce all work on this route too |
+| the panic | Announcing is fine; **verifying** it is not — `on_frame` reserved 4 KB of preimage buffers at the top of the function, for *every* frame including fragments, and on this route that spike wrote past the 37,024-byte task stack |
+
+**Fixed in two places, both measured rather than guessed:**
+
+1. `bitchat-mesh`: one `MAX_PREIMAGE_LEN` scratch (2 KB) instead of two (4 KB), declared on the
+   signed branches only, so an unsigned frame — a fragment, say — pays nothing.
+   `Key::verify_frame` now takes one buffer: it builds the canonical preimage, verifies, and only
+   rebuilds the legacy iOS form into the *same* buffer when that fails. The conformance tests
+   still pass, which is the point: the two accepted preimages and the impossible-pad refusal are
+   unchanged, only how many of them are materialised at once.
+2. `p5`: `HEAP_BYTES` 48 KiB → 36 KiB. The linker gives the task stack whatever `.bss` does not
+   take, so `.stack` went from 37,024 to **46,624 bytes** (`llvm-size -A`). Heap live use has
+   been 14,752 bytes on every `p5` run, so ~22 KB of the 36 KiB stays unused.
+
+This is the second stack overflow on this board (§6c was the first). The rule both times: a
+large `[u8; N]` in the receive path is stack, the executor runs on the main stack, and the
+figure is only knowable from `llvm-size -A` plus a run — not from reading the code.
+
+Not yet seen on either route: an XX handshake completing with the app as responder, or a single
+`0x11` encrypted frame. The padded XX payload token (§6k) is still untested — this run died
+before a handshake could happen.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

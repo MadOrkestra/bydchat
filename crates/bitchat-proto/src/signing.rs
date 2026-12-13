@@ -64,6 +64,28 @@ pub fn wire_padded_preimage(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, 
     pad_in_place(out, written, padding::wire_block_size(written))
 }
 
+/// The canonical preimage alone, into `out` (at least [`MAX_PREIMAGE_LEN`] bytes).
+///
+/// This is [`preimage`], named for the verifier's point of view: a verifier that owns **one**
+/// scratch buffer checks this form first and only rebuilds when it fails, which is half the
+/// stack of [`verification_preimages`] and matters on a 37 KB task stack
+/// (`docs/bringup-log.md` §6l).
+pub fn canonical_preimage(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    preimage(frame, out)
+}
+
+/// The legacy (wire-padded) preimage, or `None` when both buckets give the same bytes.
+///
+/// The decision needs no scratch: it compares the two bucket ladders at the unsigned length,
+/// which is what the caller would otherwise compute by building the canonical form first.
+pub fn legacy_preimage(frame: &Frame<'_>, out: &mut [u8]) -> Result<Option<usize>, Error> {
+    let unsigned_len = unsigned_frame(frame).encoded_len();
+    if padding::wire_block_size(unsigned_len) == padding::signing_block_size(unsigned_len) {
+        return Ok(None);
+    }
+    wire_padded_preimage(frame, out).map(Some)
+}
+
 /// Both preimages a verifier must accept, without duplicating the work when they coincide.
 ///
 /// Returns the number of preimages written (1 or 2); `first` and `second` receive their
@@ -73,16 +95,12 @@ pub fn verification_preimages(
     first: &mut [u8],
     second: &mut [u8],
 ) -> Result<(usize, Option<usize>), Error> {
-    let canonical = preimage(frame, first)?;
-    // The wire-padded form only exists when the two bucket sizes disagree; the unsigned
-    // length is cheap to compute, so no scratch buffer is needed to decide.
-    let unsigned_len = unsigned_frame(frame).encoded_len();
-    let wire_len = padding::wire_block_size(unsigned_len);
-    if wire_len == canonical {
-        return Ok((canonical, None));
+    let canonical = canonical_preimage(frame, first)?;
+    // The wire-padded form only exists when the two bucket sizes disagree.
+    match legacy_preimage(frame, second)? {
+        None => Ok((canonical, None)),
+        Some(len) => Ok((canonical, Some(len))),
     }
-    let second_len = wire_padded_preimage(frame, second)?;
-    Ok((canonical, Some(second_len)))
 }
 
 /// The frame as the author signed it: no signature, no RSR, TTL 0. Borrows everything else.
