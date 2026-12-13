@@ -650,6 +650,50 @@ construction); run 10 sent 256-byte frames that did not fit a write. The next ru
 with bare frames, an empty payload token, no competing initiation, a slower announce cadence, and
 a capture long enough to see the responder deadline.
 
+## 6r. Twelfth P5 run — padded *and* fragmented, still silent (2026-12-13)
+
+Console: `logs/flash-p5-20261213T173610Z.log`. Handshake frames now go out in the shape the
+app uses for its own: PKCS#7 tail to 256 bytes, then fragmented. The log confirms the path ran
+(6 `padding the handshake frame 126 -> 256 bytes`, 12 `fragmenting`, no `tx: write … failed`),
+so this is the first time a padded handshake frame of ours was actually **transmitted**.
+
+Result: 7 app-initiated handshakes, each answered, `SESSION UP: 0`, `step=3: 0`, `0x11: 0`,
+`tx(writes=23 fragments=12)`, `heap_used=14752/36864`. The app received correctly addressed,
+correctly framed, cryptographically reference-exact XX messages in the same shape it sends, and
+still did not establish, in either role, across twelve flashes.
+
+**What is proven, and should not be re-litigated:**
+
+| Claim | Evidence |
+|---|---|
+| Our XX is byte-exact | cacophony + snow vectors, incl. `set_ephemeral` on both roles (`crates/bitchat-noise/tests/vectors.rs:126`) |
+| Our framing is correct | flags `0x01`, big-endian 2-byte length, 8-byte sender/recipient; the app's `expectedFrameLength` computes exactly our length |
+| Our addressing is correct | recipient = the app's own peer ID, identical to its announce sender |
+| Our announce is accepted | the app lists the board and answers with `requestSync` |
+| Reassembly works | fragment instrumentation: 6+ sets, each a first half completed by its second |
+| The app speaks raw XX, not TLV | we decrypted its 96-byte message 2 with a valid tag |
+| Padding was never the blocker | tried at the wrong layer (§6k), then as 256-byte single writes that cannot fit a 248-byte write (§6o), now properly padded+fragmented (§6r) |
+| It is not write type, initiation races, announce cadence, or sync format | §6m–§6q, each measured |
+
+**What is left is inside the app**, and every candidate is invisible from the board: its
+per-peer handshake slot (`isFreshInitiation` reclassifying our 96/64-byte message as message 1
+when its initiator state has expired), a `quarantinedTransport` with a 60 s rollback cooldown,
+its shared handshake rate limiter (10/min per peer, 30/min global, warning-only), a stuck
+per-central inbound write buffer, or the terminal `peerIdentityMismatch` reset.
+
+**The next step is not another firmware change.** It is the app's own log, which names the gate:
+
+```sh
+log stream --device-name "iPhone" --predicate 'subsystem == "chat.bitchat"'
+# or: Console.app -> the phone -> filter "chat.bitchat"
+```
+
+Expected strings and what each means: `Per-peer handshake rate limit exceeded` (limiter),
+`⌛ Waiting for remaining … to complete BLE frame` / `❌ Failed to decode packet from central`
+(stuck buffer), `Packet timestamp skewed by …ms` (clock), `peerIdentityMismatch` / a
+`readMessage` failure (crypto, which would contradict §6r's table), or **nothing at all** (the
+frames are not reaching its handler — then the fault is in the BLE layer, not the protocol).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

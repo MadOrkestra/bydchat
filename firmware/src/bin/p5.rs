@@ -638,6 +638,8 @@ const TEXT_LOG: usize = 96;
 
 /// `requestSync` — link-local, unimplemented in the node, answered here (`research/03` §3.2).
 const TYPE_REQUEST_SYNC: u8 = 0x21;
+/// `noiseHandshake`: the only other frame type besides `noiseEncrypted` that a stock peer pads.
+const TYPE_NOISE_HANDSHAKE: u8 = 0x10;
 
 /// Payload bytes printed when the node refuses a frame. Sixteen is enough to recognise a type
 /// by its first field and short enough that a stream of them stays readable.
@@ -1200,6 +1202,42 @@ enum Plan {
 ///
 /// Shared by both roles so the two directions cannot drift apart in chunk size or in what
 /// they refuse.
+/// Largest padded frame this will produce: one 256-byte bucket.
+const HANDSHAKE_PADDED_MAX: usize = 256;
+
+/// Pad a `noiseHandshake` frame to the wire bucket, into `out`, and return its length.
+///
+/// This is the shape the app's own handshake frames have — PKCS#7 tail out to 256, then split
+/// across writes — and it is the one shape that had never been on the wire in either direction
+/// from us. Padding alone was tried and produced nothing, for a reason that had nothing to do
+/// with the app: a padded handshake frame is 256 bytes and the write limit here is 248, so
+/// those frames were never transmitted at all. `WHITEPAPER.md` §4 is explicit that
+/// `noiseHandshake` and `noiseEncrypted` are the only padded types, PKCS#7 with the pad length
+/// as the byte value, on a 256-byte stride, and the peer's decoder strips a valid tail before
+/// falling back to the raw length. What was missing is that the result must be fragmented the
+/// way the app fragments its own (`docs/bringup-log.md` §6r).
+fn pad_handshake(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    if bytes.len() < 2 || bytes[1] != TYPE_NOISE_HANDSHAKE {
+        return None;
+    }
+    let target = bitchat_proto::padding::wire_block_size(bytes.len());
+    if target <= bytes.len() || target > out.len() {
+        return None;
+    }
+    out[..bytes.len()].copy_from_slice(bytes);
+    let needed = target - bytes.len();
+    for byte in &mut out[bytes.len()..target] {
+        *byte = needed as u8;
+    }
+    p5!(
+        "tx: padding the handshake frame {} -> {} bytes (PKCS#7 tail of 0x{:02x}), then fragmenting",
+        bytes.len(),
+        target,
+        needed
+    );
+    Some(target)
+}
+
 fn plan_outbound(
     bytes: &[u8],
     mtu: u16,
@@ -1244,6 +1282,11 @@ async fn send_peripheral(server: &Server<'_>, stack: &BtStack<'_>, mtu: u16, byt
     let handle = server.bitchat.packet.handle;
     let mut staging = [0u8; FRAGMENT_MAX * (fragment::FRAGMENT_HEADER_LEN + FRAGMENT_MAX_CHUNK)];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
+    let mut padded = [0u8; HANDSHAKE_PADDED_MAX];
+    let bytes = match pad_handshake(bytes, &mut padded) {
+        Some(len) => &padded[..len],
+        None => bytes,
+    };
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
         Plan::Single => notify_peripheral(server, stack, handle, bytes).await,
         Plan::Fragmented { count } => {
@@ -1269,6 +1312,11 @@ async fn send_peripheral(server: &Server<'_>, stack: &BtStack<'_>, mtu: u16, byt
 async fn send_central(client: &Client<'_>, handle: u16, mtu: u16, bytes: &[u8]) -> bool {
     let mut staging = [0u8; FRAGMENT_MAX * (fragment::FRAGMENT_HEADER_LEN + FRAGMENT_MAX_CHUNK)];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
+    let mut padded = [0u8; HANDSHAKE_PADDED_MAX];
+    let bytes = match pad_handshake(bytes, &mut padded) {
+        Some(len) => &padded[..len],
+        None => bytes,
+    };
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
         Plan::Single => write_central(client, handle, bytes).await,
         Plan::Fragmented { count } => {

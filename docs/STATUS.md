@@ -10,14 +10,15 @@ established=yes`, and the session needed the DEFLATE decoder), and the app's ann
 step: **a private message decrypted on the board** (`pm:` line). The earlier cause of the
 handshake churn is fixed (`§6j`), so that is the one open question before the UI.
 CI is green on GitHub.
-**Next action:** the owner flashes the current `p5` — which now presents a **fresh identity**
-(`IDENTITY_GEN = 2`, nickname `cyd2`, `bringup-log.md` §6m) — opens the chat with `cyd2` and
-sends one private message while the monitor runs. That separates "the app has our old peer ID in
-a bad state" from "our framing is wrong": the app holds four undelivered messages for `cyd` and
-persists sessions and spools per peer ID, so the old identity can no longer distinguish the two.
-Then §5 in order. The dev
-setup is **one board plus a phone running the bitchat app** — that is the only peer there
-is, so no plan may assume a second board.
+**Next action:** the DM handshake does not complete with the stock app and twelve flashes
+have exhausted the hypotheses that can be tested from the board (`bringup-log.md` §6c–§6r).
+Everything on our side is proven correct — XX is byte-exact against the cacophony/snow vectors,
+framing and addressing match what the app's own parser computes, the announce is accepted, and
+reassembly works — so the next step is **the app's own log**, which names the gate:
+`log stream --device-name "iPhone" --predicate 'subsystem == "chat.bitchat"'` (or Console.app)
+while the board connects. §6r lists the strings to look for and what each one means. Do not
+change firmware again until that log exists; public chat, display, touch and the transport are
+all working and any further blind variation costs a flash for no information.
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
