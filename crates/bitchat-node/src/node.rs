@@ -94,6 +94,15 @@ pub enum Event {
         /// this read their message 3 and the session is up). The frame carries no such marker;
         /// it is what the state machine concluded, which is exactly what a report needs to say.
         step: u8,
+        /// The payload length of the handshake message we received, and its first 8 bytes.
+        ///
+        /// XX does not state how long each message is: the length *is* the payload. A stock
+        /// peer's message 2 is 96 bytes (e 32 + encrypted static 48 + encrypted payload 16), so
+        /// any other length says something about how that peer pads the payload token — the
+        /// difference between "our crypto is wrong" and "our framing is wrong" is not visible
+        /// without these two numbers (`docs/bringup-log.md` §6k).
+        in_len: usize,
+        in_head: [u8; 8],
     },
     /// An encrypted payload opened: inner type `kind`, `len` bytes of body in `out`.
     Private {
@@ -588,6 +597,16 @@ impl Node {
         let mut sender = [0u8; PEER_ID_LEN];
         let n = core::cmp::min(frame.sender.len(), PEER_ID_LEN);
         sender[..n].copy_from_slice(&frame.sender[..n]);
+        let in_len = frame.payload.len();
+        let mut in_head = [0u8; 8];
+        let head_len = core::cmp::min(in_len, in_head.len());
+        in_head[..head_len].copy_from_slice(&frame.payload[..head_len]);
+
+        // The XX payload each message carries is padding to a stock peer — it does not state a
+        // length, and the token that follows the key exchange is encrypted, so a receiver that
+        // expects a whole PKCS#7 block cannot read an empty one. One block of `0x10` says
+        // "sixteen bytes of padding", which unpads to the empty message we actually mean.
+        let padding = [0x10u8; 16];
 
         let mut message = [0u8; 128];
         let mut reply = [0u8; 128];
@@ -604,7 +623,7 @@ impl Node {
             if pending.peer.map(|peer| peer == sender).unwrap_or(true) {
                 let mut handshake = pending.handshake;
                 if handshake.read_message(frame.payload, &mut message).is_ok()
-                    && let Ok(len) = handshake.write_message(&[], &mut reply)
+                    && let Ok(len) = handshake.write_message(&padding, &mut reply)
                 {
                     // XX ends here for the initiator: message 3 was just written.
                     let established = self.adopt(handshake);
@@ -615,6 +634,8 @@ impl Node {
                             len: written,
                             established,
                             step: 2,
+                            in_len,
+                            in_head,
                         };
                     }
                     return Event::Unusable;
@@ -637,6 +658,8 @@ impl Node {
                     len: 0,
                     established,
                     step: 3,
+                    in_len,
+                    in_head,
                 };
             }
         }
@@ -657,7 +680,7 @@ impl Node {
         if handshake.read_message(frame.payload, &mut message).is_err() {
             return Event::Unusable;
         }
-        let len = match handshake.write_message(&[], &mut reply) {
+        let len = match handshake.write_message(&padding, &mut reply) {
             Ok(len) => len,
             Err(_) => return Event::Unusable,
         };
@@ -671,6 +694,8 @@ impl Node {
                 len: written,
                 established: false,
                 step: 1,
+                in_len,
+                in_head,
             },
             Err(_) => Event::Unusable,
         }

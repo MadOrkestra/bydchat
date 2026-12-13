@@ -807,13 +807,21 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             len,
             established,
             step,
+            in_len,
+            in_head,
         } => {
             let sessions = node(|n| n.session_count()).unwrap_or(0);
+            // `in_len` is what makes a rejected handshake diagnosable: XX message 1 is 32 bytes,
+            // message 2 is 96 and message 3 is 64 for a peer that sends an empty payload, so a
+            // different number says how that peer pads. Without it the log only says "we
+            // answered and nothing came back" (docs/bringup-log.md §6k).
             p5!(
-                "noise: handshake role={} step={} peer={:02x?} reply_len={} established={} sessions={}",
+                "noise: handshake role={} step={} peer={:02x?} in_len={} in_head={:02x?} reply_len={} established={} sessions={}",
                 role.as_str(),
                 step,
                 peer,
+                in_len,
+                in_head,
                 len,
                 yes_no(established),
                 sessions
