@@ -10,6 +10,13 @@ ESP32 CYD** with a 240×320 SPI touchscreen — not the ESP32-S3 the first resea
 assumed (`docs/research/08` holds the retarget; `docs/bringup-log.md` §4b is the
 only authority for pin numbers).
 
+**The hardware is one board plus a phone.** One classic-ESP32 CYD (MAC
+`6c:c8:40:5c:54:fc`, the touch unit) and a phone running the official bitchat app;
+that phone is the only peer and the only reference implementation. There is no
+second board, so a relay, two simultaneous links, or any test needing two of our
+own nodes cannot be run — do not plan around one, and do not write acceptance
+criteria that assume it.
+
 Four crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
 the XX handshake, `bitchat-mesh` the node above them, `cyd-board` display and
 touch); the firmware bins under `firmware/src/bin/` are the per-phase acceptance

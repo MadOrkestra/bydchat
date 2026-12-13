@@ -1,4 +1,4 @@
-//! Board support for the **classic ESP32 CYD** on the desk (board C).
+//! Board support for the **classic ESP32 CYD** on the desk (the board).
 //!
 //! Everything hardware-independent lives in [`geom`] and [`font`] and is tested on
 //! the host; the esp-hal driver sits behind the `hardware` feature.

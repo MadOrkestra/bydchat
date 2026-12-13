@@ -1,4 +1,4 @@
-# Development container for the classic-ESP32 CYD firmware (board C, 4 MB flash).
+# Development container for the classic-ESP32 CYD firmware (the board, 4 MB flash).
 #
 #   docker compose build                 # build the image
 #   docker compose run --rm dev          # interactive shell

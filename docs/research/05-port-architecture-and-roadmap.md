@@ -19,14 +19,14 @@ this document was first written against.
 **Resolved on hardware, 2026-12-12: classic ESP32 CYDs, no S3 — and this is the
 only target the project develops for** (owner, same day). The
 owner-confirmed "Sunton `ESP32-2432S028`-style board with an S3 module" was wrong;
-`espflash board-info` on all three boards reports **`esp32` revision v3.1, 4 MB flash, no
-PSRAM, USB-serial bridge**. The project therefore targets the classic ESP32 (owner
+`espflash board-info` reports **`esp32` revision v3.1, 4 MB flash, no PSRAM, USB-serial
+bridge**. The project therefore targets the classic ESP32 (owner
 decision, same day), and `08-classic-esp32-retarget.md` carries the consequences: no
 PSRAM framebuffers (chunked writes only), BLE 4.2 with dual role as the top risk, UART0
 logs, 4 MB flash. The S3 material below is kept as provenance only; it is not maintained.
 
 What was left open by that decision — panel, touch controller, pin map — is **now
-measured** on board C (`docs/bringup-log.md` §2–§4b, 2026-12-12, owner-run):
+measured** on the board (`docs/bringup-log.md` §2–§4b, 2026-12-12, owner-run):
 
 - panel: 240×320 colour TFT on 4-wire SPI (SCLK 14, MOSI 13, CS 15, DC 2, no reset
   line), driven by the generic init with INVOFF at **10 MHz**; primaries and the 5×7
@@ -35,8 +35,9 @@ measured** on board C (`docs/bringup-log.md` §2–§4b, 2026-12-12, owner-run):
 - touch: **XPT2046, resistive, on its own SPI bus** (SPI3: SCLK 25, MOSI 32, MISO 39,
   CS 33, PENIRQ 36, no reset), not the capacitive I²C part the S3 variants use — no
   I²C device answered on 16/17 or 22/23.
-- boards: three identical classic ESP32 units. **C is the only development target**
-  (MAC `6c:c8:40:5c:54:fc`); A and B are interop peers (`docs/bringup-log.md` §1).
+- setup: **one board** (MAC `6c:c8:40:5c:54:fc`) plus a phone running the bitchat app. The
+  phone is the only peer and the only reference implementation available. See
+  `docs/bringup-log.md` §1.
 
 The table below is kept as provenance for the branch that did not happen, i.e. what
 "CYD with touch" means in the S3 family and the map to use *if* an S3 board ever
@@ -211,7 +212,7 @@ headroom, not as the working clock.
 Each phase has a hard acceptance test; nothing moves forward on "it seemed to
 work". No durations: the risk profile (BLE stack churn, radio `unstable` feature)
 makes estimates dishonest. The last column is state, not a plan — it is what
-`docs/bringup-log.md` §6 records, and every "done" row there was run on board C
+`docs/bringup-log.md` §6 records, and every "done" row there was run on the board
 unless it says host-only.
 
 | Phase | Deliverable | Done when | State 2026-12-13 |
@@ -220,10 +221,10 @@ unless it says host-only.
 | **P0.5 — Probe** | throwaway probe binary: `espflash board-info`, `lsusb`, I²C scan `0x08–0x77`, candidate panel inits, backlight pin sweep, XPT2046 presence | `docs/bringup-log.md` §1–§4b is filled in and the winning pins are recorded with evidence | **done** — pin map in §4b, touch identified as XPT2046 |
 | **P1 — Display** | `cyd-board` with the confirmed pin map; solid colour fills, text, a 5×7 font | colours correct (no BGR swap), full-screen fill, clean text at the clock used | **done** — six bars in the right order, font readable, 10 MHz |
 | **P2 — Touch** | XPT2046 driver (resistive, own SPI bus), rail filter + median, calibration derived from four corner taps | tap coordinates map to drawn buttons within tolerance; multi-touch ignored cleanly | **done** — 12/12 buttons, worst offset 13 px on 64 px targets |
-| **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID, holding both links at once | a phone shows the service; two boards connect to each other; MTU and simultaneous-link behaviour logged | **in flight** — `firmware/src/bin/p3.rs` builds (commit `7c3ed2b`), never run on hardware; dual role is open decision 0a |
+| **P3 — BLE shape** | `trouble-host` peripheral advertising `F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C` with one notify/write characteristic; central scanning for the same UUID, both roles live at once | the bitchat app on a phone sees the service and connects; the negotiated ATT MTU is logged | **run once on the board (2026-12-13)** — app connected as peripheral, ATT MTU 251, real packets received (`docs/bringup-log.md` §6b); two links at once is untestable with one peer |
 | **P4 — Codec** | `bitchat-proto`: header, padding, TLV, fragments; golden-vector test suite | upstream `wire-format-test-vectors.json` round-trips byte-identically; a fuzz target runs on host | **done except the compressed-payload decision** — 70 host tests, gate green; no fuzz target yet |
-| **P5 — Identity & Noise** | `bitchat-noise` (XX + transport), X25519 static key in NVS, **Ed25519 signing** (not started), announce build/parse, Noise XX as initiator and responder | handshake completes against a second board and (ideally) against a stock app in monitor mode | **crate written, not wired** — 17 host tests reproduce upstream's `NoiseTestVectors.json` byte for byte |
-| **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM | two boards exchange messages through a third as relay; a stock iPhone running bitchat sees us in the peer list | not started (`bitchat-mesh` holds the host-tested policy half) |
+| **P5 — Identity & Noise** | `bitchat-noise` (XX + transport), X25519 static key in NVS, **Ed25519 signing** (not started), announce build/parse, Noise XX as initiator and responder | handshake completes against the stock app on the phone | **crate written, not wired** — 17 host tests reproduce upstream's `NoiseTestVectors.json` byte for byte |
+| **P6 — Chat** | public channel send/receive with TTL relay, dedupe, peer list, message log in RAM | a stock iPhone running bitchat sees us in the peer list and messages round-trip with it. Relay across three nodes is out of reach: one board, one phone | not started (`bitchat-mesh` holds the host-tested policy half) |
 | **P7 — UI** | screens: peer list, chat, compose, settings (nick, stealth, TTL), dissector view | usable with touch only, no serial console required | not started |
 | **P8 — Hardening** | rate limits, malformed-packet fuzzing, persistence (nick, identity, favourites), power measurement | fuzzer clean for a fixed corpus; idle current measured and documented | not started |
 
@@ -245,12 +246,10 @@ Interop is the whole point, so test it early and cheaply:
    before we transmit anything.
 2. **Golden vectors per PR.** Any change to the codec runs the upstream vectors
    plus our own captured frames.
-3. **Three boards, one dev target** in manual runs: A↔B direct and A↔B↔C relay, with C
-   the only board that firmware is developed on. Status 2026-12-13: three identical classic
-   ESP32 CYDs exist (A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`, C
-   `6c:c8:40:5c:54:fc`; `docs/bringup-log.md` §1), so both the direct and the relay case
-   are testable as soon as P3 lands. All three enumerate as the same
-   `/dev/cu.usbserial-21440`, so only one can be flashed or monitored at a time.
+3. **One board, one phone, one link.** There is no second board and none is planned, so a
+   relay (three nodes) or two simultaneous links cannot be tested at all: every acceptance
+   run is the board against the bitchat app on the phone, and the design must work with a
+   single link at a time (`docs/bringup-log.md` §6b).
 4. **A stock peer is the judge**, not our own firmware: if iOS does not render our
    message, we are wrong, whatever our logs say.
 
@@ -313,7 +312,7 @@ Primary anchors used for this synthesis:
 What this document now also rests on, and where to re-check it:
 
 - Board facts (chip, flash, PSRAM, pin map, touch calibration): `docs/bringup-log.md`
-  §1–§4b, measured on board C 2026-12-12. It, not this file, is the authority.
+  §1–§4b, measured on the board 2026-12-12. It, not this file, is the authority.
 - Phase state and the test counts quoted above: `docs/STATUS.md` and the crates
   themselves. The counts were re-measured on 2026-12-13 with
   `cargo +stable test -p <crate> --target <host>` (23 `cyd-board`, 70

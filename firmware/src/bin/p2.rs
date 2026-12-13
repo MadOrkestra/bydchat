@@ -82,7 +82,7 @@ fn draw_target(display: &mut Display<'_>, x: u16, y: u16) {
 fn wait_for_tap(touch: &mut Touch<'_>, label: &str) -> Option<Raw> {
     // Disarm first: wait for any finger that is already down to leave, then ignore the
     // panel for a moment. Without this, a tap aimed at the *previous* target is recorded
-    // against the new one — measured on board C on 2026-12-12: the tolerance pass recorded
+    // against the new one — measured on the board on 2026-12-12: the tolerance pass recorded
     // TL's position twice and then TR's for BL, which read as a 344 px "error" that the
     // panel had nothing to do with.
     while touch.pressed() {

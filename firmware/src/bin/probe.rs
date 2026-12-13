@@ -171,7 +171,7 @@ fn main() -> ! {
     let t0 = Instant::now();
 
     esp_println::println!();
-    esp_println::println!("PROBE start: one-shot script, classic-CYD pin candidates, board C");
+    esp_println::println!("PROBE start: one-shot script, classic-CYD pin candidates, this board");
     esp_println::println!(
         "PROBE report: read the step lines off this log and say what the panel did"
     );

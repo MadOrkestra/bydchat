@@ -22,11 +22,13 @@
 //!   5. keep running forever, printing a periodic status line (links, MTUs,
 //!      packets, free heap).
 //!
-//! The line that answers the question is the `P3 dual-role:` line — it is only
-//! printed when the two links are up *at the same time*. Everything else is
-//! evidence: the per-link MTU comes from the ATT exchange (`Connection::att_mtu`
-//! after the exchange completes), so a value of 23 means "no exchange happened",
-//! not "MTU is 23 by design".
+//! The setup this runs in is **one board and one phone**, so the useful answers
+//! are "does a stock bitchat app connect to us, and at what ATT MTU" plus "do
+//! advertising and scanning really run at once". A second *link* would need a
+//! second peer, which this desk does not have; `P3 dual-role:` still prints `2`
+//! if that ever happens, but nothing here depends on it. The per-link MTU comes
+//! from the ATT exchange (`Connection::att_mtu` after it completes), so 23 means
+//! "no exchange happened", not "23 by design".
 //!
 //! Where the initialisation order comes from: esp-hal at tag
 //! `esp-radio-v1.0.0-rc.0`,
@@ -464,9 +466,9 @@ async fn main(_spawner: Spawner) {
         HEAP_BYTES
     );
 
-    // Static random address derived from the EFUSE MAC so two P3 boards do not
-    // collide.  DEVIATION: the examples hardcode one address; with two boards
-    // flashed from the same source that would be a self-inflicted bug.
+    // Static random address derived from the EFUSE MAC.  DEVIATION: the examples
+    // hardcode one address, which makes every copy of the firmware indistinguishable
+    // to a peer; deriving it from the chip keeps flashed builds distinct.
     let mac = esp_hal::efuse::base_mac_address();
     let mut addr_bytes = [0u8; 6];
     addr_bytes.copy_from_slice(mac.as_bytes());
@@ -476,12 +478,14 @@ async fn main(_spawner: Spawner) {
     stats(|s| s.self_addr = Some(address));
     p3!("hw: efuse mac={:?} ble_addr={:?}", mac.as_bytes(), address);
 
-    // 3. Controller. `max_connections(2)` is the spike's subject: one accepted
-    //    plus one initiated link. The controller's own default is
-    //    CONFIG_BTDM_CTRL_BLE_MAX_CONN_EFF = 3 (esp-wifi-sys-esp32 0.4.0) and the
-    //    accepted range is 1..=9, so 2 is a floor, not a ceiling — if the log
-    //    shows the dual-role line, a mesh fan-out above 2 is only a config change.
-    //    Modem sleep stays off: it needs a 32 kHz crystal on this chip.
+    // 3. Controller. `max_connections(2)` covers the case a phone connects to us
+    //    while we are also dialling it (one accepted, one initiated); with one
+    //    phone, BLE refuses the second link with `Connection Already Exists`, which
+    //    is why the scan side now skips peers it already has a link to. The
+    //    controller's own default is CONFIG_BTDM_CTRL_BLE_MAX_CONN_EFF = 3
+    //    (esp-wifi-sys-esp32 0.4.0) and the accepted range is 1..=9, so 2 is a
+    //    floor, not a ceiling. Modem sleep stays off: it needs a 32 kHz crystal on
+    //    this chip.
     let connector = match BleConnector::new(
         peripherals.BT,
         esp_radio::ble::Config::default().with_max_connections(CONNECTIONS_MAX as u8),
@@ -519,7 +523,7 @@ async fn main(_spawner: Spawner) {
         CHAR_UUID_STR
     );
     p3!(
-        "hint: flash p3 on BOTH boards — each advertises AND scans; the dual-role verdict needs both links up"
+        "hint: open the bitchat app on the phone — the board advertises as a bitchat peer and will accept its link"
     );
 
     // 6. Runner + both roles + status line, all forever.
@@ -678,9 +682,9 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                                     if to_packet { "yes" } else { "no" }
                                 );
                                 // The first few packets from a real app are the
-                                // only real-world wire bytes this project can get
-                                // without a second board: dump their heads so the
-                                // codec can be checked against a live peer later.
+                                // only real-world wire bytes this project sees: dump
+                                // their heads so the codec can be checked against a
+                                // live peer later.
                                 if to_packet && n <= 5 {
                                     let head = &data[..data.len().min(32)];
                                     p3!("gatt: write #{} head: {:02x?}", n, head);
@@ -933,7 +937,11 @@ async fn central_role(stack: &BtStack<'_>) {
     }
 }
 
-/// Print the line that answers the architectural question, once per event.
+/// Print the link count after every change, and say plainly what one link means.
+///
+/// With one board and one phone there is exactly one peer, so `links` can only be
+/// 0 or 1 here; 2 would mean the controller is holding a central and a peripheral
+/// link at once, which only a second peer can show.
 fn announce_dual_role(links: u8) {
     if links >= 2 {
         p3!(
@@ -941,7 +949,7 @@ fn announce_dual_role(links: u8) {
         );
     } else {
         p3!(
-            "dual-role: {} link(s) up; the answer needs both roles at once",
+            "links: {} up (one peer = one link; a second link needs a second peer, which this setup does not have)",
             links
         );
     }

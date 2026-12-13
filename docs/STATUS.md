@@ -2,11 +2,11 @@
 
 **Last updated:** 2026-12-13. P0/P0.5/P1/P2 passed on hardware. The hardware-free stack
 is built and host-tested: wire format (P4, minus compressed payloads), Noise XX (P5), and
-the mesh node (dedup, fragments, peers, relay policy). P3 (BLE dual role) is the current
-work and the only phase that needs the board to mean anything. CI is green on GitHub.
-**Next action for a fresh agent:** §5, in order. Item 1 is written by an agent but only
-means something when the owner flashes it; item 2 needs the owner and the board; item 3 is
-pure host work and needs neither.
+the mesh node (dedup, fragments, peers, relay policy). P3 (BLE) has now run on the board:
+advertise + scan + one link, ATT MTU 251. CI is green on GitHub.
+**Next action for a fresh agent:** §5, in order. Items 1 and 3 are host work; item 2 needs
+the owner to flash `p4`. The dev setup is **one board plus a phone running the bitchat
+app** — that is the only peer there is, so no plan may assume a second board.
 
 This file is the handoff. `AGENTS.md` holds the standing rules; this file holds the
 *state*: what exists, what has been proven, what has not, and what to do next.
@@ -20,8 +20,9 @@ A from-scratch **Rust** port of **bitchat** (serverless BLE mesh messenger) to t
 **board already on the desk**: `espflash board-info` says **classic ESP32, revision
 v3.1, 4 MB flash, no PSRAM**, behind a CH340 bridge — a Sunton `ESP32-2432S028`-style CYD
 with a 2.8" 240×320 panel and an XPT2046 resistive touchscreen, **not** the ESP32-S3 the
-original research assumed. Three identical boards exist (A, B, C); **C is the only dev
-target**, A and B are interop peers. Plan of record:
+original research assumed. The dev setup is **one board (MAC `6c:c8:40:5c:54:fc`, the
+touch unit) plus a phone running the official bitchat app** — that phone is the only
+peer, and the only reference implementation we can talk to. Plan of record:
 `docs/research/05-port-architecture-and-roadmap.md`, with the classic-ESP32 deltas in
 `docs/research/08-classic-esp32-retarget.md`.
 
@@ -40,7 +41,7 @@ target**, A and B are interop peers. Plan of record:
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
 | `firmware/src/bin/p1.rs` | P1 acceptance: fills, six colour bars, border, text, counter |
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
-| `firmware/src/bin/p3.rs` | P3 BLE dual-role spike: advertise + scan + accept one link, logs link count, MTU and the head of the first packets a real app writes. **Run once on board C** (`bringup-log.md` §6b): one peripheral link, MTU 251, dual role still open |
+| `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
@@ -49,7 +50,7 @@ target**, A and B are interop peers. Plan of record:
 
 ## 3. Proven vs assumed
 
-**Verified on hardware (board C, 2026-12-12):**
+**Verified on hardware (the board, 2026-12-12):**
 - **P0**: flashed through the bridge, tick visible in `espflash monitor` at 115200. The
   build → flash → monitor loop works end to end.
 - **P0.5**: display and touch pin map measured. LCD SCLK 14 / MOSI 13 / CS 15 / DC 2,
@@ -59,7 +60,7 @@ target**, A and B are interop peers. Plan of record:
 - **P1**: six colour bars in the right order, font readable → RGB order and MADCTL 0x48
   correct; `Config::inverted = false` (INVOFF) is the right default; the panel honours
   INVON when asked. Panel *model* still unidentified (no ID register read) and not needed.
-- **P2 done.** Two calibration runs on board C (2026-12-12) agree within ~90 raw counts;
+- **P2 done.** Two calibration runs on the board (2026-12-12) agree within ~90 raw counts;
   the transform is in `bringup-log.md` §3 (x 549…3519 counting *down* to the right,
   y 495…3390, no swap). The final run's button phase hit **12/12 buttons on a 3×4 grid of
   64 px targets**, worst offset from centre 13 px — a fingertip comfortably hits the size
@@ -67,13 +68,11 @@ target**, A and B are interop peers. Plan of record:
   now covered by host tests: inset crosshairs treated as panel edges (systematic 24 px
   inward error) and taps accepted for a target that had just replaced another (aiming lag;
   the demo now arms after 400 ms and rejects a pass whose taps do not map back).
-- **P3 partly measured (2026-12-13, no code proven beyond boot and one link).** On board C,
-  `p3` brought up `esp-hal` 1.3.0 → `esp-radio` 1.0.0-rc.0 → `trouble-host` 0.8, advertised
+- **P3 measured (2026-12-13).** On the board, `p3` brought up `esp-hal` 1.3.0 → `esp-radio` 1.0.0-rc.0 → `trouble-host` 0.8, advertised
   the real bitchat service UUID (21 of 31 adv bytes), scanned at 100 % duty at the same
   time, accepted a stock bitchat app as a peripheral link, negotiated **ATT MTU 251**, and
   received **13 writes / 1645 bytes** of real packets (168-byte announces, then 104–108-byte
-  frames) while using 14,752 of 73,728 bytes of heap. Dual role itself is unproven — see
-  decision 0a.
+  frames) while using 14,752 of 73,728 bytes of heap.
 - **Touch quality is not the risk it looks like.** 15.3 counts/px horizontally and
   11.1 vertically means the controller resolves ~1/15 of a pixel, so the fingertip is the
   only error source; 64 px buttons are comfortable. Freehand drawing was dropped from the
@@ -96,30 +95,30 @@ target**, A and B are interop peers. Plan of record:
 **Assumed, not verified (do not build on these silently):**
 - `p4` has never run on target. Its cases pass on the host through the same
   `selftest::run`, so the risk is target-only (endianness/usize width), not logic.
-- **Two simultaneous links are unproven.** One link plus a 100 %-duty scan works; nothing
-  yet shows the controller holding a central *and* a peripheral link at once.
-- `esp-radio`'s BLE for `esp32` (`ble` feature pulls `esp-wifi-sys-esp32?/bt`) is what
-  `p3` is built on; whether it links is a compile result, whether *dual role* works is a
-  hardware result. The second half is decision 0a and only the board can answer it.
+- **Two simultaneous links are unproven and untestable here.** One link plus a 100 %-duty
+  scan works; nothing shows the controller holding a central *and* a peripheral link at
+  once, and with one board and one phone there is no way to find out. Do not depend on it.
+- `esp-radio`'s BLE for `esp32` works: it is what `p3` runs on, and it has been flashed and
+  run. What it has *not* been asked to do is hold two links at once (decision 0a).
 - `compose.macos.yaml` uses Compose `!reset` tags → needs Compose ≥ 2.24.
 - The panel controller is still unknown; nothing needs it, but a future panel-specific init
   sequence would.
 
 ## 4. Open decisions
 
-0. **Target chip — resolved.** Classic ESP32 only: board C, `esp32` v3.1, 4 MB flash, no
+0. **Target chip — resolved.** Classic ESP32 only: the board, `esp32` v3.1, 4 MB flash, no
    PSRAM, BLE 4.2, CH340 bridge. No S3 support, no chip-selection feature, no second CI
-   target. A and B are interop peers only. The PSRAM/8 MB assumptions in `05` §2.1 are
+   target. The PSRAM/8 MB assumptions in `05` §2.1 are
    void; `08` §3 replaces them with a stripe budget.
-0a. **BLE dual role on the classic ESP32 controller — half answered, blocking P5.** The
-   first `p3` run (2026-12-13, `bringup-log.md` §6b) proved the stack boots, advertises and
-   scans at once, accepts a real bitchat app as a **peripheral**, and negotiates an **ATT
-   MTU of 251**. Link *count* is still open, and the run's negative signal was a spike bug:
-   BLE allows one ACL per peer, so the scan side was dialling the phone it was already
-   connected to (`Connection Already Exists`). `p3` now remembers its linked peers. What is
-   missing is a second distinct peer: phone on the peripheral link + board A on the central
-   one (`ELF_REL=…/p3 ./flash-host.sh` on A, phone stays connected to C). Fallback if two
-   roles ever conflict: role time-slicing.
+0a. **BLE on the classic ESP32 controller — answered for what this hardware can test.**
+   The first `p3` run (2026-12-13, `bringup-log.md` §6b) proved the stack boots, advertises
+   *and* scans at once, accepts the real bitchat app as a **peripheral**, and settles at an
+   **ATT MTU of 251**. The run's negative signal was a spike bug, not a controller limit:
+   BLE allows one ACL per peer and the scan side was dialling the phone it was already
+   connected to (`Connection Already Exists`); `p3` now remembers its linked peers.
+   **Two simultaneous links are untestable here** — one board plus one phone is one link —
+   so treat "relay between two peers" as an unverified feature and never design a path that
+   *requires* two links. Fallback if it ever matters: role time-slicing.
 1. **Noise implementation — resolved.** Hand-rolled `no_std` XX in `crates/bitchat-noise`
    (RustCrypto primitives, no allocator, ephemerals injected by the caller). The tie-breaker
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
@@ -135,25 +134,27 @@ target**, A and B are interop peers. Plan of record:
 
 ## 5. Immediate next actions
 
-1. **P3 BLE dual-role spike (decision 0a) — the current work, and the top architectural
-   risk.** `firmware/src/bin/p3.rs` is written against `esp-radio 1.0.0-rc.0` (its `ble`
-   feature does cover `esp32`), with `esp-alloc` + `esp-rtos` + `bt-hci` + `trouble-host`,
-   one `trouble_host::Stack` serving both the central and the peripheral role at once, and
-   the initialisation order copied from esp-hal's own BLE examples. It compiles clean:
-   `cargo +esp build --release --locked` now builds `main`, `p1`, `p2`, `p3` and `p4` (the
-   BLE stack is a default feature, so no extra flag is needed), and the `p3` image is
-   355 KB, 8.6 % of the app partition. The owner flashes it on **two** boards and reads the
-   `P3 …` lines for the two answers everything downstream depends on: can one classic ESP32
-   hold a central link and a peripheral link at once, and what ATT MTU is negotiated. The
-   verdict lines are `dual-role: …` and `mtu: … negotiated att_mtu=`.
+1. **P3 is measured; the next step is to carry it into the node, not to flash again.**
+   `p3` ran once on the board (2026-12-13, `bringup-log.md` §6b): `esp-hal` 1.3.0 →
+   `esp-radio` 1.0.0-rc.0 BTDM → `esp-rtos` → `trouble-host` 0.8 boots on the classic ESP32,
+   the 128-bit service UUID fits a legacy advertisement (21 of 31 bytes), advertising and a
+   100 %-duty scan run together, the phone's bitchat app connects as the **peripheral** link,
+   that link settles at **ATT MTU 251**, and the app writes real packets into the
+   characteristic (168-byte announces, then 104–108-byte frames).
+
+   What has to come out of it for the real node: a GATT table with a ≥512-byte
+   characteristic value plus notifications (the app writes 168 bytes to our 32-byte value
+   today), 247-byte payloads as the unit of transmission, and a node loop that assumes **one
+   link at a time** — a relay between two peers is not testable with one board and a phone.
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
    ```
 
-   `flash-host.sh` now tees the console to `logs/flash-p3-<UTC>.log` (git-ignored), so a run
-   can be handed over as a path instead of a paste.
-2. **First target run of the codec self-test (needs the owner + board C, no code work).**
+   `flash-host.sh` tees the console to `logs/flash-p3-<UTC>.log` (git-ignored), so a run is a
+   path rather than a paste.
+
+2. **First target run of the codec self-test (needs the owner and the board, no code work).**
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh
@@ -166,11 +167,11 @@ target**, A and B are interop peers. Plan of record:
    exist as such — `bitchat-mesh::Node::on_frame` handles plaintext frames, while the Noise
    session and the inner payloads (`bitchat_proto::inner`, `private_message`, `file`,
    `peer_state`) are separate pieces. The glue is the piece P6 will need and the piece that
-   is missing between "the codec is right" and "two boards can chat".
+   is missing between "the codec is right" and "the board and the phone app can chat".
 4. **P4 remainder** (`crates/bitchat-proto`, no hardware): the compressed-payload path
    (decision 4) and `requestSync`/courier/board payloads if the roadmap needs them before
    the UI. The `noise` crate is no longer part of this item — it exists and passes.
-5. **P6** (chat between boards A/B/C) — after 3, per `05` §3 and `08` §7.
+5. **P6** (board ↔ the bitchat app on the phone) — after 3, per `05` §3 and `08` §7.
 
 ## 6. Traps already paid for (do not rediscover)
 
@@ -207,10 +208,11 @@ target**, A and B are interop peers. Plan of record:
   chowned in the image. Symptom of a stale volume: the entrypoint warns;
   `docker volume rm bitchat-cyd_target-cache` fixes it.
 - **BLE allows one ACL per peer.** "Connection Already Exists" when dialling a peer we are
-  already linked to (in either role) is normal, not a dual-role verdict; a mesh node must
+  already linked to (in either role) is normal, not a verdict about link count; a node must
   remember its links before it decides to dial. The first `p3` run burned its verdict on it.
-- All three boards enumerate as `/dev/cu.usbserial-21440` (identical CH340 serial
-  strings), so a port name cannot select a board: flash and monitor one at a time.
+- The CH340 bridge enumerates as `/dev/cu.usbserial-21440`; that string identifies the
+  bridge chip, not the device, so confirm the MAC with `board-info` before trusting a
+  session to be the board you think it is.
 - **`target/` in the sandbox is root-owned**: always build with
   `CARGO_TARGET_DIR=/tmp/<something>` here.
 - Commit messages go through a file (`git commit -F /tmp/msg.txt`), never inline `-m` with

@@ -110,7 +110,7 @@ driver; inverted image = flip `Config::inverted` (ST7789 wants INVON, ILI9341 do
 not); smearing around the counter = the panel is being written while it scans out
 (there is no framebuffer to double-buffer, so keep animated regions small).
 
-Result: **passed on board C, 2026-12-12** — bars in the expected order, 5×7 text
+Result: **passed on the board, 2026-12-12** — bars in the expected order, 5×7 text
 readable, MADCTL 0x48 and INVOFF confirmed (`docs/bringup-log.md` §2).
 
 ## The P2 touch demo (`src/bin/p2.rs`)
@@ -149,10 +149,10 @@ Four passes, all announced on the panel and on the serial log:
    tap accuracy.
 
 Nobody should have to guess x from y here: if the axes come out transposed or mirrored,
-the corner pass detects it and the printed line says so. Result: **P2 accepted on board C,
+the corner pass detects it and the printed line says so. Result: **P2 accepted on the board,
 2026-12-12** — `x_min=549 x_max=3519 y_min=495 y_max=3390`, `swap=false invert_x=true
 invert_y=false`, 12/12 buttons (`docs/bringup-log.md` §3). The maths is host-tested in
-`crates/cyd-board/src/touch.rs`, including board C's measured corner taps (the run-1 set:
+`crates/cyd-board/src/touch.rs`, including the board's measured corner taps (the run-1 set:
 `x_min=585 x_max=3527 y_min=461 y_max=3476`), so rerun `p2` after touching the touch stack.
 
 ## The P3 BLE spike (`src/bin/p3.rs`) — run once, one link
@@ -167,7 +167,7 @@ peak links, per-link MTU, connect/fail/disconnect counters, advertisements seen 
 GATT writes, completed packets and heap use. The line that answers the question is
 `P3 dual-role:` — it only appears when both links are up at the same time.
 
-Status, 2026-12-13: **run once on board C, and it works up to one link.** The full log is
+Status, 2026-12-13: **run once on the board, and it works up to one link.** The full log is
 `logs/flash-p3-run1-2026-12-13.log` (`logs/` is git-ignored; `flash-host.sh` writes one per
 run now). Measured: the whole stack boots on the classic ESP32 (`esp-hal` → `esp-radio`
 BTDM → `esp-rtos` → `trouble-host`), the 128-bit service UUID fits a 21-of-31-byte legacy
@@ -181,7 +181,7 @@ a controller limit: BLE allows **one ACL per peer**, so the scan side kept diall
 that was already connected to us and got `Hci(Connection Already Exists)` six times. `p3` now
 remembers the peers it has links to (either role), never dials one of them, counts the skips
 in `linked_skips=`, and dumps the head of the first five packets a peer writes — the only
-real-world wire bytes this project can get without a second board.
+real-world wire bytes this project has (they come from the phone app).
 
 It is a normal default bin, so the plain build produces it:
 
@@ -243,7 +243,7 @@ A failure names the case and the first differing byte (`got 0x… want 0x…`), 
 usually enough to tell an endianness bug from a wrong constant without a debugger.
 **`p4` has not run on target yet** (`docs/STATUS.md` §3): the same cases pass on the host,
 so the residual risk is target-only width and endianness. That run is the next thing that
-needs the owner and board C.
+needs the owner and the board.
 
 ## Build, flash, monitor
 
@@ -281,7 +281,7 @@ suites for `cyd-board`, `bitchat-proto` (with `selftest`), `bitchat-mesh` and
 | boot ROM text, then nothing | app did not start: wrong chip/target flashed, or monitor on the wrong port |
 | `PANIC: …` | reported at the panic site |
 | ticks restart from 0 repeatedly | brownout or watchdog reset — record it in the bring-up log |
-| `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux), or set `ESPFLASH_PORT`. All three boards answer to `/dev/cu.usbserial-21440`, so unplug the others |
+| `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux holding the port), or set `ESPFLASH_PORT=/dev/cu.usbserial-XXXX` explicitly |
 | `error: failed to create directory '…/target/release'` | a stale, root-owned `target-cache` volume from an image that used `/work/target`: `docker volume rm bitchat-cyd_target-cache`, then rebuild. `CARGO_TARGET_DIR` is `/target` now (outside the bind mount) exactly so this cannot happen |
 | `error: no such command: '+esp'` | a real `cargo` precedes rustup's shims on `PATH`; rebuild the image (`./dev.sh build`) — `docker/entrypoint.sh` now puts `/opt/cargo/bin` first and verifies it at startup |
 | `can't find crate for 'alloc'` | `build-std` in `.cargo/config.toml` no longer lists `alloc` (the BLE stack links it); restore `build-std = ["core", "alloc"]` rather than adding `-Z` flags to one command |
@@ -321,7 +321,7 @@ green at `6dbe968`, and `7c3ed2b` (the `p3` commit) was verified the same way lo
 not been through CI yet.
 
 Verified on hardware too: **P0 passed on 2026-12-12** — this binary was flashed on
-board C through the CH340 bridge and its tick line appeared on UART0 at 115200 in
+the board through the CH340 bridge and its tick line appeared on UART0 at 115200 in
 `espflash monitor` (`docs/bringup-log.md` §6), with the GPIO4 heartbeat blinking.
 P1 and P2 passed on the same board the same day (§2, §3).
 

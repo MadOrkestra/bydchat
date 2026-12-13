@@ -63,7 +63,7 @@ Measured in this repository, with the commands quoted:
 | Mesh policy is right | `cargo +stable test -p bitchat-mesh --target <host>` — run here | **29 tests** |
 | Noise XX matches the official vectors | `cargo +stable test -p bitchat-noise --target <host>` — run here | **17 tests**, reproduces upstream's `bitchatTests/Noise/NoiseTestVectors.json` (cacophony and snow transcripts) byte for byte; empty-payload XX lengths 32/96/64 |
 | Noise spec revision | Noise spec rev 34, 2018-07-11 — page fetched 2026-12-13 and the revision/date read off it | confirmed |
-| The board's pins and touch behaviour | owner runs of `probe`, `p1`, `p2` on board C | recorded in `docs/bringup-log.md` §2–§4b; 12/12 buttons hit, worst offset 13 px |
+| The board's pins and touch behaviour | owner runs of `probe`, `p1`, `p2` on the board | recorded in `docs/bringup-log.md` §2–§4b; 12/12 buttons hit, worst offset 13 px |
 | CI is green | GitHub Actions at commit `6dbe968`, as recorded for this session — the run was not re-fetched here | both jobs green |
 | Versions in `06` are current | `crates.io/api/v1`, re-read 2026-12-13 | unchanged: espflash 4.7.0, esp-generate 2.0.0, esp-hal 1.3.0, esp-radio 1.0.0-rc.0 (pre-release; 0.18.0 stable), esp-rtos 0.5.0, trouble-host 0.8.0, probe-rs-tools 0.32.0, mipidsi 0.10.0, snow 0.10.3 |
 | What the sandbox is now | `cargo +esp --version`, `cargo +stable --version`, `espflash --version`, `docker` | `+esp` 1.100.0-nightly, `+stable` 1.100.1, espflash 4.7.0, **no Docker daemon**; `/work/target` is root-owned, so builds need `CARGO_TARGET_DIR=/tmp/…` |

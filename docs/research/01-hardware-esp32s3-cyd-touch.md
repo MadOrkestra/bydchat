@@ -3,10 +3,10 @@
 > **Scope note (2026-12-12, extended 2026-12-13): the board this project develops on is a
 > *classic* ESP32 CYD, not an S3.** Measured, not assumed — `espflash board-info` reports
 > `esp32` (revision v3.1), 4 MB flash, no PSRAM, BLE 4.2, behind a CH340-class USB-serial
-> bridge; three identical units exist, A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`,
-> C `6c:c8:40:5c:54:fc`, and **C is the only dev target** while A and B are interop peers
-> ([bringup-log.md](../bringup-log.md) §1, 2026-12-12). All three enumerate as
-> `/dev/cu.usbserial-21440`, so a port name cannot select a board.
+> bridge (MAC `6c:c8:40:5c:54:fc`). **The dev setup is that one board plus a phone running
+> the official bitchat app** — the phone is the only peer ([bringup-log.md](../bringup-log.md)
+> §1, 2026-12-12). It enumerates as `/dev/cu.usbserial-21440`, a CH340 string that says
+> nothing about the device: confirm the MAC with `board-info`.
 >
 > **Still valid:** §1–§2.1 (what "CYD" covers, and the classic-CYD family with its pins and
 > its 4 MB/no-PSRAM envelope — now confirmed on the actual hardware), the classic rows of
@@ -15,7 +15,7 @@
 >
 > **Not valid for this project:** every ESP32-S3 number — PSRAM sizes and the GPIO33–37
 > loss, BLE 5 PHYs, strapping pins 45/46, 16 MB flash, native USB-Serial-JTAG — and §7's
-> recommendation, which was written for a purchase and is void now that the boards are on
+> recommendation, which was written for a purchase and is void now that the board is on
 > the desk. Those sections stay as reference material for an S3 board; no line of the
 > firmware uses them. Consequences of the retarget:
 > [08-classic-esp32-retarget.md](08-classic-esp32-retarget.md).
@@ -115,7 +115,7 @@ Consequences: **every `R8` module loses GPIO33–GPIO37** — "pins IO35, IO36, 
 
 | Controller | Type | Bus | Address | Pins on S3 boards |
 |---|---|---|---|---|
-| XPT2046 | resistive | SPI 2 MHz | n/a | classic CYD: CLK 25, MOSI 32, MISO 39, CS 33, IRQ 36 [S2] — **confirmed unchanged on board C** |
+| XPT2046 | resistive | SPI 2 MHz | n/a | classic CYD: CLK 25, MOSI 32, MISO 39, CS 33, IRQ 36 [S2] — **confirmed unchanged on the board** |
 | FT6336G/U (FT6236-compatible) | capacitive, 1–2 pt | I2C 400 kHz | 0x38 | SDA 16, SCL 15, RST 18, INT 17 [S9][S10] |
 | CST328 | capacitive, 5 pt | I2C 400 kHz | 0x1A | SDA 1, SCL 3, RST 2, INT 4 [S8][S6] |
 | CST816S | capacitive | I2C | 0x15 | JC2432W328C [S6] |
@@ -131,8 +131,8 @@ XPT2046 is the biggest porting tax in CYD-land: per-unit calibration, no multi-t
 
 ### 3.5 USB, LEDs, SD, buttons, free GPIO
 
-- **USB**: classic CYD = **CH340** UART bridge [S3] — confirmed: the board enumerates as `/dev/cu.usbserial-21440` and flashes through it, and all three units share that one port name ([bringup-log.md](../bringup-log.md) §1). S3 boards use **native USB-Serial-JTAG** on GPIO19/20; Waveshare exposes D-/D+ on its header and notes "If the ESP32S3 mainboard only has a USB port, you need to enable USB CDC" [S8]. Board defs ship `ARDUINO_USB_CDC_ON_BOOT=0` [S6], i.e. `Serial` goes to UART0 (GPIO43/44) — the usual "silent serial monitor" trap.
-- **RGB LED**: classic CYD uses **three discrete LEDs**, R=4, G=16, B=17, **active low** [S2] — not a WS2812, so "WS2812 on 4/8" guesses are wrong for the CYD. On board C only GPIO4 has been exercised (the P0 heartbeat blinked it at 1 Hz, owner-observed); which of the three channels it is was not recorded, so treat "R=4" as vendor-derived, not measured ([bringup-log.md](../bringup-log.md) §4b). S3 boards use a single addressable LED: **WS2812 on GPIO42** on ES3C28P [S9] and FNK0104B [S10]; GPIO40 on the 3.5" Freenove [S10].
+- **USB**: classic CYD = **CH340** UART bridge [S3] — confirmed: the board enumerates as `/dev/cu.usbserial-21440` and flashes through it ([bringup-log.md](../bringup-log.md) §1). S3 boards use **native USB-Serial-JTAG** on GPIO19/20; Waveshare exposes D-/D+ on its header and notes "If the ESP32S3 mainboard only has a USB port, you need to enable USB CDC" [S8]. Board defs ship `ARDUINO_USB_CDC_ON_BOOT=0` [S6], i.e. `Serial` goes to UART0 (GPIO43/44) — the usual "silent serial monitor" trap.
+- **RGB LED**: classic CYD uses **three discrete LEDs**, R=4, G=16, B=17, **active low** [S2] — not a WS2812, so "WS2812 on 4/8" guesses are wrong for the CYD. On this board only GPIO4 has been exercised (the P0 heartbeat blinked it at 1 Hz, owner-observed); which of the three channels it is was not recorded, so treat "R=4" as vendor-derived, not measured ([bringup-log.md](../bringup-log.md) §4b). S3 boards use a single addressable LED: **WS2812 on GPIO42** on ES3C28P [S9] and FNK0104B [S10]; GPIO40 on the 3.5" Freenove [S10].
 - **microSD**: classic CYD SPI — CS 5, SCK 18, MISO 19, MOSI 23 [S2]. ES3C28P/Freenove **4-bit SDIO** — CLK 38, CMD 40, D0 39, D1 41, D2 48, D3 47 [S9]. Waveshare SPI — CS 21, MOSI 17, SCK 14, MISO 16 [S8]. Sunton RGB — CS 10, MOSI 11, SCK 12, MISO 13 [S6].
 - **Buttons**: BOOT on GPIO0, RESET on EN/CHIP_PU on every board examined [S2][S9].
 - **Free GPIO is scarce** on S3 boards: ES3C28P brings out IO2, IO3, IO14, IO21 plus UART0 (43/44) and an I2C header shared with the touch panel [S9]; Waveshare 2.8 exposes only IO18 and IO15 (plus 5V/3V3/GND, D±, UART) [S8].
@@ -231,7 +231,7 @@ Siblings reuse the map: 4827S043C is 480x272 with identical sync/data/touch pins
 ## 7. Porting implications for a BLE-heavy app
 
 > **This section is a purchase analysis and is void for this project (2026-12-12): the
-> boards are already on the desk and the owner decided to develop for the classic ESP32 CYD
+> board is already on the desk and the owner decided to develop for the classic ESP32 CYD
 > only** ([08-classic-esp32-retarget.md](08-classic-esp32-retarget.md) §0). It is kept
 > because the reasoning about bus choice, PSRAM and coexistence is still the reference for
 > what a next-hardware decision would have to weigh — and because it is the clearest
@@ -281,7 +281,7 @@ Siblings reuse the map: 4827S043C is 480x272 with identical sync/data/touch pins
 | S19 | https://github.com/moononournation/Arduino_GFX | Arduino_GFX panel/databus classes |
 | S20 | https://github.com/lvgl/lvgl ; https://github.com/espressif/esp-bsp | LVGL, `esp_lvgl_port` |
 | S21 | https://www.elecrow.com/wiki/esp32-display-282727-intelligent-touch-screen-wi-fi26ble-240320-hmi-display.html | Elecrow CrowPanel 2.8" (classic ESP32) |
-| S22 | this repository: `docs/bringup-log.md` §1–§4b, §6 (board C, measured 2026-12-12) and `crates/cyd-board/src/pins.rs` | Every statement this document makes about *our* hardware: chip, flash, PSRAM, MACs, port name, LCD/touch pins, touch calibration, LED |
+| S22 | this repository: `docs/bringup-log.md` §1–§4b, §6 (the board, measured 2026-12-12) and `crates/cyd-board/src/pins.rs` | Every statement this document makes about *our* hardware: chip, flash, PSRAM, MACs, port name, LCD/touch pins, touch calibration, LED |
 
 Everything this document asserts about the actual board comes from S22 [S22]; S1–S21 are vendor and
 community documents about boards in the same family. Their content was read on 2026-12-12 and every
@@ -327,7 +327,7 @@ pin constants once. Record everything in `docs/bringup-log.md`.
 > wirings pre-filled in `docs/bringup-log.md` §4a, candidate A (the LCDWiki/Freenove S3 map,
 > capacitive on I²C) was **ruled out by the chip, not by a pin**, and candidate B (classic
 > CYD numbering, resistive XPT2046) is the one that was confirmed electrically. Steps 3–10
-> were then run on board C and their output is in `docs/bringup-log.md` §2–§4b and §6.
+> were then run on the board and their output is in `docs/bringup-log.md` §2–§4b and §6.
 
 ### 10.1 Procedure (about an hour, no soldering)
 
@@ -349,7 +349,7 @@ Step 7 is the one people skip and then lose a day to: a wrong controller still
 produces *a* picture on some panels, so "it lit up" is not evidence. Correct
 colour order and a sharp 1-px border are evidence.
 
-**What the procedure returned on board C, 2026-12-12** (full detail and the owner's pasted
+**What the procedure returned on the board, 2026-12-12** (full detail and the owner's pasted
 output: `docs/bringup-log.md` §1–§3, §4b, §6):
 
 | Step | Outcome |

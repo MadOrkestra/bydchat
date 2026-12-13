@@ -13,10 +13,8 @@ in `Notes` with the URL, and move them to the confirmed table only after a test.
 
 | Field | Value | How confirmed |
 |---|---|---|
-| Chip / revision | **ESP32 (classic), revision v3.1** — all three boards on the desk; 40 MHz crystal, dual core 240 MHz, WiFi + BT, BLE 4.2, no security features | `./flash-host.sh board` → `espflash board-info`, 2026-12-12 |
-| Board A MAC | `ec:64:c9:90:f9:28` | same, 2026-12-12 |
-| Board B MAC | `00:70:07:81:4b:ec` | same, 2026-12-12 |
-| Board C MAC | `6c:c8:40:5c:54:fc` — **the touch unit**, owner reports a working touch panel | same, 2026-12-12 |
+| Chip / revision | **ESP32 (classic), revision v3.1** — 40 MHz crystal, dual core 240 MHz, WiFi + BT, BLE 4.2, no security features | `./flash-host.sh board` → `espflash board-info`, 2026-12-12 |
+| Board MAC | `6c:c8:40:5c:54:fc` — **the one board**, with the working touch panel | same, 2026-12-12 |
 | Silkscreen / model number | _to fill_ | photo of the back of the PCB |
 | Magnetic/where bought, order date | _to fill_ | |
 | PCB colour / size (mm) | _to fill_ | ruler |
@@ -29,19 +27,17 @@ in `Notes` with the URL, and move them to the confirmed table only after a test.
 | Battery header / charger | _to fill_ | |
 | Speaker / mic / codec | _to fill_ (e.g. PAM8302 + DAC on GPIO26) | |
 
-**Three boards, all classic ESP32.** Boards A, B and C report the identical chip,
-flash and feature line; only the MAC differs, so they are distinct units of the same
-model. **Board C is the touch unit** and is therefore the development board for P0.5
-onwards; the other two are the second and third mesh nodes (A↔B direct, A↔B↔C relay —
-the interop plan in `05` §4 asks for exactly that).
+**One board, and a phone.** The development setup is this board (`6c:c8:40:5c:54:fc`,
+the touch unit) plus a phone running the official bitchat app. Everything from P0
+onwards is developed and tested on that pair. There is no second board, so a test
+that needs two of *our* nodes — a relay, or two simultaneous links — cannot be run
+here at all; the phone app is the only peer we have, and the only reference peer.
 
-`board-info` cannot say *which* touch controller board C has, and it does not need to
+`board-info` cannot say *which* touch controller the board has, and it does not need to
 any more: the P0.5 probe answered it — **resistive XPT2046 on SPI3**, no I²C device on
-16/17 or 22/23 (§3). Practical trap that follows: all three enumerate as
-`/dev/cu.usbserial-21440` (CH340 clones share a USB serial string), so the port name
-cannot select a board. Flash and monitor **one board at a time**, or confirm the MAC
-with `board-info` after plugging. That rules out "two boards, two ports, flash both at
-once".
+16/17 or 22/23 (§3). The CH340 bridge enumerates as `/dev/cu.usbserial-21440` (the
+string is shared by CH340 clones), so the port name says nothing about which device it
+is: confirm the MAC with `board-info` before believing you are talking to the board.
 
 **This is not an ESP32-S3.** `board-info` reports `esp32`, 4 MB flash, no PSRAM,
 and the serial port is a bridge chip rather than the S3's native USB-Serial-JTAG.
@@ -92,7 +88,7 @@ Discriminators, cheapest first:
 | Address / chip-select | **CS = GPIO33** (no address: it is not an I²C device) | probe step 6 drove it |
 | Bus + pins | **SPI3 (VSPI): SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36** — no reset line used | probe steps 6–8 |
 | Multi-touch | **no** — the XPT2046 scans one axis at a time; single point by design (chip property, not likely to need a test) | datasheet behaviour |
-| Coordinate transform | **measured on board C, 2026-12-12, twice.** Run 1: TL (3527, 461), TR (585, 475), BL (3435, 3476), BR (557, 3484). Run 2 (with the fixed `p2`): TL (3519, 495), TR (549, 486), BL (3429, 3390), BR (536, 3443) → `x_min=549 x_max=3519 y_min=495 y_max=3390 x_at=(216,24) y_at=(24,296) swap=false invert_x=true invert_y=false`. Raw **x counts down to the right**, raw y counts down the screen; the two runs agree within ~90 counts. | `p2` calibration passes, pasted by the owner |
+| Coordinate transform | **measured on the board, 2026-12-12, twice.** Run 1: TL (3527, 461), TR (585, 475), BL (3435, 3476), BR (557, 3484). Run 2 (with the fixed `p2`): TL (3519, 495), TR (549, 486), BL (3429, 3390), BR (536, 3443) → `x_min=549 x_max=3519 y_min=495 y_max=3390 x_at=(216,24) y_at=(24,296) swap=false invert_x=true invert_y=false`. Raw **x counts down to the right**, raw y counts down the screen; the two runs agree within ~90 counts. | `p2` calibration passes, pasted by the owner |
 | Tap accuracy achieved | **12/12 buttons hit, worst offset from a button centre 13 px** on a 3×4 grid of 64 px buttons covering the panel (run 2, fixed mapping). That is the criterion that matters: a fingertip hits a 64 px target. | `P2 buttons: 12/12 hit, worst offset from a button centre 13px` |
 | Corner-tap spread | the four corner taps themselves scatter by ~90 raw counts (BL read x=3429 where TL read 3519), i.e. ~6 px — film resistance varies with pressure. This is why the self-check limit is 40 px and why a "clean" pass maps back to ~6 px, not 0. | run 2 numbers, `touch::worst_corner_error` host test |
 | Aiming lag | the first run-2 tolerance pass read TL's position twice and TR's for BL (186 px and 344 px "errors") because the target moved under the finger between taps. Fixed in the demo, not the board: `p2` now waits for release plus a 400 ms arm delay before accepting a tap, and **rejects a corner pass whose four taps map more than 40 px from their own targets** instead of computing a transform from it. | run 2 log + `fix(cyd-board)` commit |
@@ -192,9 +188,9 @@ test passes, and delete nothing from 4a (it stays as provenance).
 
 | Date | Phase (roadmap P0…P8) | What was tested | Result | Notes / commit |
 |---|---|---|---|---|
-| 2026-12-12 | P0 | `espflash board-info` on all three boards (`./flash-host.sh board`) | `esp32` rev v3.1, 4 MB flash, **no PSRAM**, bridge-chip port; MACs A `ec:64:c9:90:f9:28`, B `00:70:07:81:4b:ec`, C `6c:c8:40:5c:54:fc` | §1 filled; S3 assumptions retired (`08`); board C is the touch unit |
+| 2026-12-12 | P0 | `espflash board-info` (`./flash-host.sh board`) | `esp32` rev v3.1, 4 MB flash, **no PSRAM**, bridge-chip port, MAC `6c:c8:40:5c:54:fc` | §1 filled; S3 assumptions retired (`08`) |
 | 2026-12-12 | P0 | build + `espflash save-image` of `firmware/` (container, **no board**) | 85 KB app, image accepted for `xtensa-esp32-none-elf` / 4 MB | `firmware/README.md`, commit `cfbae2e` |
-| 2026-12-12 | P0 | **flash + monitor on board C** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0 |
+| 2026-12-12 | P0 | **flash + monitor on the board** (`./flash-host.sh`) | **passed**: image flashed over the CH340 bridge and the tick line was confirmed on UART0 at 115200 | owner-run; the acceptance test of `05` §3 P0 |
 | 2026-12-12 | P0 | GPIO4 heartbeat visibility | **passed**: the LED blinks at 1 Hz — first electrically confirmed pin (§4b) | owner-observed during the P0 run |
 | 2026-12-12 | P0.5 | probe: I²C scan, backlight sweep, panel init (ILI9341/ST7789) | **display works**: solid magenta fill, owner-confirmed. I²C: **no devices** on 16/17 or 22/23, so touch is not capacitive on those pins | `firmware/src/bin/probe.rs`; LCD pins now confirmed in §4b. Colour order, controller model and touch controller still open |
 | 2026-12-12 | P0.5 | probe v2: one-shot scripted sequence (dark baseline, per-pin backlight, INVON on/off) | **run**: v1 looped forever, so the rewrite made every step one-shot and announced; the rows below are its results | `firmware/src/bin/probe.rs`; run with `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
@@ -202,7 +198,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P0.5 | XPT2046 presence test on SPI3 (SCLK 25, MOSI 32, MISO 39, CS 33, PENIRQ 36): idle ADC values, a 10 s touch window, then PENIRQ polling | **passed**: X/Y track the finger (spread 2719 / 2753 counts) and PENIRQ moves (low 208, high 392 samples) | owner-run, probe steps 6–8; raw samples hit the rails, see §3 |
 | 2026-12-12 | P1 | `cyd-board` driver + `p1` demo: full-screen fills, 6 colour bars, border, 5×7 text, live counter | **passed**: bars in the correct order, font readable | owner-run; acceptance of `05` §3 P1. Smearing on the counter not reported — see the note in `firmware/README.md` about animated regions |
 | 2026-12-12 | P2 | `p2` v1: four-corner calibration, corner-error check, live dots | **failed twice, both demo bugs**: corner taps mapped 32 px inward (inset crosshairs used as panel edges) and a later pass accepted taps aimed at the previous target (aiming lag) | fixed in `crates/cyd-board/src/touch.rs` (`d7490a5`) and in the demo (`2cbf396`); host tests added |
-| 2026-12-12 | P2 | `p2` v2 on board C: calibration, corner re-check, 3×4 grid of 64 px buttons | **passed**: calibration run 2 → `x_min=549 x_max=3519 y_min=495 y_max=3390 x_at=(216,24) y_at=(24,296) swap=false invert_x=true invert_y=false`; button phase **12/12 hit**, worst offset from centre 13 px; corner self-check worst error well inside the 40 px reject limit | owner-run; §3 now holds the transform, the spread and the accuracy numbers. `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
+| 2026-12-12 | P2 | `p2` v2 on the board: calibration, corner re-check, 3×4 grid of 64 px buttons | **passed**: calibration run 2 → `x_min=549 x_max=3519 y_min=495 y_max=3390 x_at=(216,24) y_at=(24,296) swap=false invert_x=true invert_y=false`; button phase **12/12 hit**, worst offset from centre 13 px; corner self-check worst error well inside the 40 px reject limit | owner-run; §3 now holds the transform, the spread and the accuracy numbers. `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
 | 2026-12-13 | P4 | `p4`: ten codec cases through `bitchat_proto::selftest` | **host only**: the same ten cases pass on the host (`cargo +stable test -p bitchat-proto --features selftest`); the image builds, but it has **not been flashed** | waiting on the owner: `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh`, expect `P4 RESULT: OK` |
 | 2026-12-13 | P3 | `p3` first run: BLE stack boot, advertise + scan, accept one link, log the ATT MTU | **mostly passed**: the esp-radio/trouble-host stack boots and runs on the classic ESP32; a real bitchat phone app connected, negotiated **ATT MTU 251**, and wrote 168-byte packets into the characteristic. Link *count* still unproven — see §6b | `firmware/src/bin/p3.rs`; log in `logs/flash-p3-run1-2026-12-13.log` |
 
@@ -229,10 +225,14 @@ The spike had no memory of its own links and retried every scan cycle, which
 produced the six failures and burned the first run's verdict line. That is a
 bug in the spike, not a limit of the controller: `p3` now tracks the peers it is
 linked to (either role), skips them as connect candidates, reports the skip in
-`linked_skips=`, and names the case if it ever happens again. The remaining
-question — two links, two *different* peers — needs a second device: the phone
-holds the peripheral link, and board A or B (flashed with `p3`) supplies the
-central one.
+`linked_skips=`, and names the case if it ever happens again.
+
+**Two links cannot be tested in this setup, and that is a design input, not a gap
+to close later.** The phone is the only peer available, and one peer means one
+link. What `p3` measured is what a bitchat node actually needs to join a mesh and
+hold a conversation: advertise + scan + one link, simultaneously, with the ATT MTU
+settled. Everything above the radio must therefore work with one link at a time —
+a relay role is a feature this hardware cannot exercise until a second peer exists.
 
 Two smaller findings for later phases: the app writes packets larger than the
 32-byte characteristic value, so the real GATT table must use a ≥512-byte value

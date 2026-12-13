@@ -229,7 +229,7 @@ abstraction for a panel whose controller is still unidentified, and `xpt2046 0.3
 years stale — "expect to fork" turned into "write the few hundred lines we can test": the
 crate's 23 host tests cover RGB565 packing and clipping, the font, the XPT2046 rail filter,
 the median, and the calibration/verification transform (including the measured taps from
-board C). `embedded-graphics` is not a dependency either: the UI is not written yet (P7),
+the board). `embedded-graphics` is not a dependency either: the UI is not written yet (P7),
 and drawing rectangles and 5×7 text into a stripe does not need it.
 
 ### 4.1 Slint on ESP32-S3: yes, with caveats

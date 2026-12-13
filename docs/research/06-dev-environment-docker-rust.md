@@ -6,7 +6,7 @@ containerised toolchain" with the least host pollution. Written for this reposit
 host machine needs only Docker, a USB cable and udev rules.
 
 **Status, 2026-12-13:** the container described below is built, committed and in
-daily use — it compiled and flashed every phase up to P2 on board C. This note was
+daily use — it compiled and flashed every phase up to P2 on the board. This note was
 re-checked line by line against `docker/Dockerfile`, `docker/entrypoint.sh`,
 `compose.yaml`, `compose.macos.yaml`, `dev.sh`, `flash-host.sh` and
 `.github/workflows/ci.yml` on that date; where this note and those files disagree, the
@@ -340,10 +340,10 @@ aspirational — see §6 and §7.
   is not installed — which is exactly the CI runner (§7).
 - **On target, deliberately few runs:** `p4` replays the same codec vectors the host
   tests run, so the board is used once per codec change, not per test.
-- **Two/three boards:** the cheapest interop test — one peripheral, one central, and
-  board C as the third node once P3 exists.
-- **Phone:** nRF Connect / LightBlue to verify the service UUID and characteristic
-  properties before blaming your code.
+- **Phone:** the only peer there is. The bitchat app is the interop test that matters;
+  nRF Connect / LightBlue are for checking the service UUID and characteristic properties
+  before blaming your code. A relay or a two-link test needs a second node this setup does
+  not have.
 - **Sniffer:** nRF52840 dongle with the Nordic sniffer firmware, or a second `esp-hal`
   board in scan-only mode printing advertisements — the ESP32-C6 reference firmware's
   `stealth` mode is exactly this idea (`04-bitchat-esp32-repo-analysis.md` §2).

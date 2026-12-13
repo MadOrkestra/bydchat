@@ -1,6 +1,6 @@
 # crates/cyd-board
 
-Board support for the **classic ESP32 CYD on the desk** (board C): the pin map, the
+Board support for the **classic ESP32 CYD on the desk** (the board): the pin map, the
 ILI9341-class panel, the 5×7 font, and the XPT2046 resistive touchscreen with the
 calibration measured on that panel.
 
@@ -19,7 +19,7 @@ it would drive any 240×320 SPI panel with the same wiring.
 
 ## The calibration is measured, not derived
 
-Two runs on board C (2026-12-12) agree within ~90 raw counts:
+Two runs on the board (2026-12-12) agree within ~90 raw counts:
 
 ```text
 x_min=549 x_max=3519 y_min=495 y_max=3390  x_at=(216,24) y_at=(24,296)

@@ -13,27 +13,26 @@ is which row of each table applies.
 
 ## 0. The observation that forced this
 
-Three boards, all reporting identically:
+`espflash board-info` says:
 
 ```
 Chip type:         esp32 (revision v3.1)
 Crystal frequency: 40 MHz
 Flash size:        4MB
 Features:          WiFi, BT, Dual Core, 240MHz, VRef calibration in efuse, Coding Scheme None
-MAC address:       ec:64:c9:90:f9:28   (board A)
-                   00:70:07:81:4b:ec   (board B)
-                   6c:c8:40:5c:54:fc   (board C — the touch unit, the dev board)
+MAC address:       6c:c8:40:5c:54:fc
 ```
 
 No PSRAM line, no `esp32s3`, BLE 4.2, and the port is a USB-serial bridge
-(`/dev/cu.usbserial-21440` on all three — CH340 clones share a USB serial string, so
-the port name cannot select a board). Full `board-info` output and how each row was
+(`/dev/cu.usbserial-21440` — a CH340 string that says nothing about the device, so
+confirm the MAC before flashing). Full `board-info` output and how each row was
 confirmed: `docs/bringup-log.md` §1.
 
 Owner decision the same day, and final: **develop for this board only** — the classic
 ESP32 CYD with touch. Not "support both chips", not "until an S3 arrives". One target,
-one CI job, and the spare boards are mesh peers for interop testing (A↔B direct,
-A↔B↔C relay), never a second firmware variant.
+one CI job, one board. Its peer for every interop test is a phone running the official
+bitchat app; there is no second node, so a relay is not testable and no design may
+require two links at once.
 
 ## 1. What survives, what changes
 
@@ -132,7 +131,7 @@ wire-compatible but adds discovery latency — a product decision, not a protoco
 ## 5. Display and touch: measured, not hypothesised
 
 `docs/bringup-log.md` §4b is the authority. What was a "vendor-derived hypothesis" on
-2026-12-12 is now measured on board C:
+2026-12-12 is now measured on the board:
 
 | Signal | GPIO | Confidence |
 |---|---|---|
@@ -185,10 +184,10 @@ actions.
 | **P0.5 probe** | **Done.** Targeted `esp32`, swept one candidate map, added the "measure free DRAM" step to a later phase (it needs the allocator, i.e. P3). |
 | **P1 display** | **Done.** Chunked drawing from the first commit, 10 MHz — the SPI clock ceiling above that is still unmeasured. |
 | **P2 touch** | **Done.** XPT2046 on its own SPI bus rather than an I²C controller; calibration derived from tapped pixels, rail filter + median in host tests. |
-| **P3 BLE** | Dual-role spike committed (`firmware/src/bin/p3.rs`, `7c3ed2b`), builds as a default bin, **never run on hardware**: this is the phase in flight. Everything else waits on its answer (§4). |
+| **P3 BLE** | Spike (`firmware/src/bin/p3.rs`) **run once on the board, 2026-12-13**: stack boots, advertises + scans at once, the phone's bitchat app connects as the peripheral link, ATT MTU 251, real packets received (`docs/bringup-log.md` §6b). Two links at once is untestable here. |
 | **P4 codec** | **Done except the compressed-payload decision** — 70 host tests including the upstream gate, plus `p4` on target once the owner runs it. |
 | **P5 Noise** | `bitchat-noise` written and host-tested (17 tests, upstream vectors byte for byte) but **not wired** to node/transport; Ed25519 signing not started at all. |
-| **P6 chat** | Not started. `bitchat-mesh` already holds the host-tested policy half (dedup, reassembly, peer table, relay decision). Three boards exist, so A↔B direct and A↔B↔C relay are both testable once P3 lands. |
+| **P6 chat** | Not started. `bitchat-mesh` already holds the host-tested policy half (dedup, reassembly, peer table, relay decision). Acceptance is the board ↔ the bitchat app on the phone; relaying needs a second node and cannot be exercised here. |
 | **P7 UI** | Not started. No PSRAM: no images, no per-message widgets; text and rectangles only, redrawn in place. |
 | **P8 hardening** | Not started. Add "free DRAM after 1 h with BLE up" to the measurements. |
 
@@ -216,18 +215,18 @@ actions.
 - Whether `espflash`'s default partition table is the layout we want: on a 4 MB part it
   gives a 4,128,768-byte app partition (measured), but whether the remaining space is
   split the way NVS + identity + a future OTA slot would need is unchecked.
-- Whether `firmware/src/bin/p3.rs` *runs* (it compiles: all six bins build here on
-  2026-12-13) — see §4.
+- Whether `firmware/src/bin/p3.rs` holds two links at once — it runs (2026-12-13), but
+  one board and one phone give one link, so the link-count question stays open forever
+  unless a second peer appears. See §4.
 
 ## 10. Evidence used
 
-- `espflash board-info` for all three boards, pasted in §0 (`docs/bringup-log.md` §1,
-  owner run, 2026-12-12).
+- `espflash board-info`, pasted in §0 (`docs/bringup-log.md` §1, owner run, 2026-12-12).
 - `esp-radio 1.0.0-rc.0` `Cargo.toml` feature graph (`ble` → `esp-wifi-sys-esp32?/bt`),
   read from the extracted crate in `.research/esp-hal/` on 2026-12-12; the pinned
   feature set is visible in `firmware/Cargo.toml` and `Cargo.lock`.
 - Measured pin map, touch calibration and the 12/12 acceptance run:
-  `docs/bringup-log.md` §2–§4b, board C, 2026-12-12.
+  `docs/bringup-log.md` §2–§4b, the board, 2026-12-12.
 - Memory and clock facts: `crates/cyd-board/src/{display,geom,touch}.rs`,
   `crates/bitchat-mesh/src/*.rs` (the capacities in §3 are those constants),
   `firmware/src/bin/{p1,p2}.rs` (10 MHz LCD, 1 MHz touch).

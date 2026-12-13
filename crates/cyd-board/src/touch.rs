@@ -73,7 +73,7 @@ pub fn median(samples: &[u16]) -> Option<u16> {
 /// The reference points are the *pixel coordinates that were tapped* (`x_at_min` etc.),
 /// not the panel edges. That distinction is not pedantry: the acceptance demo aims at
 /// crosshairs inset from the edges, and treating those taps as the panel edges compresses
-/// the whole mapping by that inset — measured on board C on 2026-12-12 as a systematic
+/// the whole mapping by that inset — measured on the board on 2026-12-12 as a systematic
 /// 24 px inward error at every corner, i.e. the demo failing its own tolerance test while
 /// the touch controller was behaving perfectly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

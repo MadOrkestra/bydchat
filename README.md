@@ -15,8 +15,9 @@ in this repository comes from is recorded in the crate READMEs.
 
 **The board is a classic ESP32, not the ESP32-S3 the research assumed.** `espflash board-info`
 (2026-12-12) reports `esp32` revision v3.1, 4 MB flash, **no PSRAM**, BLE 4.2, behind a CH340
-USB-serial bridge. **Board C** (MAC `6c:c8:40:5c:54:fc`) is the only development target; boards
-A (`ec:64:c9:90:f9:28`) and B (`00:70:07:81:4b:ec`) are interop peers only. The S3 premise is
+USB-serial bridge (MAC `6c:c8:40:5c:54:fc`). The development setup is that one board plus a
+phone running the official bitchat app — the phone is the only peer, and the only reference
+implementation we can talk to. The S3 premise is
 retired in [`docs/research/08-classic-esp32-retarget.md`](docs/research/08-classic-esp32-retarget.md);
 for the clock speed, flash size and USB details of this device, [`docs/bringup-log.md`](docs/bringup-log.md)
 §1 is the record.
@@ -46,10 +47,11 @@ Full line-level analysis and the list of what is still worth copying:
 
 ## Target hardware: the board on hand
 
-Three classic-ESP32 CYDs, one model, three MACs. `espflash board-info` reports the same chip,
-flash and feature line on all three, and all three enumerate as
-`/dev/cu.usbserial-21440` (CH340 clones share a USB serial string), so **a port name cannot
-select a board** — flash and monitor one at a time (`docs/bringup-log.md` §1).
+One classic-ESP32 CYD (MAC `6c:c8:40:5c:54:fc`, the touch unit), and a phone running the
+official bitchat app. That phone is the only peer the project has: every interop test is
+this board against that app. The board enumerates as `/dev/cu.usbserial-21440`, a CH340
+string that says nothing about the device — confirm the MAC with `board-info`
+(`docs/bringup-log.md` §1).
 
 The pin map is measured, not copied. [`docs/bringup-log.md`](docs/bringup-log.md) §4b is the
 only authority; `crates/cyd-board/src/pins.rs` repeats it as constants so the code and the log
