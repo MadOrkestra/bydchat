@@ -686,6 +686,18 @@ static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(
 /// Minimum gap between handshake attempts to the same peer.
 const HANDSHAKE_RETRY_MS: u64 = 15_000;
 
+/// Whether this node opens a Noise handshake of its own when it meets a peer.
+///
+/// Off, and that is an experiment with a mechanism behind it. A stock app opens XX when it has
+/// something to send — an undelivered private message is enough — so with this node *also*
+/// opening one, the peer holds an outgoing handshake of its own while it answers ours. Two
+/// simultaneous XX handshakes per peer, two sessions derived from different ephemerals, and the
+/// app's UI sitting on "establishing encryption" is what that looks like from the outside
+/// (`docs/bringup-log.md` §6p). A peer that only ever answers cannot collide with the peer that
+/// drives the handshake, and the app has three queued messages for this board, so it will
+/// drive it.
+const INITIATE_XX: bool = false;
+
 /// Boot-relative milliseconds, the only time this board can measure on its own.
 fn boot_ms() -> u64 {
     Instant::now().as_millis()
@@ -941,7 +953,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 None => true,
                 Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
             });
-            if sessions == 0 && (new || due) {
+            if INITIATE_XX && sessions == 0 && (new || due) {
                 let mut ephemeral = [0u8; 32];
                 Rng::new().read(&mut ephemeral);
                 // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
