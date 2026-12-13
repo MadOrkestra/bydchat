@@ -281,7 +281,8 @@ What to read in the log (every line starts with `P5 `):
 | `noise: handshake step … established=yes sessions=1` | the Noise `XX` handshake finished and a session exists |
 | `peer: … new=yes` | an announce verified and entered the peer table |
 | `pm: from=… kind=0x01 len=… text="…"` | a decrypted private message, body as text (`kind` 0x01 only; every other inner type is logged by kind and length) |
-| `public: from=… ts=… text="…"` | a public message for us, read out of the frame the mesh left in the buffer |
+| `public: from=… ts=… text="…"` | a public message for us: raw UTF-8 text, signed, delivered whole or reassembled |
+| `public: sending "hello from bitchat-cyd (P5)" …` | we post one public message per link, once the clock is synced, so the phone's chat shows text from the board |
 | `clock: adopted the peer's time, offset … ms` | the peer stamped a frame, so our frames are now stamped in the peer's window instead of with our uptime (research/03 §7 point 9 drops anything more than ±120 s off) |
 | `frame: ignored …` / `unusable: …` | the node dropped something; `unusable` also covers a rebuilt frame that does not fit this binary's two 576-byte buffers |
 | `relay: no central/peripheral link …` | the mesh wanted a forward and there is no second link (always true with one phone) |
@@ -391,7 +392,7 @@ the board through the CH340 bridge and its tick line appeared on UART0 at 115200
 P1 and P2 passed on the same board the same day (§2, §3).
 
 `p5`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
-reports **600,928 / 4,128,768 bytes (14.55 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
+reports **602,720 / 4,128,768 bytes (14.60 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
 the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition. DRAM is the
 tight resource on this chip, not flash: `dram_seg` is 128 KB and holds `.data`, `.bss` **and**
 the main stack, and the node's static tables (22,936 bytes) plus the larger `#[esp_hal::main]`

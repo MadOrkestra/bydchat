@@ -48,7 +48,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
 | `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
-| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **sandbox-only so far**: 106 `P5 ` log sites, a 600,928-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
+| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **sandbox-only so far**: 106 `P5 ` log sites, a 602,720-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
@@ -94,7 +94,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
   --locked -- -D warnings` is clean for the whole workspace. `cargo
   +stable test` is green for all five host crates: `cyd-board` 38, `bitchat-proto` 80
   (`--features selftest` adds the on-target case, 81), `bitchat-mesh` 45, `bitchat-noise`
-  17, `bitchat-node` 20 (11 unit + 9 loopback) — 200 cases in total.
+  17, `bitchat-node` 22 (11 unit + 11 loopback) — 202 cases in total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -199,7 +199,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    peripheral, write when we are the central), one frame per write/notification into
    `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the
    10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
-   builds, `fmt`/`clippy -D warnings` are clean, the image is 600,928 of 4,128,768 bytes and
+   builds, `fmt`/`clippy -D warnings` are clean, the image is 602,720 of 4,128,768 bytes and
    **nothing has run on hardware**. To flash it:
    `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`, then look for
    `P5 announce: sending our signed announce`, `P5 rx: … (peripheral link)`,

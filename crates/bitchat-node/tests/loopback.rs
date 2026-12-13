@@ -581,3 +581,79 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     );
     assert_eq!(bob.stats().encrypted, 0, "and nothing was decrypted");
 }
+
+/// A public message we originate is raw UTF-8 text, signed, and the peer reads it back.
+///
+/// This is P6's acceptance criterion in miniature: the board's text has to arrive in the
+/// phone's public chat. Two things are checked that the wire format alone does not settle —
+/// the payload is the text itself (`docs/research/03` §4: no inner type byte, no TLV, the
+/// nickname comes from the announce) and the signature makes the author the sender, so a
+/// verifier can table it.
+#[test]
+fn a_public_message_is_raw_text_and_arrives_signed() {
+    let mut board = node(0x11, "cyd");
+    let mut phone = node(0x22, "phone");
+
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let mut wire = [0u8; 512];
+    let body = b"hello from bitchat-cyd";
+    let len = board
+        .send_public(body, 1_766_000_000_000, 7, &mut preimage, &mut wire)
+        .expect("build");
+    let public = frame::decode(&wire[..len]).expect("decode");
+    assert_eq!(public.kind, bitchat_mesh::node::TYPE_MESSAGE);
+    assert_eq!(public.payload, body);
+    assert_eq!(public.sender, &board.peer_id());
+    assert!(public.signature.is_some(), "a public message is signed");
+
+    // The phone knows the author from the announce first, exactly as a real peer does.
+    let mut announce_preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let mut announce = [0u8; 256];
+    let n = board
+        .announce(1_766_000_000_000, &mut announce_preimage, &mut announce)
+        .expect("announce");
+    let mut out = [0u8; 576];
+    let (event, _) = deliver(&mut phone, &announce[..n], 0x33, &mut out);
+    assert!(matches!(event, Event::Peer { new: true, .. }));
+
+    let (event, text) = deliver(&mut phone, &wire[..len], 0x33, &mut out);
+    match event {
+        Event::Public {
+            from,
+            timestamp,
+            len,
+        } => {
+            assert_eq!(from, board.peer_id());
+            assert_eq!(timestamp, 1_766_000_000_000);
+            assert_eq!(&text[..len], body);
+        }
+        other => panic!("expected a public message, got {other:?}"),
+    }
+}
+
+/// A public message written by somebody the node has never heard of is delivered (it is a
+/// broadcast, not a session message) but its signature cannot be checked, so it is counted as
+/// unverifiable rather than believed.
+#[test]
+fn a_public_message_from_an_unknown_author_is_delivered_but_counted() {
+    let mut board = node(0x11, "cyd");
+    let mut phone = node(0x22, "phone");
+    let before = phone.stats();
+
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let mut wire = [0u8; 512];
+    let len = board
+        .send_public(
+            b"nobody has met me",
+            1_766_000_000_001,
+            7,
+            &mut preimage,
+            &mut wire,
+        )
+        .expect("build");
+    let mut out = [0u8; 576];
+    let (event, text) = deliver(&mut phone, &wire[..len], 0x44, &mut out);
+    assert!(matches!(event, Event::Public { .. }));
+    assert_eq!(&text, b"nobody has met me");
+    assert_eq!(phone.stats().unverifiable, before.unverifiable + 1);
+}

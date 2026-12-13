@@ -803,20 +803,14 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // `bitchat-node` moves a delivered payload into `out`, whether the frame arrived
             // whole or was reassembled from fragments, so the text is `out[..len]` and this
             // handler never has to decode the frame it came in.
+            //
+            // The payload is the text itself: a public message (0x02) carries raw UTF-8, not an
+            // inner type byte, and the author's nickname comes from their announce
+            // (research/03 §4 [S35]). Parsing it as a private message — which this handler did
+            // before the node delivered payloads here — would report every public message from
+            // the phone as malformed.
             let mut text = [0u8; TEXT_LOG];
-            let n = match private_message::PrivateMessage::parse(&out[..len]) {
-                Ok(message) => sanitise(message.content, &mut text),
-                Err(e) => {
-                    p5!(
-                        "public: from={:02x?} ts={} len={} payload is not a private message ({:?})",
-                        from,
-                        timestamp,
-                        len,
-                        e
-                    );
-                    return Action::Nothing;
-                }
-            };
+            let n = sanitise(&out[..len], &mut text);
             p5!(
                 "public: from={:02x?} ts={} len={} text=\"{}\"",
                 from,
@@ -1448,6 +1442,8 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         let mut announce_pending = announce_len > 0;
         let mut announce_waiting_logged = false;
         let mut since_ms: u32 = 0;
+        // The hello is sent once per link, when the clock is known (see `HELLO`).
+        let mut hello_sent = false;
 
         let mut mtu_seen = conn.raw().att_mtu();
 
@@ -1518,6 +1514,31 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                     since_ms += POLL_PERIOD.as_millis() as u32;
                     if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
                         since_ms = 0;
+                        // Once, and only after the peer has stamped a frame for the clock: one
+                        // message is the evidence that the phone's public chat accepts our
+                        // text, and a stamp outside its ±120 s window would hide that.
+                        if !hello_sent && CLOCK.with(|clock| clock.synced()) {
+                            hello_sent = true;
+                            match public_hello(&mut out) {
+                                Some(len) if len <= write_limit(mtu) => {
+                                    p5!(
+                                        "public: sending \"{}\" to {:?} ({} bytes, att_mtu={})",
+                                        ascii(HELLO),
+                                        peer,
+                                        len,
+                                        mtu
+                                    );
+                                    send_peripheral(&server, stack, mtu, &out[..len]).await;
+                                }
+                                Some(len) => p5!(
+                                    "public: {} bytes does not fit one write ({} at att_mtu={}) — dropped",
+                                    len,
+                                    write_limit(mtu),
+                                    mtu
+                                ),
+                                None => hello_sent = false,
+                            }
+                        }
                         match announce_frame(&mut announce) {
                             Some(len) => {
                                 announce_len = len;
@@ -1942,6 +1963,8 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
     let mut out = [0u8; OUT_BUF];
     // Reused for the announce cadence (see `ANNOUNCE_PERIOD`), so a refresh costs no new future.
     let mut since_ms: u32 = 0;
+    // The hello is sent once per link, when the clock is known (see `HELLO`).
+    let mut hello_sent = false;
 
     // The client's `task()` is what routes GATT PDUs, notifications included, so it has to be
     // polled alongside the frame loop. `join` needs both to finish: `task()` returns when the
@@ -2040,6 +2063,28 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     since_ms += POLL_PERIOD.as_millis() as u32;
                     if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
                         since_ms = 0;
+                        if !hello_sent && CLOCK.with(|clock| clock.synced()) {
+                            hello_sent = true;
+                            match public_hello(&mut out) {
+                                Some(len) if len <= write_limit(mtu) => {
+                                    p5!(
+                                        "public: sending \"{}\" to {:?} ({} bytes, att_mtu={})",
+                                        ascii(HELLO),
+                                        peer,
+                                        len,
+                                        mtu
+                                    );
+                                    send_central(&client, handle, mtu, &out[..len]).await;
+                                }
+                                Some(len) => p5!(
+                                    "public: {} bytes does not fit one write ({} at att_mtu={}) — dropped",
+                                    len,
+                                    write_limit(mtu),
+                                    mtu
+                                ),
+                                None => hello_sent = false,
+                            }
+                        }
                         match announce_frame(&mut announce) {
                             Some(len) => {
                                 p5!(
@@ -2119,6 +2164,35 @@ fn announce_frame(out: &mut [u8]) -> Option<usize> {
         }
         None => {
             p5!("announce: the node is not initialised");
+            None
+        }
+    }
+}
+
+/// What we post once the clock is synced, so the phone's public chat shows a message from the
+/// board rather than only a peer in a list. Kept short: it also fits the first ATT write without
+/// fragmentation at any negotiated MTU above 40.
+const HELLO: &[u8] = b"hello from bitchat-cyd (P5)";
+
+/// Build our public hello into `out`, returning its length.
+///
+/// The payload is raw text and the frame is signed with the identity's Ed25519 key
+/// (research/03 §4 [S35], §7 point 6), which is what makes the phone attribute the message to
+/// the peer it already tabled from our announce. `preimage` is the same 2 KB scratch the
+/// announce uses and is only touched here.
+fn public_hello(out: &mut [u8]) -> Option<usize> {
+    let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
+    // TTL 7 is the mesh's default (research/03 §4: announcements and messages start at 7 and a
+    // relay decrements it); a direct neighbour is one hop, so the value only matters if a third
+    // peer ever repeats it.
+    match node(|n| n.send_public(HELLO, wall_ms(), 7, &mut preimage, out)) {
+        Some(Ok(len)) => Some(len),
+        Some(Err(e)) => {
+            p5!("public: build failed: {:?}", e);
+            None
+        }
+        None => {
+            p5!("public: the node is not initialised");
             None
         }
     }

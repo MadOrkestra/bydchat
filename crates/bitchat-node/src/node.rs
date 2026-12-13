@@ -253,6 +253,36 @@ impl Node {
         frame::encode(&frame, out).map_err(|_| Error::BufferTooSmall)
     }
 
+    /// Our own public message, signed. `out` receives the frame.
+    ///
+    /// The payload is **raw UTF-8 text**, not an inner payload: `docs/research/03` §4 records
+    /// that a public message (`0x02`) carries the text itself and that the author's nickname
+    /// comes from the announce, not from the frame [S35]. Upstream signs these as well as
+    /// announces (§7 point 6), so there is no unsigned variant to fall back to.
+    ///
+    /// `preimage` must be [`MAX_PREIMAGE_LEN`] and is only touched while signing, for the same
+    /// reason as [`Node::announce`]: it is the one large scratch this crate needs.
+    pub fn send_public(
+        &mut self,
+        body: &[u8],
+        timestamp: u64,
+        ttl: u8,
+        preimage: &mut [u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let id = self.peer_id();
+        mesh::build_message(
+            &self.identity.signing,
+            &id,
+            timestamp,
+            ttl,
+            body,
+            preimage,
+            out,
+        )
+        .map_err(|_| Error::BufferTooSmall)
+    }
+
     /// Handle one received frame.
     ///
     /// `buf[..received]` is the frame as it arrived; `buf[received..]` is spare capacity the
