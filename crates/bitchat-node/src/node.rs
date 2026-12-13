@@ -175,6 +175,24 @@ impl Node {
             .find(|session| &session.peer_id() == peer)
     }
 
+    /// Drop the session with `peer`, if any. Used when a ciphertext from that peer will not
+    /// open: after a link drop the peer may have re-handshaken into a *new* session (an
+    /// initiator establishes by writing message 3, which can be lost to us), so our retained
+    /// session is stale and every frame in both directions fails to decrypt. Dropping it makes
+    /// the next frame a `NoSession`, which is what the caller's re-handshake trigger keys on —
+    /// the same recovery the stock app performs ("Failed to decrypt … clearing session and
+    /// re-initiating handshake", `BLENoisePacketHandler.handleEncrypted`).
+    pub fn drop_session(&mut self, peer: &[u8; PEER_ID_LEN]) -> bool {
+        let mut dropped = false;
+        for slot in self.sessions.iter_mut() {
+            if slot.as_ref().is_some_and(|s| &s.peer_id() == peer) {
+                *slot = None;
+                dropped = true;
+            }
+        }
+        dropped
+    }
+
     /// Our own announce, signed. `out` receives the frame.
     ///
     /// The two scratch buffers are explicit because both are large: `preimage` must be
@@ -295,7 +313,9 @@ impl Node {
             .find(|session| &session.peer_id() == peer)
             .ok_or(Error::NoSession)?;
 
-        let mut ciphertext = [0u8; MAX_INNER + 16];
+        // + 20, not + 16: the bitchat transport prefixes a 4-byte nonce to the
+        // 16-byte-tag ciphertext (NoiseSecurityConstants.transportCiphertextOverhead).
+        let mut ciphertext = [0u8; MAX_INNER + bitchat_noise::BITCHAT_TRANSPORT_OVERHEAD];
         let len = session.seal(&plaintext[..body.len() + 1], &[], &mut ciphertext)?;
 
         let id = self.peer_id();
@@ -802,7 +822,11 @@ impl Node {
             Some(remote) => remote,
             None => return false,
         };
-        match handshake.into_transport() {
+        // bitchat's transport framing: every 0x11 payload is
+        // [4-byte BE nonce][ciphertext][tag], which the app's NoiseCipherState
+        // produces with useExtractedNonce=true (upstream NoiseSession.swift:127).
+        // The spec framing would decrypt nothing the app sends.
+        match handshake.into_transport_bitchat() {
             Ok(transport) => self.store(Session::new(remote, transport)),
             Err(_) => false,
         }

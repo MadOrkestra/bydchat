@@ -47,10 +47,22 @@ fn ignored_reason(event: &Event) -> Option<bitchat_mesh::node::Ignored> {
 /// instead would make every reassembly fail (see
 /// [`a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused`]).
 fn deliver(node: &mut Node, frame: &[u8], ephemeral: u8, out: &mut [u8]) -> (Event, Vec<u8>) {
+    deliver_at(node, frame, 0, ephemeral, out)
+}
+
+/// [`deliver`] with an explicit clock, which is what `p5` passes: `wall_ms()` once the peer's
+/// time has been adopted (`docs/bringup-log.md` §6t).
+fn deliver_at(
+    node: &mut Node,
+    frame: &[u8],
+    now_ms: u64,
+    ephemeral: u8,
+    out: &mut [u8],
+) -> (Event, Vec<u8>) {
     let mut buf = [0u8; 576];
     buf[..frame.len()].copy_from_slice(frame);
     let received = frame.len();
-    let event = node.on_frame(&mut buf, received, 0, [ephemeral; 32], out);
+    let event = node.on_frame(&mut buf, received, now_ms, [ephemeral; 32], out);
     let len = match event {
         Event::Handshake { len, .. } => len,
         Event::Private { len, .. } => len,
@@ -176,6 +188,121 @@ fn two_nodes_complete_xx_and_exchange_private_messages() {
     assert_eq!(&body, b"hi alice");
 }
 
+/// The stock app's acceptance gates, played against our node's actual output frames
+/// (2026-12-13, `docs/bringup-log.md` §6t): the reply must be addressed to the app, and its
+/// timestamp must sit inside the app's ±120 s freshness window — which is exactly what
+/// boot-uptime stamps failed — and a `0x11` on the wire must be
+/// `[4-byte BE nonce][ciphertext][tag]`.
+#[test]
+fn a_stock_apps_gates_accept_our_handshake_reply_and_dm_wire_shape() {
+    let mut board = node(0x33, "cyd2");
+    let mut app = node(0x44, "iphone");
+    let board_id = board.peer_id();
+    let app_id = app.peer_id();
+
+    // The phone's clock, as the flash logs show it (2026-12-13); the board has synced to it,
+    // so p5's `wall_ms()` reads this.
+    const APP_NOW: u64 = 1_797_185_024_842;
+    const MAX_SKEW_MS: u64 = 120_000;
+
+    // The app has a queued DM, so it initiates XX: message 1.
+    let mut frame = [0u8; 256];
+    let mut out = [0u8; 256];
+    let n = app
+        .begin_handshake(&board_id, [0xC3; 32], APP_NOW, &mut frame)
+        .expect("message 1");
+
+    // The board answers with the synced clock, as p5 does since §6t.
+    let (event, reply) = deliver_at(&mut board, &frame[..n], APP_NOW, 0xD4, &mut out);
+    assert!(matches!(
+        event,
+        Event::Handshake {
+            established: false,
+            ..
+        }
+    ));
+
+    // App gate 1: the reply is a 0x10 frame, from the board, addressed to the app.
+    let reply_frame = frame::decode(&reply).expect("reply decodes as a frame");
+    assert_eq!(reply_frame.kind, 0x10);
+    assert_eq!(reply_frame.sender, &board_id[..]);
+    assert_eq!(reply_frame.recipient, Some(&app_id[..]));
+
+    // App gate 2 (`BLEIngressLinkRegistry.validatePayload`): |stamp − now| ≤ 120 s.
+    let skew = reply_frame.timestamp.abs_diff(APP_NOW);
+    assert!(
+        skew <= MAX_SKEW_MS,
+        "reply stamp is {skew} ms off the app clock"
+    );
+    // The regression that cost fourteen flashes: stamped with boot uptime (~80 s after boot)
+    // instead of the synced clock, the same reply is ~56 years off and is dropped silently.
+    assert!(80_000u64.abs_diff(APP_NOW) > MAX_SKEW_MS);
+
+    // App gate 3: the payload is the 96-byte XX message 2 (e + encrypted static + empty token).
+    assert_eq!(reply_frame.payload.len(), 96);
+
+    // Finish XX both ways.
+    let (event, msg3) = deliver_at(&mut app, &reply, APP_NOW, 0xC3, &mut out);
+    assert!(matches!(
+        event,
+        Event::Handshake {
+            established: true,
+            ..
+        }
+    ));
+    let (event, _) = deliver_at(&mut board, &msg3, APP_NOW, 0xD4, &mut out);
+    assert!(matches!(
+        event,
+        Event::Handshake {
+            established: true,
+            ..
+        }
+    ));
+    assert_eq!(board.session_count(), 1);
+    assert_eq!(app.session_count(), 1);
+
+    // The board sends a DM: on the wire the 0x11 payload is [4-byte BE nonce][ct][tag]
+    // (`useExtractedNonce`, upstream `NoiseProtocol.swift` at `669d5ea1` and tag `v2.2.1`).
+    let mut dm = [0u8; 512];
+    let n = board
+        .send_private(
+            &app_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            b"hi phone",
+            7,
+            APP_NOW,
+            &mut dm,
+        )
+        .expect("sealed");
+    let dm_frame = frame::decode(&dm[..n]).expect("dm decodes");
+    assert_eq!(dm_frame.kind, 0x11);
+    assert_eq!(dm_frame.recipient, Some(&app_id[..]));
+    assert_eq!(dm_frame.timestamp, APP_NOW);
+    let payload = dm_frame.payload;
+    assert_eq!(
+        &payload[..4],
+        &0u32.to_be_bytes(),
+        "the wire nonce, big endian"
+    );
+    assert_eq!(
+        payload.len(),
+        1 + 8 + 20,
+        "inner type + body + nonce/tag overhead"
+    );
+
+    // The app opens it with its session and gets the text.
+    let (event, body) = deliver_at(&mut app, &dm[..n], APP_NOW, 0xC3, &mut out);
+    match event {
+        Event::Private { from, kind, len } => {
+            assert_eq!(from, board_id);
+            assert_eq!(kind, inner::TYPE_PRIVATE_MESSAGE);
+            assert_eq!(len, 8);
+        }
+        other => panic!("expected a private message, got {other:?}"),
+    }
+    assert_eq!(&body, b"hi phone");
+}
+
 /// A tampered ciphertext is refused, and the receive nonce does **not** advance.
 ///
 /// That pair of facts is the whole AEAD discipline: a forged frame cannot push the counter
@@ -245,6 +372,44 @@ fn a_tampered_ciphertext_is_refused_and_leaves_the_nonce_alone() {
         "after a re-handshake the session works again, got {event:?}"
     );
     assert_eq!(&body, b"second try");
+}
+
+/// Dropping a stale session makes the next ciphertext a clean `NoSession` — the trigger the
+/// transport uses to re-handshake after a link drop left the two sides on different sessions
+/// (§6y: the app re-initiates on reconnect and establishes by *writing* message 3, which can be
+/// lost, so its pending messages arrive under new keys and fail against our old session).
+#[test]
+fn dropping_a_stale_session_turns_decrypt_failures_into_a_clean_no_session() {
+    let mut alice = node(0x51, "alice");
+    let mut bob = node(0x52, "bob");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+    assert_eq!(alice.session_count(), 1);
+
+    // Alice drops bob's session (the stale-session recovery), then a frame bob seals with his
+    // own session is a clean NoSession for her — which is what the transport's re-handshake
+    // trigger keys on.
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    assert!(alice.drop_session(&bob_id));
+    assert_eq!(alice.session_count(), 0);
+    assert!(!alice.drop_session(&bob_id), "second drop is a no-op");
+
+    let n = bob
+        .send_private(
+            &alice.peer_id(),
+            inner::TYPE_PRIVATE_MESSAGE,
+            b"still there?",
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .expect("bob still has his session");
+    let (event, _) = deliver(&mut alice, &frame[..n], 0x62, &mut out);
+    assert!(
+        matches!(ignored_reason(&event), Some(Ignored::NoSession)),
+        "after drop_session the frame is NoSession, got {event:?}"
+    );
 }
 
 #[test]

@@ -62,17 +62,28 @@ impl Clock {
     /// Take one sample: a frame arrived that the sending peer stamped `peer_ms`, and it
     /// arrived `boot_ms` after we started.
     ///
-    /// Returns `true` when the offset changed (first sample, or a difference above
+    /// Returns `true` when the offset changed (first sample, or a forward difference above
     /// [`RESYNC_MS`]), which is what a caller wants to log. Samples that agree with the
     /// running offset are absorbed silently, so the offset does not wobble with the link
-    /// delay.
+    /// delay. A sample that would move the offset **backward** beyond jitter is ignored:
+    /// a peer re-sends stored packets (sync responses, queued messages) with their
+    /// *original* stamps (`GossipSyncManager._handleRequestSync` re-sends the stored packet
+    /// with only `ttl`/`isRSR` changed), and believing such a sample would stamp our frames in
+    /// the past — which is exactly how a reply ends up sorting *above* the message it answers
+    /// in the peer's UI (`docs/bringup-log.md` §6x). A real clock never runs backward, so a
+    /// backward jump is always a stale frame, never a clock correction.
     pub fn observe(&mut self, peer_ms: u64, boot_ms: u64) -> bool {
         let candidate = saturating_i64(peer_ms).saturating_sub(saturating_i64(boot_ms));
         match self.offset {
-            Some(current) if candidate.saturating_sub(current).abs() < RESYNC_MS => false,
             Some(current) => {
-                self.offset = Some(candidate);
-                current != candidate
+                let diff = candidate.saturating_sub(current);
+                if diff.abs() < RESYNC_MS || diff < 0 {
+                    // Jitter, or a stale re-sent frame: keep the running offset.
+                    false
+                } else {
+                    self.offset = Some(candidate);
+                    true
+                }
             }
             None => {
                 self.offset = Some(candidate);
@@ -150,6 +161,23 @@ mod tests {
         // A second announce 4 s later, with 1.5 s of link delay on it: absorbed.
         assert!(!clock.observe(PEER_NOW + 4_000 + 1_500, 8_000 + 1_500));
         assert_eq!(clock.offset_ms(), offset);
+    }
+
+    #[test]
+    fn a_stale_resent_frame_never_drags_the_offset_backward() {
+        let mut clock = Clock::new();
+        clock.observe(PEER_NOW, 4_000);
+        let offset = clock.offset_ms();
+        // The peer re-sends a stored packet (sync response, queued DM) stamped 40 s ago;
+        // observing it now would move the offset back 40 s. It must not.
+        assert!(!clock.observe(PEER_NOW - 40_000, 44_000));
+        assert_eq!(clock.offset_ms(), offset);
+        // 40 s of uptime have passed since the first sample, so we stamp 40 s after it —
+        // not 40 s before it, which is what the stale frame would have caused.
+        assert_eq!(clock.now_ms(44_000), PEER_NOW + 40_000);
+        // A forward jump (peer restarted, clock ahead) is still adopted.
+        assert!(clock.observe(PEER_NOW + 3_600_000, 45_000));
+        assert_eq!(clock.now_ms(45_000), PEER_NOW + 3_600_000);
     }
 
     #[test]

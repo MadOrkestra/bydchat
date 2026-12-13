@@ -5,11 +5,15 @@
 //! Keeping the two apart is deliberate: the handshake is stateful and short-lived, the
 //! session is stateless apart from its two nonce counters and lives as long as the link.
 //!
-//! Associated data: bitchat's `NoiseEncryptionService` calls `encrypt`/`decrypt` with no
-//! additional data, and the reference implementation's vectors reproduce with empty AD. The
-//! API takes it as a parameter anyway, because binding the peer ID here is the obvious
-//! hardening step **if** a real peer ever sends non-empty AD — that is UNVERIFIED against a
-//! stock client and is recorded as such in `docs/STATUS.md`.
+//! Wire format: bitchat's stock app builds its post-handshake ciphers with
+//! `useExtractedNonce: true` (upstream `NoiseSession.completeHandshake` →
+//! `getTransportCiphers(useExtractedNonce: true)`, `bitchat/Noise/NoiseSession.swift:127`
+//! at pinned commit `669d5ea1`, also in released tag `v2.2.1`), so every `0x11` payload is
+//! `[4-byte big-endian nonce][ciphertext][16-byte tag]` — 20 bytes of overhead — and the
+//! receiver reads the nonce from the payload behind a 1024-message replay window. The
+//! associated data is empty: `NoiseSession.encrypt`/`decrypt` never pass any (verified
+//! against the same source). The API still takes `ad` as a parameter so a future peer
+//! that binds session metadata here can be accommodated without an API break.
 
 use bitchat_noise::Transport;
 use bitchat_proto::peer_id::PEER_ID_LEN;
@@ -71,9 +75,10 @@ impl Session {
         self.peer
     }
 
-    /// Encrypt `plaintext` for the peer. `out` receives `ciphertext || tag`.
+    /// Encrypt `plaintext` for the peer. `out` receives `[nonce BE][ciphertext || tag]`
+    /// (the bitchat transport format), `len` bytes of it.
     pub fn seal(&mut self, plaintext: &[u8], ad: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        if out.len() < Transport::ciphertext_len(plaintext.len()) {
+        if out.len() < self.transport.ciphertext_len(plaintext.len()) {
             return Err(Error::BufferTooSmall);
         }
         Ok(self.transport.encrypt(plaintext, ad, out)?)
