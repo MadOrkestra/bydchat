@@ -854,11 +854,14 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             if sessions == 0 && (new || due) {
                 let mut ephemeral = [0u8; 32];
                 Rng::new().read(&mut ephemeral);
-                match node(|n| n.begin_handshake(&peer, ephemeral, out)) {
+                // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
+                // ±120 s of its own clock (research/03 §7 point 9), which is why the previous
+                // run's well-formed XX message 1 went unanswered.
+                match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
                     Some(Ok(len)) => {
                         HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
                         p5!(
-                            "noise: starting XX with {:02x?} ({} bytes of message 1)",
+                            "noise: starting XX with {:02x?} ({} byte frame, XX message 1)",
                             peer,
                             len
                         );
@@ -895,7 +898,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // hex for the same reason — a type we do not implement is recognisable by its
             // first bytes (research/03 §4's table), and it is bounded so one peer cannot bury
             // the log.
-            let head = frame::decode(frame).ok().map(|decoded| {
+            let head = frame::decode(&frame[..received]).ok().map(|decoded| {
                 let n = core::cmp::min(decoded.payload.len(), IGNORED_HEAD);
                 let mut bytes = [0u8; IGNORED_HEAD];
                 bytes[..n].copy_from_slice(&decoded.payload[..n]);
@@ -906,14 +909,14 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                     "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} role={}",
                     kind.unwrap_or(0),
                     reason,
-                    frame.len(),
+                    received,
                     &bytes[..n],
                     role.as_str()
                 ),
                 None => p5!(
                     "frame: ignored kind=? reason={:?} len={} (header did not decode) role={}",
                     reason,
-                    frame.len(),
+                    received,
                     role.as_str()
                 ),
             }

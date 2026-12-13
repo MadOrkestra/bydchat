@@ -203,6 +203,7 @@ impl Node {
         &mut self,
         peer: &[u8; PEER_ID_LEN],
         ephemeral: [u8; 32],
+        now_ms: u64,
         out: &mut [u8],
     ) -> Result<usize, Error> {
         let mut handshake = HandshakeState::new(Role::Initiator, &[], self.identity.noise_static);
@@ -213,7 +214,7 @@ impl Node {
             handshake,
             peer: Some(*peer),
         });
-        self.encode_handshake(peer, &message[..len], out)
+        self.encode_handshake(peer, &message[..len], now_ms, out)
     }
 
     /// Encrypt an inner payload for a peer we have a session with.
@@ -223,6 +224,7 @@ impl Node {
         kind: u8,
         body: &[u8],
         ttl: u8,
+        now_ms: u64,
         out: &mut [u8],
     ) -> Result<usize, Error> {
         if body.len() + 1 > MAX_INNER {
@@ -247,7 +249,7 @@ impl Node {
             version: 1,
             kind: mesh::TYPE_NOISE_ENCRYPTED,
             ttl,
-            timestamp: 0,
+            timestamp: now_ms,
             flags: Flags::HAS_RECIPIENT,
             sender: &id,
             recipient: Some(peer),
@@ -340,7 +342,9 @@ impl Node {
         };
 
         match kind {
-            mesh::TYPE_NOISE_HANDSHAKE => self.on_handshake(&mut buf[..received], ephemeral, out),
+            mesh::TYPE_NOISE_HANDSHAKE => {
+                self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
+            }
             mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
             _ => self.on_mesh_frame(buf, received, now_ms, ephemeral, out),
         }
@@ -462,7 +466,13 @@ impl Node {
     }
 
     /// One XX step.
-    fn on_handshake(&mut self, buf: &mut [u8], ephemeral: [u8; 32], out: &mut [u8]) -> Event {
+    fn on_handshake(
+        &mut self,
+        buf: &mut [u8],
+        ephemeral: [u8; 32],
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Event {
         let frame = match frame::decode(buf) {
             Ok(frame) => frame,
             Err(_) => {
@@ -510,7 +520,7 @@ impl Node {
             };
             // XX ends here for the initiator: message 3 was just written.
             let established = self.adopt(handshake);
-            let written = match self.encode_handshake(&sender, &reply[..len], out) {
+            let written = match self.encode_handshake(&sender, &reply[..len], now_ms, out) {
                 Ok(written) => written,
                 Err(_) => return Event::Unusable,
             };
@@ -550,7 +560,7 @@ impl Node {
             handshake,
             peer: Some(sender),
         });
-        match self.encode_handshake(&sender, &reply[..len], out) {
+        match self.encode_handshake(&sender, &reply[..len], now_ms, out) {
             Ok(written) => Event::Handshake {
                 peer: Some(sender),
                 len: written,
@@ -653,6 +663,7 @@ impl Node {
         &self,
         peer: &[u8; PEER_ID_LEN],
         message: &[u8],
+        now_ms: u64,
         out: &mut [u8],
     ) -> Result<usize, Error> {
         let id = self.peer_id();
@@ -660,7 +671,12 @@ impl Node {
             version: 1,
             kind: mesh::TYPE_NOISE_HANDSHAKE,
             ttl: DEFAULT_TTL,
-            timestamp: 0,
+            // Not 0. A stock peer drops frames whose stamp is more than ±120 s from its own
+            // clock (research/03 §7 point 9), and 0 is 1970: the first `p5` run sent a
+            // well-formed 62-byte XX message 1 and the app never answered it. Every frame the
+            // node originates is stamped with the caller's clock for that reason; the transport
+            // learns the peer's clock from its announces (`bitchat_node::Clock`).
+            timestamp: now_ms,
             flags: Flags::HAS_RECIPIENT,
             sender: &id,
             recipient: Some(peer),

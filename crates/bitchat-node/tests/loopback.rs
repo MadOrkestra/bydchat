@@ -67,7 +67,7 @@ fn handshake(initiator: &mut Node, responder: &mut Node) -> Vec<u8> {
 
     // -> e
     let n = initiator
-        .begin_handshake(&peer, [0xA1; 32], &mut frame)
+        .begin_handshake(&peer, [0xA1; 32], 1_766_000_000_000, &mut frame)
         .expect("message 1");
     let (event, reply) = deliver(responder, &frame[..n], 0xB2, &mut out);
     assert!(
@@ -138,6 +138,7 @@ fn two_nodes_complete_xx_and_exchange_private_messages() {
             inner::TYPE_PRIVATE_MESSAGE,
             b"hello bob",
             7,
+            1_766_000_000_000,
             &mut frame,
         )
         .expect("sealed");
@@ -159,6 +160,7 @@ fn two_nodes_complete_xx_and_exchange_private_messages() {
             inner::TYPE_PRIVATE_MESSAGE,
             b"hi alice",
             7,
+            1_766_000_000_000,
             &mut frame,
         )
         .expect("sealed");
@@ -196,6 +198,7 @@ fn a_tampered_ciphertext_is_refused_and_leaves_the_nonce_alone() {
             inner::TYPE_PRIVATE_MESSAGE,
             b"tamper me",
             7,
+            1_766_000_000_000,
             &mut frame,
         )
         .unwrap();
@@ -226,6 +229,7 @@ fn a_tampered_ciphertext_is_refused_and_leaves_the_nonce_alone() {
             inner::TYPE_PRIVATE_MESSAGE,
             b"second try",
             7,
+            1_766_000_000_000,
             &mut frame,
         )
         .unwrap();
@@ -248,6 +252,7 @@ fn a_private_message_without_a_session_is_refused_not_misread() {
                 inner::TYPE_PRIVATE_MESSAGE,
                 b"nobody home",
                 7,
+                1_766_000_000_000,
                 &mut [0u8; 256]
             )
             .unwrap_err(),
@@ -455,7 +460,14 @@ fn a_fragmented_private_message_is_delivered() {
     let body = [b'x'; 400];
     let mut buf = [0u8; 1024];
     let n = alice
-        .send_private(&bob_id, inner::TYPE_PRIVATE_MESSAGE, &body, 7, &mut buf)
+        .send_private(
+            &bob_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            &body,
+            7,
+            1_766_000_000_000,
+            &mut buf,
+        )
         .expect("sealed");
     let whole = buf[..n].to_vec();
 
@@ -591,6 +603,7 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
             inner::TYPE_PRIVATE_MESSAGE,
             &[b'y'; 500],
             7,
+            1_766_000_000_000,
             &mut buf,
         )
         .expect("sealed");
@@ -728,5 +741,62 @@ fn the_node_fits_the_stack_that_has_to_hold_a_temporary_of_it() {
         size > reassembly,
         "the reassembler's {reassembly} bytes are not the bulk of {size}, which is fine but means \
          the budget above needs re-checking"
+    );
+}
+
+/// Every frame the node originates carries the caller's clock, including the two that used to
+/// carry zero.
+///
+/// This is not cosmetic. `docs/research/03` §7 point 9 records that a stock peer drops frames
+/// stamped more than ±120 s from its own clock, and the third `p5` run paid for it: the board
+/// sent a well-formed 32-byte XX message 1 inside a correct 62-byte frame and the app never
+/// answered, because the frame said 1970. The transport learns the peer's clock from its
+/// announces, so a node that takes `now_ms` everywhere can be placed in that window; one that
+/// hardcodes 0 can never be.
+#[test]
+fn handshake_and_private_frames_carry_the_callers_clock() {
+    const NOW: u64 = 1_766_000_000_123;
+
+    let mut alice = node(0xC1, "alice");
+    let bob_id = node(0xC2, "bob").peer_id();
+    let mut wire = [0u8; 256];
+
+    let n = alice
+        .begin_handshake(&bob_id, [0x11; 32], NOW, &mut wire)
+        .expect("message 1");
+    let frame = frame::decode(&wire[..n]).expect("decode");
+    assert_eq!(frame.kind, bitchat_mesh::node::TYPE_NOISE_HANDSHAKE);
+    assert_eq!(
+        frame.timestamp, NOW,
+        "a handshake stamped 0 is dropped as stale"
+    );
+    assert_eq!(frame.recipient, Some(&bob_id[..]), "a handshake is unicast");
+
+    // The reply path stamps it too, which is the half a peer answers.
+    let mut bob = node(0xC2, "bob");
+    let mut out = [0u8; 256];
+    let (event, reply) = deliver(&mut bob, &wire[..n], 0x22, &mut out);
+    let Event::Handshake { len, .. } = event else {
+        panic!("expected a handshake step, got {event:?}");
+    };
+    let reply_frame = frame::decode(&reply[..len]).expect("decode reply");
+    assert_eq!(
+        reply_frame.timestamp, 0,
+        "deliver() passes now_ms = 0, so this proves the plumb"
+    );
+
+    // Drive the same step with a real clock: the reply must carry it.
+    let mut bob = node(0xC2, "bob");
+    let mut buf = [0u8; 576];
+    buf[..n].copy_from_slice(&wire[..n]);
+    let event = bob.on_frame(&mut buf, n, NOW, [0x22; 32], &mut out);
+    let reply_len = match event {
+        Event::Handshake { len, .. } => len,
+        other => panic!("expected a handshake step, got {other:?}"),
+    };
+    let reply_frame = frame::decode(&out[..reply_len]).expect("decode reply");
+    assert_eq!(
+        reply_frame.timestamp, NOW,
+        "the answer to a handshake is stamped too"
     );
 }

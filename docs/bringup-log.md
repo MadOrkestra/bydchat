@@ -291,6 +291,28 @@ now reaches the log), a 16-byte payload head on every dropped frame, and a Noise
 side opens with a peer it has just met (retried every 15 s while no session exists) — because the
 phone never initiates one, and without a session no private message can be decrypted.
 
+## 6e. Third P5 run — the public chat works, and the handshake does not (2026-12-13)
+
+Owner-flashed `p5` with the reason-carrying `ignored` line, then sent a private message from the
+app. Console: `logs/flash-p5-20261213T160520Z.log`. Two firsts and one hard failure:
+
+| Fact | Evidence |
+|---|---|
+| **The public message appears in the app** | owner-confirmed on the phone; the board's side is `public: sending "hello from bitchat-cyd (P5)" … (113 bytes)` |
+| The CCCD fix was right | `wrote the CCCD (2 bytes) subscribed=yes`, followed immediately by a second `announce: sending our signed announce` |
+| The dropped frames are now identified | `kind=0x21 reason=UnknownType(33)` = authenticated peer state, which this port does not implement; `kind=0x20` = fragments, with `FragmentPending` and `FragmentRejected` |
+| **Our XX message 1 was ignored by the app** | `noise: starting XX with [e0, ab, …] (62 bytes of message 1)`, then no answer, `sessions=0` for the whole run — and `62 = 14 header + 8 sender + 8 recipient + 32-byte XX e`, so the frame's shape was right |
+| The cause: the frame said 1970 | `encode_handshake` set `timestamp: 0`; research/03 §7 point 9 has a stock peer drop stamps more than ±120 s from its own clock, and an announce stamped with the learnt clock is exactly what the app *did* accept |
+| The phone drops us after ~40 s | `link down: role=peripheral … reason=Connection Timeout`, after which the scan side finds a matching advertiser and runs the central role (`links=2`, the untestable case, appearing by accident rather than by design) |
+
+Fix: `begin_handshake`, its reply path, `send_private` and `encode_handshake` all take `now_ms`
+and stamp the frame with it; `p5` passes `wall_ms()` (the learnt peer clock). A host test
+(`handshake_and_private_frames_carry_the_callers_clock`) fails if any of them goes back to 0.
+
+Also fixed in the same commit: the `frame: ignored … head=…` line decoded the *whole 576-byte
+receive buffer* instead of `buf[..received]`, so the payload head it printed was stale garbage
+and the length was always 576. The reason and type byte were correct; only the hex was not.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

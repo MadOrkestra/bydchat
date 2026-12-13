@@ -395,7 +395,7 @@ the board through the CH340 bridge and its tick line appeared on UART0 at 115200
 P1 and P2 passed on the same board the same day (§2, §3).
 
 `p5`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
-reports **592,432 / 4,128,768 bytes (14.35 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
+reports **592,656 / 4,128,768 bytes (14.35 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
 the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition. DRAM is the
 tight resource on this chip, not flash: `dram_seg` is 128 KB and holds `.data`, `.bss` **and**
 the main stack, and the node's static tables (22,936 bytes) plus the larger `#[esp_hal::main]`

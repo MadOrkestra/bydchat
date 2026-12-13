@@ -492,7 +492,11 @@ passes a compiled-in constant until `crates/cyd-board/src/store.rs` is given an 
 `impl` (`docs/STATUS.md` §4 decision 2).
 
 Point 9 has a consequence this port had to answer as of 2026-12-13: the frame timestamp is a
-correctness requirement, and the board has no RTC. `bitchat_node::Clock` learns `peer_ms −
+correctness requirement, and the board has no RTC. It also applies to **every** frame the node
+originates, not just announces and messages: `bitchat-node` used to stamp `noiseHandshake` and
+`noiseEncrypted` frames with `0`, and a stock app silently discarded a well-formed XX message 1
+that said 1970 (`docs/bringup-log.md` §6e). All four builders now take the caller's clock, and
+`handshake_and_private_frames_carry_the_callers_clock` pins it. `bitchat_node::Clock` learns `peer_ms −
 boot_ms` from the stamps on received frames (one announce is enough) and shifts ours into the
 peer's ±120 s window; unsynced it reports so instead of pretending. The argument and its tests are
 in `crates/bitchat-node/src/clock.rs`.
