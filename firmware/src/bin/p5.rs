@@ -178,9 +178,16 @@ const STATUS_PERIOD: Duration = Duration::from_secs(10);
 /// here for the same rule), so a single announce means we fade out of the phone's list. And
 /// the announce built at link-up may carry our uptime as its timestamp, because no peer has
 /// stamped a frame yet for `bitchat_node::Clock` to learn from — the first repeat is the one
-/// the phone can place in its ±120 s window. 10 s sits inside the 15–30 s band and keeps one
-/// line per 10 s in the log, next to the status line.
-const ANNOUNCE_PERIOD: Duration = Duration::from_secs(10);
+/// the phone can place in its ±120 s window.
+///
+/// 20 s, at the slow end of that band, for a reason the tenth flash made expensive: every
+/// announce we publish can make a stock app *mint a new handshake initiation* for us
+/// (`BLEService+AnnounceAndRebind` initiates when it has no session and our announce advertises
+/// the capability bits, which ours does), and the app's handshake rate limiter is 10/min per
+/// peer and 30/min globally, shared between what it receives and what it initiates. At 10 s we
+/// were spending that budget on ourselves: `answers message 1, ignores everything after` is
+/// what exhaustion looks like from the wire (`docs/bringup-log.md` §6p).
+const ANNOUNCE_PERIOD: Duration = Duration::from_secs(20);
 /// Poll period: how often a role task re-reads the ATT MTU, retries a deferred announce and
 /// drains the relay slot. Also `p3`'s value.
 const POLL_PERIOD: Duration = Duration::from_millis(200);
@@ -890,6 +897,18 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                         return Action::Nothing;
                     }
                 }
+            } else if kind == inner::TYPE_AUTHENTICATED_PEER_STATE {
+                // The one frame a stock app sends the instant a session establishes, always and
+                // before anything else: `finalizeNoisePeerAuthentication` emits inner type 0x21
+                // and then drains its queued messages. So this line *is* the verdict on the
+                // handshake, and it is worth its own wording — "no pm yet" and "the session
+                // never came up" are very different reports (`docs/bringup-log.md` §6p).
+                p5!(
+                    "SESSION UP: {:02x?} authenticated us (inner 0x21, {} bytes) — the handshake completed on BOTH sides",
+                    from,
+                    len
+                );
+                return Action::Nothing;
             } else {
                 p5!(
                     "pm: from={:02x?} kind=0x{:02x} len={} (not a text message, body not decoded)",

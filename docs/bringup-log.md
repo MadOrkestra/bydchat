@@ -588,9 +588,13 @@ noise: handshake role=peripheral step=1 in_len=32 reply_len=256 established=no s
 | `chunk: 205` on a frame whose payload is 86 | The chunk comes from the *inflated* frame: `[00 da]` says 218, minus the 13-byte header leaves 205. 205 + 51 = 256, i.e. the app's XX message 1 is a **256-byte frame**, padded, then fragmented |
 | **0 of 4** of our XX message 1s answered (`starting XX` 4, `step=2|3` 0) | Padded frames are the problem, not the fix. In every earlier unpadded run the app answered our message 1 — twice as `step=2 established=yes` (§6i, §6j) — and with padding it answered none |
 
-So the app writes padded frames but does not accept them: its receiver does not strip a PKCS#7
-tail the way its sender writes one, and a padded frame is the only shape it has ever ignored
-outright. `encode_handshake` is back to a bare frame and a test pins 62 bytes, not 256.
+**Correction (§6p):** that last reading was wrong. A padded handshake frame is 256 bytes and
+this link's write limit is 248, so those four message 1s were never delivered — the app did not
+ignore them, it never saw them. Its parser accepts a padded frame *and* strips the tail
+leniently (`BinaryProtocol.decode` tries exact consumption first, then `MessagePadding.unpaddedCount`),
+which is byte-identical to `crates/bitchat-proto/src/padding.rs`. Padding is therefore legal but
+must be **fragmented** when it exceeds the write limit; bare frames are equally acceptable and
+that is what `encode_handshake` does again.
 
 What remains, unchanged from §6i: the app answers our message 1 (unpadded) and then discards
 our message 2, and it ignores our message 2 when it is the one that sent message 1. Both
@@ -600,6 +604,51 @@ our own two nodes complete XX on the host, so the open question is what the app 
 the bytes: identity binding, session ownership, its queue of undelivered messages for this peer,
 or a handshake policy that hangs the link up when it expires. That is being researched against
 the Swift source rather than guessed at further.
+
+## 6p. Reading the app's handshake code instead of guessing (2026-12-13)
+
+Upstream Swift was read at `669d5ea1` (local checkout under `.research/`, not part of the repo).
+What it says about a received `noiseHandshake`, in the order the app applies it:
+
+| Gate | Rule | Silent? |
+|---|---|---|
+| decode | the frame must consume the buffer exactly, **or** end in a PKCS#7 tail whose last byte `N` is repeated `N` times | yes |
+| recipient | `packet.recipientID` must equal the app's own peer ID, else the handler returns `processed: false` | **completely** |
+| ingress | timestamp within ±120 s, dedup on `sender-timestamp-type-payload[0..4]` | logged |
+| **fresh initiation** | `message.count == 32 \|\| no existing session` decides whether the bytes are *message 1* | no |
+| existing session | if a session is established and the bytes are not a fresh initiation → ignored | debug |
+| **crossed initiation** | if the app already has a handshaking initiator and `localPeerID < peerID.toShort()`, it **ignores the inbound message 1**; otherwise it yields and becomes responder | **yes** |
+| rate limit | 10 handshakes/min per peer, 30/min globally, **shared between received and initiated** | warning |
+| completion | `SHA-256(remote static)[0..8]` must equal the frame's `sender` — else the session is reset, **terminally and silently** | warning, terminal |
+
+Three consequences, and one of them corrects §6o:
+
+1. **Padding cannot be the cause.** `decode` accepts a padded frame and strips a valid tail
+   leniently; our `padding.rs` is byte-identical to upstream's. A padded handshake frame is 256
+   bytes and the link's write limit is 248, so §6o's four padded message 1s were never
+   transmitted at all. Padding is legal if it is fragmented; bare frames are legal too.
+2. **The app emits inner type `0x21` the instant a session establishes**, before it drains its
+   queued messages. So "did a `0x11` frame ever arrive?" is the handshake oracle, and `p5` now
+   prints it as `SESSION UP: …`. Ten flashes of "no `0x11`" means the session never once completed
+   on the app's side, in either role.
+3. **Two mechanisms explain the observed pattern and both are ours to fix.** The crossed-initiation
+   arbiter means our own message 1 competes with the app's, decided by a peer-ID comparison — so a
+   peer that only ever answers can never be ignored by it. And the app's rate limiter is shared
+   between received and initiated handshakes while **every announce we publish can mint a new
+   initiation in the app** (ours advertises the capability bits that trigger it), so a 10 s
+   announce cadence was spending the budget on ourselves; exhaustion looks exactly like "answers
+   message 1, ignores everything after".
+
+Changes: `INITIATE_XX = false` (answer only, never open), `ANNOUNCE_PERIOD` 10 s → 20 s, the
+`SESSION UP` line for inner `0x21`, and the identity invariant as a test —
+`the_xx_static_key_is_the_announced_noise_key` (it passes: our XX static *is* the announced noise
+key, so the terminal identity-mismatch gate is not our bug).
+
+**The clean case has still never been run.** Runs 6/7 were clean but captured 10 s, shorter than
+the app's 20 s responder deadline; run 9 sent a padded payload token (an AEAD failure by
+construction); run 10 sent 256-byte frames that did not fit a write. The next run is the first
+with bare frames, an empty payload token, no competing initiation, a slower announce cadence, and
+a capture long enough to see the responder deadline.
 
 ## 7. Notes and vendor claims (not yet verified)
 

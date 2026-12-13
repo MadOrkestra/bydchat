@@ -1036,3 +1036,31 @@ fn handshake_messages_have_the_shape_a_stock_peer_sends() {
         "got {event:?}"
     );
 }
+
+/// The static key a peer reads out of XX must be the key our announce advertises.
+///
+/// This is the one identity invariant the port never pinned, and a stock app enforces it
+/// silently and terminally: on completion it requires `SHA-256(remote static key)[0..8]` to
+/// equal the frame's 8-byte sender, and a mismatch resets the session with no wire signal and
+/// no retry. The lookup below is that check by construction — the session is keyed by the peer
+/// id derived from the remote static, and the peer id we ask for is derived from the announced
+/// noise key — so a behavioural change that split the two keys would fail here rather than on
+/// a board (`docs/bringup-log.md` §6p).
+#[test]
+fn the_xx_static_key_is_the_announced_noise_key() {
+    let mut alice = node(0x91, "alice");
+    let mut bob = node(0x92, "bob");
+    let bob_announced = bob.peer_id();
+    let _ = handshake(&mut alice, &mut bob);
+
+    let session = alice
+        .session(&bob_announced)
+        .expect("a session keyed by the peer id the announce advertises");
+    let announced = Identity::new([0x92; 32], &[0x92 ^ 0x5A; 32], "bob").noise_public();
+    assert_eq!(
+        session.remote_static(),
+        announced,
+        "the static key from XX is the announce's noise key, byte for byte"
+    );
+    assert_eq!(session.peer_id(), bob_announced);
+}
