@@ -215,3 +215,68 @@ fn cacophony_xx_vector_matches_byte_for_byte() {
 fn snow_xx_vector_matches_byte_for_byte() {
     run(&SNOW);
 }
+
+/// Run only the three XX handshake messages of `vector`, returning both states.
+fn handshake_only(vector: &Vector) -> (HandshakeState, HandshakeState) {
+    let prologue = hex(vector.prologue);
+    let mut initiator =
+        HandshakeState::new(Role::Initiator, &prologue, key(vector.initiator_static));
+    initiator.set_ephemeral(key(vector.initiator_ephemeral));
+    let mut responder =
+        HandshakeState::new(Role::Responder, &prologue, key(vector.responder_static));
+    responder.set_ephemeral(key(vector.responder_ephemeral));
+
+    let mut wire = [0u8; 512];
+    let mut plain = [0u8; 512];
+    for (step, (payload, _)) in vector.messages[..3].iter().enumerate() {
+        let payload = hex(payload);
+        let (sender, receiver) = if step % 2 == 0 {
+            (&mut initiator, &mut responder)
+        } else {
+            (&mut responder, &mut initiator)
+        };
+        let len = sender.write_message(&payload, &mut wire).expect("write");
+        receiver
+            .read_message(&wire[..len], &mut plain)
+            .expect("read");
+    }
+    (initiator, responder)
+}
+
+/// bitchat's transport is the spec transport with a 4-byte big-endian nonce prefix:
+/// same keys, same AEAD, same empty AD — only the framing differs. Proved against the
+/// official cacophony transcript: for every transport message of the vector, the
+/// bitchat-mode message must be `BE32(nonce) ++ <the vector's ciphertext>`, and the
+/// peer's bitchat transport must open it. (A stock app builds its ciphers with
+/// `useExtractedNonce: true`; upstream `NoiseProtocol.swift` at `669d5ea1`.)
+#[test]
+fn bitchat_transport_is_the_vector_ciphertext_with_a_nonce_prefix() {
+    let (initiator, responder) = handshake_only(&CACOPHONY);
+    let mut initiator = initiator.into_transport_bitchat().expect("transport");
+    let mut responder = responder.into_transport_bitchat().expect("transport");
+
+    let mut wire = [0u8; 512];
+    let mut plain = [0u8; 512];
+    for (index, (payload, ciphertext)) in CACOPHONY.messages[3..].iter().enumerate() {
+        let payload = hex(payload);
+        let expected = hex(ciphertext);
+        let (sender, receiver) = if index % 2 == 0 {
+            (&mut responder, &mut initiator)
+        } else {
+            (&mut initiator, &mut responder)
+        };
+        let nonce = (index / 2) as u32;
+        let len = sender.encrypt(&payload, &[], &mut wire).expect("encrypt");
+        assert_eq!(len, expected.len() + 4);
+        assert_eq!(&wire[..4], &nonce.to_be_bytes(), "nonce prefix");
+        assert_eq!(
+            &wire[4..len],
+            expected.as_slice(),
+            "bitchat body must equal the spec ciphertext"
+        );
+        let got = receiver
+            .decrypt(&wire[..len], &[], &mut plain)
+            .expect("bitchat decrypt");
+        assert_eq!(&plain[..got], payload.as_slice());
+    }
+}

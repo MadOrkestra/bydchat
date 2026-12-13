@@ -24,7 +24,14 @@
 //!   sides, with `write_message` / `read_message` on fixed-size buffers and a caller
 //!   supplied prologue mixed per §9.2.
 //! - **The transport** (§5.2/§9.3): `Split()` yields the two directional keys; each
-//!   direction carries its own implicit nonce counter and supports associated data.
+//!   direction carries its own nonce counter and supports associated data. Two wire
+//!   formats are provided: [`Transport::new`] is the bare spec (implicit nonce, what
+//!   the official vectors use) and `HandshakeState::into_transport_bitchat` gives the
+//!   bitchat format a stock app speaks — every `0x11` payload is
+//!   `[4-byte big-endian nonce][ciphertext][16-byte tag]` with empty AD and a 1024-
+//!   message sliding replay window on receive (upstream `NoiseCipherState` with
+//!   `useExtractedNonce: true`; `NoiseSecurityConstants.transportCiphertextOverhead
+//!   == 20`). The handshake itself is plain XX in both cases.
 //! - **Nonce discipline**: the receive counter only advances after a
 //!   successful AEAD check, so a forged or replayed ciphertext is rejected without
 //!   desynchronising the session.
@@ -79,6 +86,11 @@
 //!    `x25519-dalek` is built without `rand`. On the board, `esp-hal`'s TRNG supplies
 //!    the 32 bytes; on the host, tests use fixed values (that is also how the official
 //!    vectors are reproducible at all).
+//! 4. **bitchat's transport framing** (not a Noise-spec feature): upstream's
+//!    `NoiseCipherState` runs its post-handshake ciphers with `useExtractedNonce`,
+//!    so a `0x11` payload is `[4-byte BE nonce][ciphertext][tag]`. Implemented as
+//!    [`HandshakeState::into_transport_bitchat`]; `into_transport` keeps the spec
+//!    framing for the official vectors.
 //!
 //! # Tested
 //!
@@ -108,7 +120,9 @@ mod transport;
 pub use error::Error;
 pub use handshake::{HandshakeState, PROTOCOL_NAME, Role, XX_OVERHEAD};
 pub use primitives::x25519_public;
-pub use transport::{TRANSPORT_NONCE_LEN, Transport};
+pub use transport::{
+    BITCHAT_TRANSPORT_OVERHEAD, EXTRACTED_NONCE_LEN, TRANSPORT_NONCE_LEN, Transport,
+};
 
 /// Length of each key produced by `Split()`, and of the AEAD's keys.
 pub const TRANSPORT_KEY_LEN: usize = 32;

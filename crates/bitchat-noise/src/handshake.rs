@@ -243,19 +243,40 @@ impl HandshakeState {
         Ok(written)
     }
 
-    /// `Split()` into a [`Transport`], consuming the handshake state (and zeroizing the
-    /// static secret held in it, since `x25519-dalek` is built with `zeroize`).
+    /// `Split()` into a spec [`Transport`], consuming the handshake state (and
+    /// zeroizing the static secret held in it, since `x25519-dalek` is built with
+    /// `zeroize`).
     ///
     /// Initiator→responder traffic uses `Split()`'s first key, responder→initiator the
-    /// second, so each side's send key is the other's receive key.
+    /// second, so each side's send key is the other's receive key. The transport uses
+    /// implicit nonces, which is what the official Noise vectors expect; a stock
+    /// bitchat app speaks the extracted-nonce format instead — use
+    /// [`into_transport_bitchat`](Self::into_transport_bitchat) for that.
     pub fn into_transport(self) -> Result<Transport, Error> {
+        let (send, recv) = self.split_keys()?;
+        Ok(Transport::new(send, recv))
+    }
+
+    /// `Split()` into a bitchat [`Transport`]: same two keys, but every message is
+    /// `[4-byte big-endian nonce][ciphertext][tag]` and the receive side reads the
+    /// nonce from the payload with a 1024-message replay window. This is the wire
+    /// format of a `0x11` (`noiseEncrypted`) frame's payload in a stock app
+    /// (`NoiseSession.completeHandshake` → `getTransportCiphers(useExtractedNonce:
+    /// true)`, upstream `bitchat/Noise/NoiseProtocol.swift` at commit `669d5ea1`,
+    /// also in tag `v2.2.1`).
+    pub fn into_transport_bitchat(self) -> Result<Transport, Error> {
+        let (send, recv) = self.split_keys()?;
+        Ok(Transport::new_bitchat(send, recv))
+    }
+
+    fn split_keys(self) -> Result<([u8; 32], [u8; 32]), Error> {
         if !self.finished {
             return Err(Error::HandshakeIncomplete);
         }
         let (initiator_to_responder, responder_to_initiator) = self.symmetric.split();
         Ok(match self.role {
-            Role::Initiator => Transport::new(initiator_to_responder, responder_to_initiator),
-            Role::Responder => Transport::new(responder_to_initiator, initiator_to_responder),
+            Role::Initiator => (initiator_to_responder, responder_to_initiator),
+            Role::Responder => (responder_to_initiator, initiator_to_responder),
         })
     }
 
