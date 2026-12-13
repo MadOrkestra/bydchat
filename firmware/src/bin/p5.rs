@@ -693,6 +693,16 @@ static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(
 /// Minimum gap between handshake attempts to the same peer.
 const HANDSHAKE_RETRY_MS: u64 = 15_000;
 
+/// How often a `requestSync` may be answered with an announce.
+///
+/// The app re-requests as soon as it sees new peer data, and our answer is peer data, so
+/// unthrottled answering is a feedback loop (26 answers in one run). 10 s keeps us visible
+/// while leaving the app's handshake rate-limit budget for the handshake itself.
+const SYNC_ANSWER_PERIOD_MS: u64 = 10_000;
+
+/// When this node last answered a `requestSync`, boot-relative ms.
+static SYNC_ANSWERED_AT: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(None);
+
 /// Whether this node opens a Noise handshake of its own when it meets a peer.
 ///
 /// Off, and that is an experiment with a mechanism behind it. A stock app opens XX when it has
@@ -1017,14 +1027,31 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // it is also why a peer that re-syncs does not need us to be announcing blindly
             // every ten seconds to stay visible. Answered before the log line so the reason
             // (`UnknownType(33)`) is not mistaken for something actionable.
-            if kind == Some(TYPE_REQUEST_SYNC)
-                && let Some(len) = announce_frame(out)
-            {
+            // **Throttled.** The app asks again the moment it sees a new announce, and our
+            // answer *is* an announce, so answering every request is a loop: one run counted 26
+            // of them. That loop is expensive rather than harmless — every announce we publish
+            // can make the app mint a new handshake initiation, and its handshake budget
+            // (10/min per peer, 30/min global, shared between received and initiated) is what
+            // decides whether our XX reply is processed at all. Answering once per
+            // `SYNC_ANSWER_PERIOD` says "here I am" without spending the budget on ourselves
+            // (`docs/bringup-log.md` §6q).
+            if kind == Some(TYPE_REQUEST_SYNC) {
+                let due = SYNC_ANSWERED_AT.with(|last| match *last {
+                    None => true,
+                    Some(at) => boot_ms().saturating_sub(at) >= SYNC_ANSWER_PERIOD_MS,
+                });
+                if due && let Some(len) = announce_frame(out) {
+                    SYNC_ANSWERED_AT.with(|last| *last = Some(boot_ms()));
+                    p5!(
+                        "sync: peer asked for a sync (0x21), answering with our announce ({} bytes)",
+                        len
+                    );
+                    return Action::Reply(len);
+                }
                 p5!(
-                    "sync: peer asked for a sync (0x21), answering with our announce ({} bytes)",
-                    len
+                    "sync: peer asked again within {}ms — not answering twice",
+                    SYNC_ANSWER_PERIOD_MS
                 );
-                return Action::Reply(len);
             }
             // The reason comes from the mesh layer and the type byte from the header, because
             // "ignored" on its own is not a fact anyone can act on: the first `p5` run logged
