@@ -80,7 +80,8 @@ P0 on those two.
 | `6c:c8:40:5c:54:fc` | **yellow** | primary (c1) until 2026-12-14 | panel driven correctly, XPT2046 touch works, calibration in §3 measured on this board | the outlier — full P7 UI acceptance ran here |
 | `00:70:07:81:4b:ec` | — | secondary (old c2) | white screen (backlight on, no image), no touch response | radio-only test node |
 | `c0:cd:d6:85:75:9c` | — | secondary (previous c2) | white screen, no touch response — same symptom as the old secondary | radio-only test node |
-| `ec:64:c9:90:f9:28` | **green** (owner, 2026-12-14, "I think" — low confidence), enumerated on `/dev/ttyUSB0` | new primary, probe target | not yet probed (still runs an old P2 demo firmware) | bring-up probes re-run from P0 on this + the black-case board |
+| `ec:64:c9:90:f9:28` | **green** (owner, 2026-12-14, "I think" — low confidence), on `/dev/ttyUSB0` | new primary, probe target | not yet probed (still runs an old P2 demo firmware) | bring-up probes re-run from P0 on this + the black-case board |
+| `00:70:07:81:4b:ec` | **black** (re-enumerated on `/dev/ttyUSB1` 2026-12-14 after replug) | new secondary | runs the P5 firmware already (not blank — BLE advertising, peripheral link up) | probe target; was the white-screen/no-touch secondary before |
 
 Observed 2026-12-14: both old secondary boards show the identical white-screen / no-touch
 behaviour, so they are probably the same board type as each other and the yellow-case
