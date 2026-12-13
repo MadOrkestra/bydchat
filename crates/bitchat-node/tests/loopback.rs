@@ -959,15 +959,16 @@ fn a_restarted_handshake_is_answered_again() {
     assert_eq!(phone.session_count(), 1);
 }
 
-/// Both handshake replies must carry a **whole PKCS#7 block** as their payload token.
+/// Our handshake messages must have the shape the stock app's have.
 ///
-/// XX states no length for the payload: the receiver takes whatever is left after the keys and
-/// unpads it, which means an empty plaintext is not a run of padding it can read. A stock peer
-/// sends a block, and the seventh/eighth `p5` flashes showed ours being answered with silence
-/// on message 2 and message 3 alike — the only field we left at zero bytes
-/// (`docs/bringup-log.md` §6k).
+/// XX states no payload length, so the wire length *is* the message. The app's three were
+/// measured at 62 / 126 / 94 bytes on the board (`in_len` 32 / 96 / 64,
+/// `docs/bringup-log.md` §6m), which is an empty payload token — no padding, no payload. A
+/// previous flash sent a whole PKCS#7 block there because the app's message 2 had looked
+/// larger than ours; it measured 96 and the block changed nothing, so matching the app's shape
+/// is what this pins.
 #[test]
-fn handshake_replies_carry_a_whole_padding_block() {
+fn handshake_messages_have_the_shape_a_stock_peer_sends() {
     let mut phone = node(0x81, "phone");
     let mut board = node(0x82, "board");
     let peer = board.peer_id();
@@ -977,33 +978,59 @@ fn handshake_replies_carry_a_whole_padding_block() {
     let n = phone
         .begin_handshake(&peer, [0x31; 32], 1_766_000_000_000, &mut frame)
         .expect("message 1");
-    // Message 1 is cleartext and stays empty: the app's own message 1 is exactly 32 bytes.
     assert_eq!(
         n, 62,
-        "message 1 is 30 bytes of frame plus the 32-byte ephemeral"
+        "30 bytes of frame plus the 32-byte ephemeral, no payload"
     );
 
     let (event, msg2) = deliver(&mut board, &frame[..n], 0x41, &mut out);
     assert!(
-        matches!(event, Event::Handshake { step: 1, .. }),
+        matches!(
+            event,
+            Event::Handshake {
+                step: 1,
+                in_len: 32,
+                ..
+            }
+        ),
         "got {event:?}"
     );
     let msg2_frame = frame::decode(&msg2).expect("decode message 2");
     assert_eq!(
         msg2_frame.payload.len(),
-        32 + 48 + 32,
-        "e(32) + encrypted static(48) + a 16-byte padding block and its tag"
+        32 + 48 + 16,
+        "e(32) + encrypted static(48) + empty payload token and its tag"
     );
 
     let (event, msg3) = deliver(&mut phone, &msg2, 0x42, &mut out);
     assert!(
-        matches!(event, Event::Handshake { step: 2, .. }),
+        matches!(
+            event,
+            Event::Handshake {
+                step: 2,
+                in_len: 96,
+                ..
+            }
+        ),
         "got {event:?}"
     );
     let msg3_frame = frame::decode(&msg3).expect("decode message 3");
     assert_eq!(
         msg3_frame.payload.len(),
-        48 + 32,
-        "encrypted static(48) + a 16-byte padding block and its tag"
+        48 + 16,
+        "encrypted static(48) + empty payload token and its tag"
+    );
+
+    let (event, _) = deliver(&mut board, &msg3, 0x41, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Handshake {
+                step: 3,
+                in_len: 64,
+                ..
+            }
+        ),
+        "got {event:?}"
     );
 }

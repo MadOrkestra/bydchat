@@ -512,6 +512,44 @@ Not yet seen on either route: an XX handshake completing with the app as respond
 `0x11` encrypted frame. The padded XX payload token (§6k) is still untested — this run died
 before a handshake could happen.
 
+## 6m. Ninth P5 run — the app's message 2 is 96 bytes, and it hangs up (2026-12-13)
+
+Console: `logs/flash-p5-20261213T164806Z.log`. No panic this time (the §6l stack fix holds;
+`heap_used=14752/36864`), and the new `in_len` field answered the framing question on the first
+try:
+
+```text
+noise: handshake role=central step=2 in_len=96  in_head=[c6,94,bd,9c,…] reply_len=110 established=yes
+noise: handshake role=central step=1 in_len=32  in_head=[8b,9d,0c,e7,…] reply_len=142 established=no
+noise: handshake role=central step=1 in_len=32  in_head=[26,1a,e9,7f,…] reply_len=142 established=no
+link down: … reason=Remote User Terminated Connection
+```
+
+| Fact | What it settles |
+|---|---|
+| `in_len=96` on the app's message 2 | Its payload token is **empty**. `e` 32 + encrypted static 48 + tag 16. The §6k padding guess is wrong, and one block of PKCS#7 changed nothing |
+| `in_len=32` on both of its message 1s | Its cleartext message 1 is unpadded too, as assumed |
+| the two `in_head` values differ | Each retry uses a **fresh** ephemeral: the app restarts XX rather than replaying a spooled message 1 |
+| `Remote User Terminated Connection` right after each exchange | The app gives up **on the link**, not just on the handshake |
+| zero `0x11` frames across nine flashes | It never gets a session, in either role |
+
+So our replies have the stock shape, present the static key our announce advertises (proven:
+sessions are keyed by `SHA-256(remote_static)[0..8]` and the loopback lookups by peer ID
+succeed), and are still not accepted. What we cannot see from here is the app's own state.
+
+**Two changes, one of them a discriminator rather than a fix:**
+
+1. The padded payload token is reverted. The app's message 2 measured 96, so stock pads
+   nothing; matching the observed shape beats a documented-but-unobserved convention. A test
+   now pins 62 / 126 / 94 (`handshake_messages_have_the_shape_a_stock_peer_sends`).
+2. `p5` gained `IDENTITY_GEN` (now 2, nickname `cyd2`). A phone persists Noise sessions,
+   spooled packets and **pending private messages** keyed by peer ID, and this board has used
+   one peer ID for all nine flashes while four of the owner's messages sit undelivered. A new
+   generation gives the app a peer with no history: if the handshake completes, the blocker was
+   app-side state for that peer ID; if it fails identically, the blocker is ours and the next
+   suspect is fragment reassembly (the log shows lone `FragmentPending` notifications alongside
+   completed sets, and their sizes and indices do not add up to the payload we then read).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

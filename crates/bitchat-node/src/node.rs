@@ -602,11 +602,10 @@ impl Node {
         let head_len = core::cmp::min(in_len, in_head.len());
         in_head[..head_len].copy_from_slice(&frame.payload[..head_len]);
 
-        // The XX payload each message carries is padding to a stock peer — it does not state a
-        // length, and the token that follows the key exchange is encrypted, so a receiver that
-        // expects a whole PKCS#7 block cannot read an empty one. One block of `0x10` says
-        // "sixteen bytes of padding", which unpads to the empty message we actually mean.
-        let padding = [0x10u8; 16];
+        // An empty payload token, which is what the stock app sends: its XX message 2 measured
+        // exactly 96 bytes on the wire (`e` 32 + encrypted static 48 + a 16-byte tag), so it
+        // pads nothing and neither should we. A padded token was tried for one flash and
+        // changed nothing (`docs/bringup-log.md` §6m).
 
         let mut message = [0u8; 128];
         let mut reply = [0u8; 128];
@@ -623,7 +622,7 @@ impl Node {
             if pending.peer.map(|peer| peer == sender).unwrap_or(true) {
                 let mut handshake = pending.handshake;
                 if handshake.read_message(frame.payload, &mut message).is_ok()
-                    && let Ok(len) = handshake.write_message(&padding, &mut reply)
+                    && let Ok(len) = handshake.write_message(&[], &mut reply)
                 {
                     // XX ends here for the initiator: message 3 was just written.
                     let established = self.adopt(handshake);
@@ -680,7 +679,7 @@ impl Node {
         if handshake.read_message(frame.payload, &mut message).is_err() {
             return Event::Unusable;
         }
-        let len = match handshake.write_message(&padding, &mut reply) {
+        let len = match handshake.write_message(&[], &mut reply) {
             Ok(len) => len,
             Err(_) => return Event::Unusable,
         };

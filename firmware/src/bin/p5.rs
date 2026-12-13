@@ -246,14 +246,37 @@ const FRAGMENT_MAX_CHUNK: usize = 208;
 /// never log them (`docs/STATUS.md` §4 decision 2, and `crates/bitchat-node/src/identity.rs`
 /// says the same). Until then a fixed seed is what makes a run repeatable — the peer ID the
 /// log prints stays the same across flashes, which is what makes two runs comparable.
-const NOISE_STATIC: [u8; 32] = *b"p5/cyd-noise-static-dev-seed-32b";
+/// Identity generation: bump this to present a **different peer**.
+///
+/// The peer ID is `SHA-256(noise public)[0..8]`, so a different seed is a different peer as far
+/// as a phone is concerned — and that matters, because a phone app persists Noise sessions,
+/// spooled packets and pending messages keyed by peer ID. Nine flashes against one identity
+/// left the app answering our XX message 1 and then hanging the link up, with four private
+/// messages sitting undelivered in its queue: the app's own retry loop for those messages is
+/// what keeps re-initiating XX, and any state it has cached for that peer ID is reused on every
+/// attempt. A new generation is the one experiment that separates "the app has us in a bad
+/// state" from "our framing is wrong" (`docs/bringup-log.md` §6m).
+///
+/// Case B (the app is fine, we are wrong) looks identical from here, so this is not a fix —
+/// it is a discriminator. Generation 1 was `cyd`, generation 2 is `cyd2`.
+const IDENTITY_GEN: u8 = 2;
+
+/// The seed for one generation: the same constant with the generation folded in.
+const fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
+    let mut seed = seed;
+    seed[31] = seed[31].wrapping_add(generation);
+    seed
+}
+
+const NOISE_STATIC: [u8; 32] = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", IDENTITY_GEN);
 
 /// Ed25519 signing seed (the announce's signature key). Same warning as [`NOISE_STATIC`].
-const SIGNING_SEED: [u8; 32] = *b"p5/cyd-ed25519-signing-seed-32b!";
+const SIGNING_SEED: [u8; 32] = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", IDENTITY_GEN);
 
 /// The nickname peers see in our announce (24 bytes maximum in `Identity`). Short on
-/// purpose: it travels in every announce and a phone shows it in a list.
-const NICKNAME: &str = "cyd";
+/// purpose: it travels in every announce and a phone shows it in a list. It carries the
+/// generation so that two identities in one phone's list are told apart by eye.
+const NICKNAME: &str = "cyd2";
 
 // ---------------------------------------------------------------------------
 // Types

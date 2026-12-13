@@ -10,9 +10,12 @@ established=yes`, and the session needed the DEFLATE decoder), and the app's ann
 step: **a private message decrypted on the board** (`pm:` line). The earlier cause of the
 handshake churn is fixed (`§6j`), so that is the one open question before the UI.
 CI is green on GitHub.
-**Next action:** the owner flashes the current `p5`
-(`ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh`) and, **with the
-monitor still running**, sends one private message from the app; then §5 in order. The dev
+**Next action:** the owner flashes the current `p5` — which now presents a **fresh identity**
+(`IDENTITY_GEN = 2`, nickname `cyd2`, `bringup-log.md` §6m) — opens the chat with `cyd2` and
+sends one private message while the monitor runs. That separates "the app has our old peer ID in
+a bad state" from "our framing is wrong": the app holds four undelivered messages for `cyd` and
+persists sessions and spools per peer ID, so the old identity can no longer distinguish the two.
+Then §5 in order. The dev
 setup is **one board plus a phone running the bitchat app** — that is the only peer there
 is, so no plan may assume a second board.
 
