@@ -82,6 +82,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitchat-node"
+version = "0.1.0"
+dependencies = [
+ "bitchat-mesh",
+ "bitchat-noise",
+ "bitchat-proto",
+]
+
+[[package]]
 name = "bitchat-noise"
 version = "0.1.0"
 dependencies = [

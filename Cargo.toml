@@ -1,8 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["firmware", "crates/cyd-board", "crates/bitchat-proto", "crates/bitchat-mesh", "crates/bitchat-noise"]
+members = [
+    "firmware",
+    "crates/cyd-board",
+    "crates/bitchat-proto",
+    "crates/bitchat-noise",
+    "crates/bitchat-mesh",
+    "crates/bitchat-node",
+]
 
-# `cargo build` from the repo root builds the firmware only. The four crates are
+# `cargo build` from the repo root builds the firmware only. The five crates are
 # `#![no_std]` libraries that the firmware links; they are built and tested on the
 # host with an explicit --target (and RUSTUP_TOOLCHAIN=stable), because
 # .cargo/config.toml pins the firmware target for everything else.

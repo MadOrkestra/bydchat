@@ -36,6 +36,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `crates/cyd-board` | board support: confirmed pin map, `geom` (host-tested), `font` (5×7, const-fn compiled), `display` (chunked, no framebuffer — 153.6 KB does not fit), `touch` (host-tested rail filter, median, calibration), `xpt2046` (hardware feature) |
 | `crates/bitchat-noise` | `#![no_std]`, `forbid(unsafe_code)`, no allocator: Noise `XX_25519_ChaChaPoly_SHA256` per spec §5.2/§5.3 — symmetric state, handshake with prologue and transactional rollback, `Split()` transport with per-direction nonces and AD, typed errors only. 17 host tests, including upstream's own `NoiseTestVectors.json` cases (cacophony and snow transcripts) reproduced byte for byte and handshake lengths 32/96/64. Ephemeral keys are injected, not generated: the TRNG is the caller's job |
 | `crates/bitchat-mesh` | the layer above the codec, `no_std` and allocator-free: `dedup` (upstream's key, 64 entries, 300 s), `reassembly` (4 concurrent, 30 s, 4 KB ceiling), `peer` (announce → table, sender must equal `SHA-256(noise key)[0..8]`), `node` (dedup → signature check → announce/message/fragment/unknown → relay-or-drop, TTL decremented in place, counters). **Signature enforcement lives here**: an announce is verified against the key it carries, other types against the author's key from the table, and a forgery is dropped and *not* relayed. 36 host tests; the golden fragment split reassembles byte-identically and a fragmented announce takes the same path as a whole one |
+| `crates/bitchat-node` | the glue, `no_std` and allocator-free: `identity` (X25519 static + Ed25519 seed + nickname → the two public keys and the peer ID), `session` (one established Noise session: `seal`/`open`, peer ID from the authenticated static key), `node` (frame router: announce → mesh, `0x10` → one XX step, `0x11` → decrypt → inner type, everything else → mesh; 2 handshake slots, 4 sessions). 8 host tests, including **two nodes completing XX and exchanging private messages on the host** |
 | `crates/bitchat-proto` | `no_std` wire format: `frame`, `padding`, `tlv` (announce), `peer_id` (SHA-256), `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing` (the preimage), `ed25519` (sign and verify, two dependencies: `sha2`, `ed25519-dalek`), `selftest`. 80 host tests including the upstream conformance gate; see its README |
 | `firmware/src/main.rs` | P0 skeleton: boot banner + 500 ms tick, GPIO4 heartbeat |
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
@@ -86,8 +87,9 @@ peer, and the only reference implementation we can talk to. Plan of record:
 **Verified in the sandbox (no board):**
 - `cargo +esp build --release` and `cargo +esp clippy --release -- -D warnings` are clean
   for `main`, `p1`, `p2`, `p4` (and `p3` once it compiles). `cargo +stable test` is green
-  for all four host crates: `cyd-board` 23, `bitchat-proto` 69 (`--features selftest` adds
-  the on-target case, 70), `bitchat-mesh` 29, `bitchat-noise` 17 — 138 cases in total.
+  for all five host crates: `cyd-board` 23, `bitchat-proto` 80 (`--features selftest` adds
+  the on-target case, 81), `bitchat-mesh` 36, `bitchat-noise` 17, `bitchat-node` 8 — 164
+  cases in total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -165,11 +167,10 @@ peer, and the only reference implementation we can talk to. Plan of record:
 
    Expected: eleven `P4 PASS` lines, then `P4 summary: 11/11 passed` and
    `P4 RESULT: OK`. Anything else names the case and the first differing byte.
-3. **Wire the three stacks together**, which needs no hardware: `bitchat-node` does not yet
-   exist as such — `bitchat-mesh::Node::on_frame` handles plaintext frames, while the Noise
-   session and the inner payloads (`bitchat_proto::inner`, `private_message`, `file`,
-   `peer_state`) are separate pieces. The glue is the piece P6 will need and the piece that
-   is missing between "the codec is right" and "the board and the phone app can chat".
+3. **~~Wire the three stacks together~~ — done 2026-12-13.** `crates/bitchat-node` drives the
+   handshake, keeps the sessions, and routes frames into the mesh; two nodes complete XX and
+   exchange private messages *on the host* (`tests/loopback.rs`), which is P6 minus the
+   radio. What remains for P6 is the transport and persistence, below.
 4. **P4 remainder** (`crates/bitchat-proto`, no hardware): the compressed-payload path
    (decision 4) and `requestSync`/courier/board payloads if the roadmap needs them before
    the UI. The `noise` crate is no longer part of this item — it exists and passes.

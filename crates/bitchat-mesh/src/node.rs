@@ -73,11 +73,19 @@ pub enum Ignored {
 pub enum Outcome {
     /// Nothing to do. The reason is for the counter and the log.
     Ignored(Ignored),
-    /// The peer table changed. `relay` is the TTL to forward with, if the announce should
-    /// also travel on: discovery beyond one hop depends on that, and it is the same frame.
-    Peer { change: Change, relay: Option<u8> },
+    /// The peer table changed. `from` is the frame's sender, `relay` the TTL to forward
+    /// with if the announce should also travel on: discovery beyond one hop depends on that,
+    /// and it is the same frame.
+    Peer {
+        from: [u8; PEER_ID_LEN],
+        change: Change,
+        relay: Option<u8>,
+    },
     /// The peer said goodbye (or we did). `relay` as above.
-    Left { relay: Option<u8> },
+    Left {
+        from: [u8; PEER_ID_LEN],
+        relay: Option<u8>,
+    },
     /// A public message. It is delivered *and* relayed: flooding is how a mesh reaches
     /// peers that are not adjacent. `payload` is still in the caller's buffer.
     Message {
@@ -212,9 +220,9 @@ impl Node {
         if is_leave {
             self.peers.remove(&sender);
             let relay = self.decrement_ttl(buf, ttl);
-            return match relay {
-                Some(_) => Outcome::Left { relay },
-                None => Outcome::Left { relay: None },
+            return Outcome::Left {
+                from: sender,
+                relay,
             };
         }
 
@@ -256,7 +264,11 @@ impl Node {
                             // peer, so the caller gets both facts: the table changed, and here
                             // is the TTL to forward with.
                             let relay = self.decrement_ttl(buf, ttl);
-                            Outcome::Peer { change, relay }
+                            Outcome::Peer {
+                                from: sender,
+                                change,
+                                relay,
+                            }
                         }
                         Err(error) => {
                             self.stats.bad_announcements =
@@ -538,6 +550,7 @@ mod tests {
             Outcome::Peer {
                 change: Change::New,
                 relay: Some(6),
+                ..
             } => {}
             other => panic!("expected a new peer to relay with ttl 6, got {other:?}"),
         }

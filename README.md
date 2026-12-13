@@ -199,14 +199,15 @@ firmware/                 binary crate: P0 skeleton + one binary per phase
   src/bin/p3.rs           P3: BLE dual-role spike (written, never run)
 crates/cyd-board/         pins, geom, font, display, touch, xpt2046
 crates/bitchat-proto/     frame, padding, tlv, peer_id, fragment, inner, signing
-crates/bitchat-mesh/      dedup, reassembly, peer table, node
+crates/bitchat-mesh/      dedup, reassembly, peer table, node rules, signatures
 crates/bitchat-noise/     Noise XX handshake + Split transport
+crates/bitchat-node/      identity, sessions, frame routing (the glue)
 docker/                   toolchain image, entrypoint, udev rules
 compose.yaml              workspace mount, device passthrough, .env masks
 compose.macos.yaml        the host-side override (no USB passthrough)
 dev.sh / flash-host.sh    the two entry points (container / host flashing)
 .github/workflows/ci.yml  host tests + esp32 build
-Cargo.toml                workspace: the five members above
+Cargo.toml                workspace: the members above
 rust-toolchain.toml       channel "esp" (Xtensa fork, Rust 1.100.0)
 .cargo/config.toml        xtensa-esp32-none-elf, build-std=core+alloc, rust-lld, espflash runner
 ```

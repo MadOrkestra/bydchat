@@ -107,6 +107,7 @@ mod transport;
 
 pub use error::Error;
 pub use handshake::{HandshakeState, PROTOCOL_NAME, Role, XX_OVERHEAD};
+pub use primitives::x25519_public;
 pub use transport::{TRANSPORT_NONCE_LEN, Transport};
 
 /// Length of each key produced by `Split()`, and of the AEAD's keys.

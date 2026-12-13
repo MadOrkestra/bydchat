@@ -164,6 +164,15 @@ pub(crate) fn public_of(secret: &StaticSecret) -> [u8; DH_LEN] {
     PublicKey::from(secret).to_bytes()
 }
 
+/// The X25519 public key for a 32-byte secret.
+///
+/// Exposed because the node needs it without a handshake in progress: the peer ID is
+/// `SHA-256(public key)[0..8]`, and an announce states the public key, so both ends have to
+/// be able to go from the secret in NVS to the identity they advertise.
+pub fn x25519_public(secret: [u8; DH_LEN]) -> [u8; DH_LEN] {
+    public_of(&StaticSecret::from(secret))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

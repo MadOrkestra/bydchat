@@ -17,9 +17,9 @@ second board, so a relay, two simultaneous links, or any test needing two of our
 own nodes cannot be run — do not plan around one, and do not write acceptance
 criteria that assume it.
 
-Four crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
-the XX handshake, `bitchat-mesh` the node above them, `cyd-board` display and
-touch); the firmware bins under `firmware/src/bin/` are the per-phase acceptance
+Five crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
+the XX handshake, `bitchat-mesh` the mesh rules above them, `bitchat-node` the glue that
+makes them a conversation, `cyd-board` display and touch); the firmware bins under `firmware/src/bin/` are the per-phase acceptance
 demos. Phases P0, P0.5, P1 and P2 have passed on hardware; P3 (BLE dual role) is
 the current work; P4's codec is done except the compressed-payload decision.
 
