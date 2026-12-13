@@ -48,7 +48,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
 | `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
-| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **flashed four times** (2026-12-13). The first run panicked before the radio — the node's own construction overflowed the stack (`bringup-log.md` §6c: node 22,936 → 9,688 bytes, stack 23,968 → 37,024). The second run booted, took the phone's link at ATT MTU 251, tabled its verified announce and learnt the clock from it (`§6d`); what is still missing is a session, so `p5` now opens the Noise handshake itself. 592,432-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
+| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment` for frames bigger than one ATT write, node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **flashed five times** (2026-12-13). The first run panicked before the radio — the node's own construction overflowed the stack (`bringup-log.md` §6c: node 22,936 → 9,688 bytes, stack 23,968 → 37,024). The second run booted, took the phone's link at ATT MTU 251, tabled its verified announce and learnt the clock from it (`§6d`); what is still missing is a session, so `p5` now opens the Noise handshake itself. 592,432-byte image, and DRAM is the constraint (heap 48 KiB, 23,968-byte main stack) |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
@@ -207,7 +207,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    peripheral, write when we are the central), one frame per write/notification into
    `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the
    10 s status line with the node's `frames`/`verified`/`bad_signatures`/`unverified`. It
-   builds, `fmt`/`clippy -D warnings` are clean, the image is 597,280 of 4,128,768 bytes and
+   builds, `fmt`/`clippy -D warnings` are clean, the image is 597,312 of 4,128,768 bytes and
    **flashed once, fixed**: the first run died before the radio because the node's own
    construction needed a 22.9 KB stack temporary (`bringup-log.md` §6c). The node is now
    9,688 bytes, it is built first in `main`, and a host test guards the budget. To flash it:

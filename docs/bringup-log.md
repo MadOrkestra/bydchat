@@ -364,6 +364,32 @@ compressed public message and a two-fragment compressed message through `Node::o
 the text out; and the existing sweeps (every truncation, every single-byte corruption) prove the
 decoder fails typed instead of panicking.
 
+## 6h. Fifth P5 run — the board took the central role and deadlocked on discovery (2026-12-13)
+
+Owner-flashed the DEFLATE build. This time the phone's app was *advertising*, so the scan side
+connected out and the board ran as **GATT client** — a path that had never been exercised
+(`p3`'s connect attempts all failed). Console: `logs/flash-p5-20261213T162004Z.log`.
+
+```text
+link up: role=central … mtu=23          ← connected
+gatt: client up on the central link, att_mtu=251
+status t=10s / t=20s / t=30s … pkts_completed=2, gatt_writes=0, announces=0
+gatt: service discovery failed on the central link: BleHost(Timeout)   ← 30 s later
+```
+
+Nothing in between: no characteristic, no subscribe, no announce, no error until the timeout.
+
+The cause is an ordering bug, not a protocol one. `Client::new` completes the ATT MTU exchange
+through the stack runner (that is why `att_mtu=251` appears), but every *client operation* —
+discovery, subscribe, write confirmations, notifications — is routed by `client.task()`, and this
+code created that task only after discovery, inside the `join`. `services_by_uuid().await` was
+therefore waiting for a response nobody was delivering, and trouble-host's ATT timeout fired.
+
+Fix: `client.task()` is created immediately after `Client::new` and everything else — discovery,
+subscriber, announce, the frame loop — runs inside the future that `join`s it, which is the shape
+trouble-host's own examples use. The task now being polled is also what makes the subscribe's
+listener deliver notifications, which is the next thing this path needs.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

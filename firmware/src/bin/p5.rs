@@ -1969,118 +1969,125 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
         write_limit(mtu)
     );
 
-    let service = match client
-        .services_by_uuid(&Uuid::new_long(SERVICE_UUID_LE))
-        .await
-    {
-        Ok(services) => match services.first().cloned() {
-            Some(service) => service,
-            None => {
-                p5!(
-                    "gatt: peer {:?} advertises the bitchat service but does not expose it — cannot be messaged",
-                    peer
-                );
-                conn.disconnect();
-                return;
-            }
-        },
-        Err(e) => {
-            p5!(
-                "gatt: service discovery failed on the central link: {:?}",
-                e
-            );
-            conn.disconnect();
-            return;
-        }
-    };
-
-    let characteristic = match client
-        .characteristic_by_uuid::<[u8]>(&service, &Uuid::new_long(CHAR_UUID_LE))
-        .await
-    {
-        Ok(characteristic) => characteristic,
-        Err(e) => {
-            p5!(
-                "gatt: peer {:?} has no characteristic {} — not a bitchat peer ({:?})",
-                peer,
-                CHAR_UUID_STR,
-                e
-            );
-            conn.disconnect();
-            return;
-        }
-    };
-    let handle = characteristic.handle;
-    let writable = characteristic.props.any(&[
-        CharacteristicProp::Write,
-        CharacteristicProp::WriteWithoutResponse,
-    ]);
-    let notifies = characteristic.props.any(&[CharacteristicProp::Notify]);
-    p5!(
-        "gatt: peer characteristic handle=0x{:04x} props=0x{:02x} writable={} notifies={}",
-        handle,
-        characteristic.props.to_raw(),
-        yes_no(writable),
-        yes_no(notifies)
-    );
-    if !writable {
-        // Say what is missing instead of pretending to send: an ATT server rejects writes to a
-        // characteristic that declares neither write property.
-        p5!(
-            "gatt: the peer's characteristic declares neither write nor write-without-response — nothing can be sent to it (research/03 §2.1 says a bitchat peer declares both)"
-        );
-    }
-    if !notifies {
-        p5!(
-            "gatt: the peer's characteristic declares no notify — inbound frames cannot arrive on this link"
-        );
-    }
-
-    // Subscribe: writes the CCCD, so the peer starts notifying us (research/03 §7 point 3, and
-    // §8: iOS fires its announce shortly after a central subscribes).
-    let mut listener = match client.subscribe(&characteristic, false).await {
-        Ok(listener) => {
-            p5!("gatt: subscribed to the peer's characteristic (CCCD written)");
-            listener
-        }
-        Err(e) => {
-            p5!(
-                "gatt: subscribe failed on the central link: {:?} — inbound frames will not arrive",
-                e
-            );
-            conn.disconnect();
-            return;
-        }
-    };
-
-    // Our announce, as a write into the peer's characteristic.
-    let mut announce = [0u8; ANNOUNCE_BUF];
-    match announce_frame(&mut announce) {
-        Some(len) => {
-            p5!(
-                "announce: sending our signed announce to {:?} as a write to handle 0x{:04x} ({} bytes, att_mtu={})",
-                peer,
-                handle,
-                len,
-                mtu
-            );
-            if send_central(&client, handle, mtu, &announce[..len]).await {
-                stats(|s| s.announces += 1);
-            }
-        }
-        None => p5!("announce: could not be built for the central link"),
-    }
-
     let mut frame = [0u8; FRAME_BUF];
     let mut out = [0u8; OUT_BUF];
     // Reused for the announce cadence (see `ANNOUNCE_PERIOD`), so a refresh costs no new future.
     let mut since_ms: u32 = 0;
 
-    // The client's `task()` is what routes GATT PDUs, notifications included, so it has to be
-    // polled alongside the frame loop. `join` needs both to finish: `task()` returns when the
-    // link is gone, and so does the loop.
+    // The client's `task()` routes every GATT PDU — the responses to discovery, the
+    // subscribe, the notifications and our own write confirmations. It therefore has to be
+    // polled *while* the discovery below runs, not after it: awaiting `services_by_uuid` with
+    // nobody polling the task is a deadlock, and it is what the fifth `p5` run did (log ends at
+    // `client up`, no characteristic, no announce, no error — an await that can never wake).
     let task = client.task();
+    // The client's `task()` routes ATT client PDUs: the responses to discovery, the subscribe,
+    // notifications, and the confirmations of our own writes. It has to be polled *while* the
+    // discovery below runs, not after it — the fifth `p5` run awaited `services_by_uuid` with
+    // nobody polling the task, and the log ends with `client up` and then
+    // `service discovery failed on the central link: BleHost(Timeout)` thirty seconds later.
     let serve = async {
+        let service = match client
+            .services_by_uuid(&Uuid::new_long(SERVICE_UUID_LE))
+            .await
+        {
+            Ok(services) => match services.first().cloned() {
+                Some(service) => service,
+                None => {
+                    p5!(
+                        "gatt: peer {:?} advertises the bitchat service but does not expose it — cannot be messaged",
+                        peer
+                    );
+                    conn.disconnect();
+                    return;
+                }
+            },
+            Err(e) => {
+                p5!(
+                    "gatt: service discovery failed on the central link: {:?}",
+                    e
+                );
+                conn.disconnect();
+                return;
+            }
+        };
+
+        let characteristic = match client
+            .characteristic_by_uuid::<[u8]>(&service, &Uuid::new_long(CHAR_UUID_LE))
+            .await
+        {
+            Ok(characteristic) => characteristic,
+            Err(e) => {
+                p5!(
+                    "gatt: peer {:?} has no characteristic {} — not a bitchat peer ({:?})",
+                    peer,
+                    CHAR_UUID_STR,
+                    e
+                );
+                conn.disconnect();
+                return;
+            }
+        };
+        let handle = characteristic.handle;
+        let writable = characteristic.props.any(&[
+            CharacteristicProp::Write,
+            CharacteristicProp::WriteWithoutResponse,
+        ]);
+        let notifies = characteristic.props.any(&[CharacteristicProp::Notify]);
+        p5!(
+            "gatt: peer characteristic handle=0x{:04x} props=0x{:02x} writable={} notifies={}",
+            handle,
+            characteristic.props.to_raw(),
+            yes_no(writable),
+            yes_no(notifies)
+        );
+        if !writable {
+            // Say what is missing instead of pretending to send: an ATT server rejects writes to a
+            // characteristic that declares neither write property.
+            p5!(
+                "gatt: the peer's characteristic declares neither write nor write-without-response — nothing can be sent to it (research/03 §2.1 says a bitchat peer declares both)"
+            );
+        }
+        if !notifies {
+            p5!(
+                "gatt: the peer's characteristic declares no notify — inbound frames cannot arrive on this link"
+            );
+        }
+
+        // Subscribe: writes the CCCD, so the peer starts notifying us (research/03 §7 point 3, and
+        // §8: iOS fires its announce shortly after a central subscribes).
+        let mut listener = match client.subscribe(&characteristic, false).await {
+            Ok(listener) => {
+                p5!("gatt: subscribed to the peer's characteristic (CCCD written)");
+                listener
+            }
+            Err(e) => {
+                p5!(
+                    "gatt: subscribe failed on the central link: {:?} — inbound frames will not arrive",
+                    e
+                );
+                conn.disconnect();
+                return;
+            }
+        };
+
+        // Our announce, as a write into the peer's characteristic.
+        let mut announce = [0u8; ANNOUNCE_BUF];
+        match announce_frame(&mut announce) {
+            Some(len) => {
+                p5!(
+                    "announce: sending our signed announce to {:?} as a write to handle 0x{:04x} ({} bytes, att_mtu={})",
+                    peer,
+                    handle,
+                    len,
+                    mtu
+                );
+                if send_central(&client, handle, mtu, &announce[..len]).await {
+                    stats(|s| s.announces += 1);
+                }
+            }
+            None => p5!("announce: could not be built for the central link"),
+        }
+
         let mut mtu_seen = conn.att_mtu();
         loop {
             let mtu = conn.att_mtu();
