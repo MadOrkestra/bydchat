@@ -61,7 +61,9 @@
 //!   else, which is what a fragmented set now reaches too.
 //! * **Identity is compiled in.** `NOISE_STATIC` and `SIGNING_SEED` are constants, so every
 //!   flash of this binary is the same peer and the secret is in the image. NVS
-//!   (`docs/STATUS.md` §4 decision 2) is the next step.
+//!   (`docs/STATUS.md` §4 decision 2) is the next step. The generation and the nickname can be
+//!   overridden per build (`BITCHAT_IDENTITY_GEN`, `BITCHAT_NICKNAME`) because two boards on one
+//!   bench must not share a peer ID — see [`IDENTITY_GEN`].
 //! * **The announce timestamp is boot-relative milliseconds.** There is no RTC and no SNTP
 //!   yet, so a stock peer's `±120 s` freshness window (research/03 §7 point 9) will likely
 //!   discard our frames. Nothing here fakes a clock.
@@ -272,7 +274,55 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 ///
 /// Case B (the app is fine, we are wrong) looks identical from here, so this is not a fix —
 /// it is a discriminator. Generation 1 was `cyd`, generation 2 is `cyd2`.
-const IDENTITY_GEN: u8 = 2;
+///
+/// **Two boards need two generations.** The seeds below are derived from this number, so two
+/// boards flashed with the same value share one peer ID *and* one key pair — the mesh would
+/// treat them as a single peer, and every session would be keyed to a node that is actually
+/// somebody else. Override at build time for the bench:
+///
+/// ```text
+/// BITCHAT_IDENTITY_GEN=3 BITCHAT_NICKNAME=c1 cargo +esp build --release --bin p5
+/// BITCHAT_IDENTITY_GEN=4 BITCHAT_NICKNAME=c2 cargo +esp build --release --bin p5
+/// ```
+///
+/// The defaults are the desk board's identity, so a plain build is unchanged.
+///
+/// **Keep it under 30 for this base.** The increment lands in the seed's last byte, and X25519
+/// clamping clears exactly that byte's top bit (`k[31] &= 127; k[31] |= 64`), so generations
+/// 0…29 (last byte `0x62`…`0x7F`) are distinct while generation 30 (`0x80`) clamps to a scalar
+/// another generation already uses — a silent key collision, verified by an independent
+/// computation of the peer IDs (2026-12-13).
+const IDENTITY_GEN: u8 = match parse_env_u8(option_env!("BITCHAT_IDENTITY_GEN")) {
+    Some(generation) => generation,
+    None => 2,
+};
+
+/// Parse a build-time override (`BITCHAT_IDENTITY_GEN=3`), or `None` when it is absent or is
+/// not a plain number — an unparseable value falls back to the default rather than silently
+/// becoming generation 0, which would collide with an identity nothing else uses.
+const fn parse_env_u8(value: Option<&str>) -> Option<u8> {
+    let bytes = match value {
+        Some(text) => text.as_bytes(),
+        None => return None,
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut number: u16 = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        number = number * 10 + (byte - b'0') as u16;
+        if number > u8::MAX as u16 {
+            return None;
+        }
+        at += 1;
+    }
+    Some(number as u8)
+}
 
 /// The seed for one generation: the same constant with the generation folded in.
 const fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
@@ -286,10 +336,15 @@ const NOISE_STATIC: [u8; 32] = generation_seed(*b"p5/cyd-noise-static-dev-seed-3
 /// Ed25519 signing seed (the announce's signature key). Same warning as [`NOISE_STATIC`].
 const SIGNING_SEED: [u8; 32] = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", IDENTITY_GEN);
 
-/// The nickname peers see in our announce (24 bytes maximum in `Identity`). Short on
-/// purpose: it travels in every announce and a phone shows it in a list. It carries the
-/// generation so that two identities in one phone's list are told apart by eye.
-const NICKNAME: &str = "cyd2";
+/// The nickname peers see in our announce (24 bytes maximum in `Identity`, truncated on a
+/// character boundary if longer). Short on purpose: it travels in every announce and a phone
+/// shows it in a list. Override with `BITCHAT_NICKNAME=c1` so two boards are told apart by eye
+/// in the same peer list — the generation above separates them cryptographically, this is what
+/// makes the separation readable.
+const NICKNAME: &str = match option_env!("BITCHAT_NICKNAME") {
+    Some(nickname) => nickname,
+    None => "cyd2",
+};
 
 // ---------------------------------------------------------------------------
 // Types
