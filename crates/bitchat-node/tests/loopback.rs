@@ -958,3 +958,52 @@ fn a_restarted_handshake_is_answered_again() {
     assert_eq!(board.session_count(), 1);
     assert_eq!(phone.session_count(), 1);
 }
+
+/// Both handshake replies must carry a **whole PKCS#7 block** as their payload token.
+///
+/// XX states no length for the payload: the receiver takes whatever is left after the keys and
+/// unpads it, which means an empty plaintext is not a run of padding it can read. A stock peer
+/// sends a block, and the seventh/eighth `p5` flashes showed ours being answered with silence
+/// on message 2 and message 3 alike — the only field we left at zero bytes
+/// (`docs/bringup-log.md` §6k).
+#[test]
+fn handshake_replies_carry_a_whole_padding_block() {
+    let mut phone = node(0x81, "phone");
+    let mut board = node(0x82, "board");
+    let peer = board.peer_id();
+    let mut frame = [0u8; 256];
+    let mut out = [0u8; 256];
+
+    let n = phone
+        .begin_handshake(&peer, [0x31; 32], 1_766_000_000_000, &mut frame)
+        .expect("message 1");
+    // Message 1 is cleartext and stays empty: the app's own message 1 is exactly 32 bytes.
+    assert_eq!(
+        n, 62,
+        "message 1 is 30 bytes of frame plus the 32-byte ephemeral"
+    );
+
+    let (event, msg2) = deliver(&mut board, &frame[..n], 0x41, &mut out);
+    assert!(
+        matches!(event, Event::Handshake { step: 1, .. }),
+        "got {event:?}"
+    );
+    let msg2_frame = frame::decode(&msg2).expect("decode message 2");
+    assert_eq!(
+        msg2_frame.payload.len(),
+        32 + 48 + 32,
+        "e(32) + encrypted static(48) + a 16-byte padding block and its tag"
+    );
+
+    let (event, msg3) = deliver(&mut phone, &msg2, 0x42, &mut out);
+    assert!(
+        matches!(event, Event::Handshake { step: 2, .. }),
+        "got {event:?}"
+    );
+    let msg3_frame = frame::decode(&msg3).expect("decode message 3");
+    assert_eq!(
+        msg3_frame.payload.len(),
+        48 + 32,
+        "encrypted static(48) + a 16-byte padding block and its tag"
+    );
+}
