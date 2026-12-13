@@ -330,10 +330,20 @@ peer, and the only reference implementation we can talk to. Plan of record:
    `0x04 courierEnvelope`, `0x23 boardPost`) are implemented and host-tested in
    `crates/bitchat-proto` (§4 item 6); the compressed-payload decision is closed both ways
    (decode yes, emit no — §4 item 8).
-5. **P6** — the transport half is proven on the board (two boards messaging each other and the
-   phone at once, §6zc; receipts sent and logged). What P6 still owes, per `05` §3: **channel
-   selection** (hashtag in the public text) and **group chats** (`0x25` + inner `0x06`/`0x07`),
-   plus the flooding policy for announces/public messages and persistence (NVS identity).
+5. **P6 — done 2026-12-13** (commits eccad91, 25f6abf): relay/flooding of announces and public
+   messages (Event::Peer/Public now carry the relay TTL and p5 forwards them — verified on air:
+   c1 `pub #bench …` → c2 logged it and relayed the frame to the phone's link), channel
+   selection (`pub [#channel] <text>` posts the SHA-256 digest with the hashtag in front;
+   received posts log `channel=#…`), and group chats (`0x25` frames with a ChaCha20-Poly1305
+   envelope and Ed25519 signatures inside, shared-key table, `gnew`/`gjoin`/`gdm` — verified
+   board-to-board: c2 decrypted c1's group message). Still owed by P6/P8: persistence (NVS
+   identity, group keys, favourites) and the invite/key-update (inner 0x06/0x07) path — the
+   console `gjoin` stands in for now.
+6. **P7 — done 2026-12-13** (commit after that): the touch UI behind `BITCHAT_UI=1` — peer
+   list, message log, on-screen keyboard, SND sends a DM to the tapped peer or a public digest.
+   Boots clean with the mesh live; heap lowered to 32 KiB because the UI future shares the main
+   stack (the 36 KiB build tripped the stack guard). Remaining for a real product UI: channel
+   picker, group picker, settings screen, and NVS persistence so identity survives a reboot.
 6. **Link stability + proactive XX, done 2026-12-13** (`bringup-log.md` §6z): the phone was
    recycling our central-role link every ~15–30 s because we kept advertising while linked and
    its scheduler answers a re-discovered peer with `cancelStaleConnection`; the peripheral role
