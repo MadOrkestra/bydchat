@@ -648,10 +648,6 @@ const fn yes_no(value: bool) -> &'static str {
 
 static CLOCK: NonReentrantMutex<Clock> = NonReentrantMutex::new(Clock::new());
 
-/// Whether the one-shot public hello has been posted since boot. A `static` rather than a loop
-/// local so a reconnect cannot post a second one (`POST_HELLO`).
-static HELLO_SENT: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
-
 /// When we last opened a Noise handshake (boot ms), so a peer that announces every few seconds
 /// does not get one every time. See the `Event::Peer` handler.
 static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(None);
@@ -1609,34 +1605,6 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                     since_ms += POLL_PERIOD.as_millis() as u32;
                     if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
                         since_ms = 0;
-                        // Once **per boot** (not per link: a reconnect is not a reason to post
-                        // again) and only after the peer has stamped a frame, so the stamp is
-                        // inside its ±120 s window. `POST_HELLO` is off by default — see there.
-                        if POST_HELLO
-                            && !HELLO_SENT.with(|sent| *sent)
-                            && CLOCK.with(|clock| clock.synced())
-                        {
-                            HELLO_SENT.with(|sent| *sent = true);
-                            match public_hello(&mut out) {
-                                Some(len) if len <= write_limit(mtu) => {
-                                    p5!(
-                                        "public: sending \"{}\" to {:?} ({} bytes, att_mtu={})",
-                                        ascii(HELLO),
-                                        peer,
-                                        len,
-                                        mtu
-                                    );
-                                    send_peripheral(&server, stack, mtu, &out[..len]).await;
-                                }
-                                Some(len) => p5!(
-                                    "public: {} bytes does not fit one write ({} at att_mtu={}) — dropped",
-                                    len,
-                                    write_limit(mtu),
-                                    mtu
-                                ),
-                                None => HELLO_SENT.with(|sent| *sent = false),
-                            }
-                        }
                         match announce_frame(&mut announce) {
                             Some(len) => {
                                 announce_len = len;
@@ -2168,31 +2136,6 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     since_ms += POLL_PERIOD.as_millis() as u32;
                     if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 {
                         since_ms = 0;
-                        if POST_HELLO
-                            && !HELLO_SENT.with(|sent| *sent)
-                            && CLOCK.with(|clock| clock.synced())
-                        {
-                            HELLO_SENT.with(|sent| *sent = true);
-                            match public_hello(&mut out) {
-                                Some(len) if len <= write_limit(mtu) => {
-                                    p5!(
-                                        "public: sending \"{}\" to {:?} ({} bytes, att_mtu={})",
-                                        ascii(HELLO),
-                                        peer,
-                                        len,
-                                        mtu
-                                    );
-                                    send_central(&client, handle, mtu, &out[..len]).await;
-                                }
-                                Some(len) => p5!(
-                                    "public: {} bytes does not fit one write ({} at att_mtu={}) — dropped",
-                                    len,
-                                    write_limit(mtu),
-                                    mtu
-                                ),
-                                None => HELLO_SENT.with(|sent| *sent = false),
-                            }
-                        }
                         match announce_frame(&mut announce) {
                             Some(len) => {
                                 p5!(
@@ -2272,45 +2215,6 @@ fn announce_frame(out: &mut [u8]) -> Option<usize> {
         }
         None => {
             p5!("announce: the node is not initialised");
-            None
-        }
-    }
-}
-
-/// Whether to post [`HELLO`] unprompted. **Off**, and it stays off unless someone is proving
-/// the public-chat path on purpose.
-///
-/// It did its job: the third `p5` run put this text in a stock app's public chat, which is P6's
-/// acceptance criterion for the send direction (`docs/bringup-log.md` §6e). But a public message
-/// is not a probe, it is a message in a channel other people read, and bitchat has **no delete**
-/// — `docs/research/03` §3.2's type table has no unsend or retraction of any kind, so a posted
-/// message cannot be taken back from a peer's chat. One hello per flash is still a hello per
-/// flash, and flashing is what we do all day.
-const POST_HELLO: bool = false;
-
-/// What we post if [`POST_HELLO`] is on. Kept short: it fits one ATT write without fragmentation
-/// at any negotiated MTU above 40.
-const HELLO: &[u8] = b"hello from bitchat-cyd (P5)";
-
-/// Build our public hello into `out`, returning its length.
-///
-/// The payload is raw text and the frame is signed with the identity's Ed25519 key
-/// (research/03 §4 [S35], §7 point 6), which is what makes the phone attribute the message to
-/// the peer it already tabled from our announce. `preimage` is the same 2 KB scratch the
-/// announce uses and is only touched here.
-fn public_hello(out: &mut [u8]) -> Option<usize> {
-    let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
-    // TTL 7 is the mesh's default (research/03 §4: announcements and messages start at 7 and a
-    // relay decrements it); a direct neighbour is one hop, so the value only matters if a third
-    // peer ever repeats it.
-    match node(|n| n.send_public(HELLO, wall_ms(), 7, &mut preimage, out)) {
-        Some(Ok(len)) => Some(len),
-        Some(Err(e)) => {
-            p5!("public: build failed: {:?}", e);
-            None
-        }
-        None => {
-            p5!("public: the node is not initialised");
             None
         }
     }
