@@ -53,12 +53,17 @@
 //!
 //! # Known gaps, recorded rather than papered over
 //!
-//! * **Nothing is relayed, for two independent reasons.** With one board and one phone there is
-//!   never a second link to forward to (`docs/STATUS.md` §3), so `Action::Relay` only ever
-//!   reaches the "no second link" log line; and `bitchat-node` reports an announce or a public
-//!   message that is for us as `Peer`/`Public` without a relay instruction, so those are not
-//!   flooded even when a link exists. `Event::Relay` is raised for a frame addressed to somebody
-//!   else, which is what a fragmented set now reaches too.
+//! * **The peripheral role serves two links** ([`SLOTS`]): the peer that dials us first takes slot 0
+//!   and, while that one is being served, the role advertises once more and serves a second peer on
+//!   slot 1. That is what lets a board hold the phone *and* the other board at once, the 3-device
+//!   mesh, and it is also why every send on a peripheral link goes through
+//!   `Characteristic::notify_raw` on that link's own `GattConnection` rather than
+//!   `AttributeServer::notify`, which would notify *every* subscribed peer. The central role still
+//!   serves one link at a time. A relay is parked for the first up slot of the other role
+//!   (`Stats::relay_target`), and with only one peer in the room `Action::Relay` still only ever
+//!   reaches the "no other link" line; `bitchat-node` reports an announce or a public message that
+//!   is for us as `Peer`/`Public` without a relay instruction, so those are not flooded even when a
+//!   link exists.
 //! * **Identity is compiled in.** `NOISE_STATIC` and `SIGNING_SEED` are constants, so every
 //!   flash of this binary is the same peer and the secret is in the image. NVS
 //!   (`docs/STATUS.md` §4 decision 2) is the next step. The generation and the nickname can be
@@ -67,8 +72,10 @@
 //! * **The announce timestamp is boot-relative milliseconds.** There is no RTC and no SNTP
 //!   yet, so a stock peer's `±120 s` freshness window (research/03 §7 point 9) will likely
 //!   discard our frames. Nothing here fakes a clock.
-//! * **Two links are untestable here** (one board, one phone — `docs/STATUS.md` §3). The
-//!   relay path exists and logs, but in practice only ever prints "no second link".
+//! * **Two peripheral links are new and unverified on hardware.** The two-slot role is proven only
+//!   by `cargo +esp build` and clippy: the controller's `max_connections(2)`, one advertiser at a
+//!   time and per-peer CCCD tables are the parts that can only be settled on the bench, and the
+//!   `peripheral0=`/`peripheral1=` fields in the status line are what would show it working.
 //! * BLE behaviour on the board is **unverified** for this binary: it builds and passes
 //!   clippy in the sandbox, and nothing here has been flashed.
 //!
@@ -372,15 +379,19 @@ struct Stats {
     adv_reports: u32,
     /// Reports that carried our 128-bit service UUID.
     adv_matches: u32,
-    /// Link-role bookkeeping: is a link up in each role, and what MTU did it get.
-    central_up: bool,
-    central_mtu: u16,
-    peripheral_up: bool,
-    peripheral_mtu: u16,
+    /// Link bookkeeping, one entry per [`LinkId`]: is that slot serving somebody, and what MTU
+    /// did it get. Two peripheral slots are why this is a table and not a pair of bools — a
+    /// board has to hold the phone *and* the other board at once, and they are different links
+    /// with different MTUs and different peers.
+    slot_up: [bool; ROLE_SLOTS],
+    slot_mtu: [u16; ROLE_SLOTS],
     /// Connect attempts and their outcome.
     connects: u32,
     connect_failures: u32,
     disconnects: u32,
+    /// Connections that arrived when no slot (or no controller link) was free, so they were hung
+    /// up on immediately instead of being left to time out in the peer's service discovery.
+    link_refused_full: u32,
     /// Values written into our characteristic (frames from a peripheral peer).
     gatt_writes: u32,
     gatt_write_bytes: u32,
@@ -394,6 +405,8 @@ struct Stats {
     linked: [Option<Address>; CONNECTIONS_MAX],
     /// Discovery reports ignored because that peer is already linked.
     linked_skips: u32,
+    /// Peers skipped because a bench policy named a different one.
+    dial_only_skips: u32,
     /// Address of the first matching advertiser, waiting for the central task.
     candidate: Option<Address>,
     /// Our own BLE address, so a report of ourselves is not mistaken for a peer.
@@ -420,19 +433,19 @@ impl Stats {
         Self {
             adv_reports: 0,
             adv_matches: 0,
-            central_up: false,
-            central_mtu: 0,
-            peripheral_up: false,
-            peripheral_mtu: 0,
+            slot_up: [false; ROLE_SLOTS],
+            slot_mtu: [0; ROLE_SLOTS],
             connects: 0,
             connect_failures: 0,
             disconnects: 0,
+            link_refused_full: 0,
             gatt_writes: 0,
             gatt_write_bytes: 0,
             packets_completed: 0,
             peak_links: 0,
             linked: [None; CONNECTIONS_MAX],
             linked_skips: 0,
+            dial_only_skips: 0,
             candidate: None,
             self_addr: None,
             frames_in: 0,
@@ -446,15 +459,82 @@ impl Stats {
         }
     }
 
+    /// How many links are up, over every role and slot: what the controller's
+    /// [`CONNECTIONS_MAX`] limits.
     const fn links(&self) -> u8 {
-        self.central_up as u8 + self.peripheral_up as u8
+        let mut up = 0;
+        let mut index = 0;
+        while index < ROLE_SLOTS {
+            if self.slot_up[index] {
+                up += 1;
+            }
+            index += 1;
+        }
+        up
     }
 
-    const fn up(&self, role: LinkRole) -> bool {
-        match role {
-            LinkRole::Central => self.central_up,
-            LinkRole::Peripheral => self.peripheral_up,
+    /// Is this specific link serving a peer?
+    const fn up(&self, link: LinkId) -> bool {
+        self.slot_up[link.index()]
+    }
+
+    /// The ATT MTU that link negotiated (0 while it is down).
+    const fn mtu(&self, link: LinkId) -> u16 {
+        self.slot_mtu[link.index()]
+    }
+
+    /// Peripheral slots that are free right now. Zero is the answer that stops the advertiser.
+    const fn free_peripheral_slots(&self) -> u8 {
+        let mut free = 0;
+        let mut slot = 0;
+        while slot < SLOTS {
+            if !self.slot_up[LinkId::peripheral(slot as u8).index()] {
+                free += 1;
+            }
+            slot += 1;
         }
+        free
+    }
+
+    /// Whether a connection offered to `link` could actually be served.
+    ///
+    /// Two independent limits, and both have to hold: the controller has [`CONNECTIONS_MAX`]
+    /// aggregate link slots, and this firmware runs exactly one serve future per slot. A link
+    /// offered past either limit is one nobody can serve, and the peer does not learn that until
+    /// its GATT service discovery times out ~20 s later (`c1: P5 gatt: service discovery failed
+    /// on the central link: BleHost(Timeout)`, 2026-12-13 — the bug this gating removes).
+    const fn can_offer(&self, link: LinkId) -> bool {
+        !self.up(link) && (self.links() as usize) < CONNECTIONS_MAX
+    }
+
+    /// Where a frame that arrived on `from` may be relayed to, if anywhere.
+    ///
+    /// The first up slot of the *other* role, in slot order, so the choice is deterministic and
+    /// a two-board-plus-phone room forwards to the phone's link first (it is the peer the
+    /// advertiser accepted as slot 0). A frame is never parked for the link it arrived on.
+    const fn relay_target(&self, from: LinkId) -> Option<LinkId> {
+        // Prefer the other role — that is the classic two-link relay (phone on one role, the
+        // other board on the other). But when both links live in the same role (two peers both
+        // dialled in as peripheral, which is what happens when a phone holds one board's
+        // peripheral slot), the frame must still leave on the *other* link of that role rather
+        // than be dropped: a mesh that only relays across roles is not a mesh.
+        let other = from.role.other();
+        let mut slot = 0;
+        while slot < SLOTS {
+            let link = LinkId::slot(other, slot as u8);
+            if self.up(link) {
+                return Some(link);
+            }
+            slot += 1;
+        }
+        let mut index = 0;
+        while index < ROLE_SLOTS {
+            if index != from.index() && self.up(LinkId::from_index(index)) {
+                return Some(LinkId::from_index(index));
+            }
+            index += 1;
+        }
+        None
     }
 }
 
@@ -464,15 +544,51 @@ fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
     STATS.with(f)
 }
 
-/// The two BLE roles. Also the direction a frame is sent in, which is why the relay slot is
-/// keyed on it.
+// ---------------------------------------------------------------------------
+// Logging. Every line starts with `P5 ` so a run can be grepped out of an `espflash
+// monitor` session — the same convention as `p3`'s `P3 `.
+// ---------------------------------------------------------------------------
+
+macro_rules! p5 {
+    ($($arg:tt)*) => {
+        esp_println::println!("P5 {}", format_args!($($arg)*))
+    };
+}
+
+/// The two BLE roles. A role is a *direction*, not a link: the console's `dmc`/`dmp` name it,
+/// and each role owns [`SLOTS`] links.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LinkRole {
     Central,
     Peripheral,
 }
 
+/// Links each role can serve at once.
+///
+/// Two for the peripheral role, because the peer that dials a board and the peer that board dials
+/// are different devices that can be in the room at the same time: the phone connects to both
+/// boards (each board serves it as peripheral), and then c1 dials c2 as central. A one-slot
+/// peripheral role is what made that impossible — c2's peripheral slot was already carrying the
+/// phone, so c1's new link got an HCI connection and then no GATT server, and its service
+/// discovery failed with `BleHost(Timeout)` after ~20 s (2026-12-13, `docs/bringup-log.md`).
+///
+/// The central role keeps one slot: two peripheral slots plus one central is what a three-device
+/// mesh needs, and [`CONNECTIONS_MAX`] (the controller's own limit) is 2 links anyway.
+const SLOTS: usize = 2;
+
+/// Entries in every per-link table: one role block per [`LinkRole`], [`SLOTS`] wide in total.
+/// `LinkId::index()` is what keeps the two numbers in step.
+const ROLE_SLOTS: usize = 2 * SLOTS;
+
 impl LinkRole {
+    /// First index of this role's block in the per-link tables.
+    const fn base(self) -> usize {
+        match self {
+            LinkRole::Central => 0,
+            LinkRole::Peripheral => SLOTS,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             LinkRole::Central => "central",
@@ -480,11 +596,95 @@ impl LinkRole {
         }
     }
 
-    /// The other role — i.e. where a frame that arrived on this one may be relayed to.
+    /// The other role — i.e. the direction a frame that arrived in this one may be relayed to.
     const fn other(self) -> Self {
         match self {
             LinkRole::Central => LinkRole::Peripheral,
             LinkRole::Peripheral => LinkRole::Central,
+        }
+    }
+
+    /// This role's links, in slot order, for the console's "first slot that can take it" lookups.
+    const fn links(self) -> [LinkId; SLOTS] {
+        let mut links = [LinkId::slot(self, 0); SLOTS];
+        let mut slot = 0;
+        while slot < SLOTS {
+            links[slot] = LinkId::slot(self, slot as u8);
+            slot += 1;
+        }
+        links
+    }
+}
+
+/// One specific link: a role **and** the slot inside that role.
+///
+/// Everything that used to be keyed by [`LinkRole`] alone — the peer of the established session,
+/// the console's queued frame, the relay slot, the per-link state in [`Stats`] — is keyed by this
+/// instead. The role alone cannot tell two peripheral peers apart, and telling them apart is the
+/// whole point: a frame sealed for the phone must not leave over the other board's link, and two
+/// links have two MTUs, so one MTU field per role reported the wrong number whenever the phone
+/// (251) and a peer at the ATT default (23) were both connected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct LinkId {
+    role: LinkRole,
+    slot: u8,
+}
+
+impl LinkId {
+    /// The central role's `slot` (only slot 0 is ever used: the central role serves one link).
+    const fn central(slot: u8) -> Self {
+        Self {
+            role: LinkRole::Central,
+            slot,
+        }
+    }
+
+    /// Peripheral slot `slot`: 0 is the peer the advertiser accepted first, 1 the second.
+    const fn peripheral(slot: u8) -> Self {
+        Self {
+            role: LinkRole::Peripheral,
+            slot,
+        }
+    }
+
+    const fn slot(role: LinkRole, slot: u8) -> Self {
+        Self { role, slot }
+    }
+
+    /// Index into every per-link table. Roles and slots do not overlap, so this is injective.
+    const fn index(self) -> usize {
+        self.role.base() + self.slot as usize
+    }
+
+    const fn role(self) -> LinkRole {
+        self.role
+    }
+
+    const fn slot_of(self) -> u8 {
+        self.slot
+    }
+
+    /// Inverse of [`LinkId::index`].
+    const fn from_index(index: usize) -> Self {
+        let role = if index < LinkRole::Central.base() + SLOTS {
+            LinkRole::Central
+        } else {
+            LinkRole::Peripheral
+        };
+        Self {
+            role,
+            slot: (index - role.base()) as u8,
+        }
+    }
+
+    /// One word for a log line (`central0`, `peripheral1`), so an action can be attributed to a
+    /// link without printing two fields that a reader has to join up.
+    const fn label(self) -> &'static str {
+        match (self.role, self.slot) {
+            (LinkRole::Central, 0) => "central0",
+            (LinkRole::Central, _) => "central1",
+            (LinkRole::Peripheral, 0) => "peripheral0",
+            (LinkRole::Peripheral, _) => "peripheral1",
         }
     }
 }
@@ -520,18 +720,10 @@ fn is_linked(addr: Address) -> bool {
 }
 
 /// Record a link going up/down and return the new link count.
-fn set_link(role: LinkRole, up: bool, mtu: u16) -> u8 {
+fn set_link(link: LinkId, up: bool, mtu: u16) -> u8 {
     stats(|s| {
-        match role {
-            LinkRole::Central => {
-                s.central_up = up;
-                s.central_mtu = if up { mtu } else { 0 };
-            }
-            LinkRole::Peripheral => {
-                s.peripheral_up = up;
-                s.peripheral_mtu = if up { mtu } else { 0 };
-            }
-        }
+        s.slot_up[link.index()] = up;
+        s.slot_mtu[link.index()] = if up { mtu } else { 0 };
         let links = s.links();
         if up && links > s.peak_links {
             s.peak_links = links;
@@ -540,14 +732,11 @@ fn set_link(role: LinkRole, up: bool, mtu: u16) -> u8 {
     })
 }
 
-fn set_mtu(role: LinkRole, mtu: u16) {
-    stats(|s| match role {
-        LinkRole::Central => s.central_mtu = mtu,
-        LinkRole::Peripheral => s.peripheral_mtu = mtu,
-    });
+fn set_mtu(link: LinkId, mtu: u16) {
+    stats(|s| s.slot_mtu[link.index()] = mtu);
 }
 
-/// How many links are currently up (0, 1 or 2).
+/// How many links are currently up (0, 1 or 2 — [`CONNECTIONS_MAX`]).
 fn links_up() -> u8 {
     stats(|s| s.links())
 }
@@ -557,13 +746,18 @@ fn links_up() -> u8 {
 struct Snapshot {
     links: u8,
     peak_links: u8,
-    central_up: bool,
-    central_mtu: u16,
-    peripheral_up: bool,
-    peripheral_mtu: u16,
+    /// Per-link state, indexed by [`LinkId::index`]: `slot_up` says whether that slot is serving
+    /// somebody, `slot_mtu` what it negotiated. The status line prints one `slot=up(mtu=N)` per
+    /// entry, which is how a run shows the phone and the other board side by side.
+    slot_up: [bool; ROLE_SLOTS],
+    slot_mtu: [u16; ROLE_SLOTS],
     adv_reports: u32,
     adv_matches: u32,
     linked_skips: u32,
+    /// Peers skipped because a bench policy named a different one.
+    dial_only_skips: u32,
+    /// Connections hung up on because no slot was free to serve them.
+    link_refused_full: u32,
     connects: u32,
     connect_failures: u32,
     disconnects: u32,
@@ -583,13 +777,13 @@ fn snapshot() -> Snapshot {
     stats(|s| Snapshot {
         links: s.links(),
         peak_links: s.peak_links,
-        central_up: s.central_up,
-        central_mtu: s.central_mtu,
-        peripheral_up: s.peripheral_up,
-        peripheral_mtu: s.peripheral_mtu,
+        slot_up: s.slot_up,
+        slot_mtu: s.slot_mtu,
         adv_reports: s.adv_reports,
         adv_matches: s.adv_matches,
         linked_skips: s.linked_skips,
+        dial_only_skips: s.dial_only_skips,
+        link_refused_full: s.link_refused_full,
         connects: s.connects,
         connect_failures: s.connect_failures,
         disconnects: s.disconnects,
@@ -607,20 +801,21 @@ fn snapshot() -> Snapshot {
 }
 
 // ---------------------------------------------------------------------------
-// The relay slot: one frame the mesh asked us to forward, waiting for the *other* role's
-// task to pick it up.
+// The relay slot: one frame the mesh asked us to forward, waiting for the destination link's
+// serve future to pick it up.
 //
-// The two roles are separate futures with no channel between them, and adding one would
-// mean another dependency for a path this desk cannot even test (two links need two peers,
-// `docs/STATUS.md` §3). So the frame parks here — sized for the largest frame a write can
-// carry — and the other task drains it on its [`POLL_PERIOD`] tick. One slot is enough:
-// nothing is forwarded until it has been sent, and the mesh decremented the TTL before
-// parking, exactly as it does for a frame we do not relay ourselves.
+// The links are separate futures with no channel between them, and adding one would mean
+// another dependency. So the frame parks here — sized for the largest frame a write can carry —
+// and the destination link drains it on its [`POLL_PERIOD`] tick. One slot is enough for the
+// common case: nothing is forwarded until it has been sent, and the mesh decremented the TTL
+// before parking, exactly as it does for a frame we do not relay ourselves. With two peripheral
+// links the single slot can be needed by two destinations within one tick; [`relay_park`] then
+// counts the frame it displaced rather than dropping it silently.
 // ---------------------------------------------------------------------------
 
 struct RelaySlot {
-    /// Role that should send what is in `bytes`, or `None` when the slot is empty.
-    for_role: Option<LinkRole>,
+    /// Link that should send what is in `bytes`, or `None` when the slot is empty.
+    for_link: Option<LinkId>,
     len: usize,
     bytes: [u8; FRAME_BUF],
 }
@@ -628,7 +823,7 @@ struct RelaySlot {
 impl RelaySlot {
     const fn new() -> Self {
         Self {
-            for_role: None,
+            for_link: None,
             len: 0,
             bytes: [0u8; FRAME_BUF],
         }
@@ -637,26 +832,45 @@ impl RelaySlot {
 
 static RELAY: NonReentrantMutex<RelaySlot> = NonReentrantMutex::new(RelaySlot::new());
 
-/// Park `bytes` for `for_role`, replacing anything already there.
-fn relay_park(for_role: LinkRole, bytes: &[u8]) {
+/// Park `bytes` for `for_link`, replacing anything already there.
+///
+/// One 1088-byte buffer, keyed by destination link rather than by destination role. Two peripheral
+/// slots make a *table* of those buffers sound tidier, but it would put 3.3 KB of `.bss` on a
+/// board where `.bss` and the 46,624-byte main stack share one DRAM region, for a path that has
+/// never carried a frame in anger — so the slot stays single and says out loud when it has to
+/// choose. The destination link drains it on its next [`POLL_PERIOD`] tick (200 ms), which is
+/// normally long before another frame wants the slot.
+fn relay_park(for_link: LinkId, bytes: &[u8]) {
     let len = core::cmp::min(bytes.len(), FRAME_BUF);
+    // A frame already waiting for a *different* link is lost to the overwrite: count it instead of
+    // pretending it was forwarded. (Same link: the newer frame is the one worth sending.)
+    let displaced = RELAY.with(|slot| slot.for_link.filter(|held| *held != for_link));
+    if let Some(held) = displaced {
+        stats(|s| s.relay_dropped += 1);
+        p5!(
+            "relay: dropping {} bytes parked for the {} link — the {} link needs the one relay slot first",
+            RELAY.with(|slot| slot.len),
+            held.label(),
+            for_link.label()
+        );
+    }
     stats(|s| s.relay_parked += 1);
     RELAY.with(|slot| {
         slot.bytes[..len].copy_from_slice(&bytes[..len]);
         slot.len = len;
-        slot.for_role = Some(for_role);
+        slot.for_link = Some(for_link);
     });
 }
 
-/// Take the parked frame if it is addressed to `role`, copying it into `out`.
-fn relay_take(role: LinkRole, out: &mut [u8]) -> Option<usize> {
+/// Take the parked frame if it is addressed to `link`, copying it into `out`.
+fn relay_take(link: LinkId, out: &mut [u8]) -> Option<usize> {
     RELAY.with(|slot| {
-        if slot.for_role != Some(role) {
+        if slot.for_link != Some(link) {
             return None;
         }
         let len = core::cmp::min(slot.len, out.len());
         out[..len].copy_from_slice(&slot.bytes[..len]);
-        slot.for_role = None;
+        slot.for_link = None;
         slot.len = 0;
         Some(len)
     })
@@ -686,17 +900,6 @@ fn node_init() {
 /// failed before [`node_init`], which is why the call sites log rather than assume).
 fn node<R>(f: impl FnOnce(&mut Node) -> R) -> Option<R> {
     NODE.with(|slot| slot.as_mut().map(f))
-}
-
-// ---------------------------------------------------------------------------
-// Logging. Every line starts with `P5 ` so a run can be grepped out of an `espflash
-// monitor` session — the same convention as `p3`'s `P3 `.
-// ---------------------------------------------------------------------------
-
-macro_rules! p5 {
-    ($($arg:tt)*) => {
-        esp_println::println!("P5 {}", format_args!($($arg)*))
-    };
 }
 
 /// Longest body text printed on one line. Enough for a chat message, short enough that one
@@ -741,6 +944,11 @@ fn ascii(bytes: &[u8]) -> &str {
 /// `yes`/`no`, so a state is one word to grep rather than a bool's spelling.
 const fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
+}
+
+/// `up`/`down`, the link-state spelling the status line has always used.
+const fn up_word(value: bool) -> &'static str {
+    if value { "up" } else { "down" }
 }
 
 // ---------------------------------------------------------------------------
@@ -857,21 +1065,104 @@ static SESSION_JUST_UP: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 /// the window at its cause rather than racing a timer against the peer's patience.
 static ANNOUNCE_AFTER_SYNC: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
 
-/// The peer of the most recent established session, and which link role carries it.
+/// Bench policy: dial only this peer's BLE address, when set.
+///
+/// Why it exists: with a phone in the room, both boards dial *it* first — it advertises the same
+/// bitchat UUID and is the nearest peer — and `p5` then stops advertising while linked, so two of
+/// our own boards cannot find each other at all. That is a policy of a one-board setup, not a
+/// property of bitchat, and on a two-board bench it is the wrong policy. Setting
+/// `BITCHAT_DIAL_ONLY=00:70:07:81:4b:ec` makes a board ignore every peer but that one, so the
+/// boards link to each other and the phone stops being able to interrupt the experiment. Unset
+/// (the default) keeps the product behaviour: dial anything advertising the service.
+///
+/// Addresses are the static random address derived from each board's EFUSE MAC, so they are
+/// stable across flashes: c1 is `6c:c8:40:5c:54:fc`, c2 is `00:70:07:81:4b:ec`.
+const DIAL_ONLY: Option<[u8; 6]> = match option_env!("BITCHAT_DIAL_ONLY") {
+    Some(text) => parse_mac(text.as_bytes()),
+    None => None,
+};
+
+/// Parse `aa:bb:cc:dd:ee:ff` (colons optional) into six bytes, at compile time.
+const fn parse_mac(text: &[u8]) -> Option<[u8; 6]> {
+    let mut bytes = [0u8; 6];
+    let mut out = 0;
+    let mut at = 0;
+    while at < text.len() && out < 6 {
+        if text[at] == b':' || text[at] == b'-' {
+            at += 1;
+            continue;
+        }
+        // Two hex digits per byte; anything else means "no policy", never "policy with zeros".
+        // (`?` is not usable in a const fn, so the match is explicit.)
+        if at + 1 >= text.len() {
+            return None;
+        }
+        let high = match hex_nibble(text[at]) {
+            Some(nibble) => nibble,
+            None => return None,
+        };
+        let low = match hex_nibble(text[at + 1]) {
+            Some(nibble) => nibble,
+            None => return None,
+        };
+        bytes[out] = (high << 4) | low;
+        out += 1;
+        at += 2;
+    }
+    if out == 6 { Some(bytes) } else { None }
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse 16 hex characters into an 8-byte peer id, for the console's `dmto`.
+fn parse_peer_id(text: &str) -> Option<[u8; 8]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut id = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        id[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(id)
+}
+
+/// The peer of the most recent established session, and which link carries it.
 ///
 /// A board with no input path can only ever *answer* a message — which makes it half a client,
 /// and leaves two boards on a bench unable to start a conversation at all. The console is the
 /// missing half: `dm <text>` on UART0 seals a private message to this peer and hands it to the
-/// role loop that owns the link, so the frame leaves through the same `plan_outbound` → fragment
+/// link loop that owns the link, so the frame leaves through the same `plan_outbound` → fragment
 /// → notify/write path an answer takes. A DM is sealed to one peer and never broadcast, so the
 /// digest rule for *public* traffic (AGENTS.md §4) does not apply: only the session peer reads it.
-static LAST_SESSION: NonReentrantMutex<Option<([u8; 8], LinkRole)>> = NonReentrantMutex::new(None);
+static LAST_SESSION: NonReentrantMutex<Option<([u8; 8], LinkId)>> = NonReentrantMutex::new(None);
 
-/// A frame the console queued, waiting for the role loop that owns its link.
+/// The peer of the established session on each link, indexed by [`LinkId::index`].
+///
+/// Keyed by link rather than by role because a board can now hold two peripheral peers at once (a
+/// phone and the other board) as well as a central one, so "the session on the peripheral role" is
+/// ambiguous. `dmc`/`dmp` name the direction and the slot is where the frame then goes.
+static SESSION_PEERS: NonReentrantMutex<[Option<[u8; 8]>; ROLE_SLOTS]> =
+    NonReentrantMutex::new([None; ROLE_SLOTS]);
+
+/// A frame the console queued, waiting for the link loop that owns its link.
 struct Outbound {
     bytes: [u8; OUT_BUF],
     len: usize,
-    role: LinkRole,
+    link: LinkId,
+    /// The peer this frame was sealed for; a link can change hands.
+    peer: [u8; 8],
 }
 
 /// One queued frame at most: the console is a human typing, not a producer, and a deeper queue
@@ -879,8 +1170,8 @@ struct Outbound {
 static OUTBOUND: NonReentrantMutex<Option<alloc::boxed::Box<Outbound>>> =
     NonReentrantMutex::new(None);
 
-/// Hand `frame` to the role loop for `role`. False when one is already queued.
-fn queue_outbound(role: LinkRole, frame: &[u8]) -> bool {
+/// Hand `frame` to the link loop for `link`. False when one is already queued.
+fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
     if frame.len() > OUT_BUF {
         return false;
     }
@@ -891,7 +1182,8 @@ fn queue_outbound(role: LinkRole, frame: &[u8]) -> bool {
         let mut outbound = alloc::boxed::Box::new(Outbound {
             bytes: [0u8; OUT_BUF],
             len: frame.len(),
-            role,
+            link,
+            peer,
         });
         outbound.bytes[..frame.len()].copy_from_slice(frame);
         *slot = Some(outbound);
@@ -899,20 +1191,41 @@ fn queue_outbound(role: LinkRole, frame: &[u8]) -> bool {
     })
 }
 
-/// Take the queued frame if it belongs to `role`.
-fn take_outbound(role: LinkRole) -> Option<alloc::boxed::Box<Outbound>> {
+/// Take the queued frame if it belongs to `link` — and only if that link still holds the session
+/// the frame was sealed for.
+///
+/// The link alone is not enough: between queueing and the next tick the link can end and a
+/// *different* peer can take it (a peripheral slot is reused by whoever dials next), and sending
+/// one peer's sealed message over another's link looks like a delivered message that never arrives
+/// (observed 2026-12-13: `queued a 113 byte DM` with no `pm:` on the other board). Mismatched
+/// frames are dropped, loudly.
+fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
+    let current = SESSION_PEERS.with(|slots| slots[link.index()]);
     OUTBOUND.with(|slot| match slot {
-        Some(outbound) if outbound.role == role => slot.take(),
+        Some(outbound) if outbound.link == link => {
+            if current == Some(outbound.peer) {
+                slot.take()
+            } else {
+                let stale = slot.take();
+                p5!(
+                    "console: dropped a queued frame for {:02x?} — the {} link now carries {:02x?}",
+                    stale.as_ref().map(|out| out.peer),
+                    link.label(),
+                    current
+                );
+                None
+            }
+        }
         _ => None,
     })
 }
 
 /// Retry every parked encrypted frame through the node now that a session exists, sending any
-/// reply through the `$send` expression (which sees the reply as `$reply`). Inlined at each role
+/// reply through the `$send` expression (which sees the reply as `$reply`). Inlined at each link
 /// loop because the send path (`send_peripheral`/`send_central`) borrows that loop's state, and a
 /// generic sink over those borrows does not satisfy the borrow checker.
 macro_rules! drain_stash_here {
-    ($role:expr, $reply:ident = $send:expr) => {{
+    ($link:expr, $reply:ident = $send:expr) => {{
         DRAINING.with(|d| *d = true);
         // One parked frame at a time: copying the whole table to the stack is what overflowed
         // the task stack, so `take_one` hands over a single 512-byte frame.
@@ -928,13 +1241,13 @@ macro_rules! drain_stash_here {
                 tag
             );
             let mut out = [0u8; OUT_BUF];
-            match node_on_frame(&mut buf, len, &mut out, $role) {
+            match node_on_frame(&mut buf, len, &mut out, $link) {
                 Action::Reply(n) => {
                     let $reply = &out[..n];
                     let _ = $send.await;
                 }
                 Action::Relay(n) => {
-                    forward_or_park($role, &buf[..n]);
+                    forward_or_park($link, &buf[..n]);
                 }
                 Action::Nothing => {}
             }
@@ -970,6 +1283,25 @@ static SYNC_ANSWERED_AT: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new
 /// both paths converge on one session. The NoSession/DecryptFailed trigger in the `0x11`
 /// handler remains as the backstop (`docs/bringup-log.md` §6v).
 const INITIATE_XX: bool = true;
+
+/// Whether *we* dial `peer`, or wait to be dialled.
+///
+/// Two nodes that meet at the same moment both dial, and each then waits for a message 2 the
+/// other is not going to send: the handshake deadlocks at step 1 with no session on either side
+/// (c1 and c2, 2026-12-13 — `link up` both ways, `step=1 established=no` twice). The comment above
+/// records upstream's arbiter: **the lower peer ID is the initiator**. That rule was invisible
+/// while the only peer was the app, whose ID happens to sort below ours, so we always dialled and
+/// it always yielded. Two boards of our own have no such luck.
+///
+/// Peer IDs are public — they key every announce — so both sides know the answer and no new frame
+/// is needed. A stock app ignores our arithmetic and dials when it wants; that stays harmless,
+/// because then we simply answer, which is what we do today.
+fn should_dial(peer: &[u8; 8]) -> bool {
+    match node(|n| n.peer_id()) {
+        Some(ours) => ours < *peer,
+        None => false,
+    }
+}
 
 /// Boot-relative milliseconds, the only time this board can measure on its own.
 fn boot_ms() -> u64 {
@@ -1090,8 +1422,11 @@ impl FrameSnapshot {
 /// buffer instead of being a slice (`bitchat_node::Node::on_frame`). `frame` is mutated in
 /// place only where the protocol allows it (a relayed frame's TTL, a rebuilt frame replacing
 /// its fragments); `out` receives a handshake reply, a decrypted body or a delivered public
-/// payload. The two roles differ in how bytes arrive and how they leave, not in what the bytes
-/// mean, so this is shared and the caller acts on the returned [`Action`].
+/// payload. The links differ in how bytes arrive and how they leave, not in what the bytes mean,
+/// so this is shared and the caller acts on the returned [`Action`]. `link` is only used for the
+/// log lines and to file the session peer under the right slot: with two peripheral peers at
+/// once, "which link did this arrive on" is the difference between a diagnosable run and a log
+/// that cannot say who is talking.
 /// The next private-message id: 16 lowercase-hex bytes.
 ///
 /// The id is a UTF-8 string on the wire — upstream uses a UUID and the app's
@@ -1149,7 +1484,7 @@ fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitch
     }
 }
 
-fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRole) -> Action {
+fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId) -> Action {
     // A fresh ephemeral per call: `bitchat-node` injects it rather than generating one (the
     // TRNG is the caller's job) and only uses it to answer a handshake's first message. The
     // hardware RNG is true-random here because the RF subsystem is on (esp-hal 1.3.0 `rng`
@@ -1215,8 +1550,8 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // different number says how that peer pads. Without it the log only says "we
             // answered and nothing came back" (docs/bringup-log.md §6k).
             p5!(
-                "noise: handshake role={} step={} peer={:02x?} in_len={} in_head={:02x?} reply_len={} established={} sessions={}",
-                role.as_str(),
+                "noise: handshake link={} step={} peer={:02x?} in_len={} in_head={:02x?} reply_len={} established={} sessions={}",
+                link.label(),
                 step,
                 peer,
                 in_len,
@@ -1229,9 +1564,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 // A session exists now: parked encrypted frames get one retry through the node
                 // (the role loop runs `drain_stash` once it sees this flag).
                 SESSION_JUST_UP.with(|f| *f = true);
-                // Remember who we can talk to, so the console's `dm` has a destination.
+                // Remember who we can talk to, so the console's `dm` has a destination — both the
+                // most recent and the one per link, because three links can be up at once.
                 if let Some(peer_id) = peer {
-                    LAST_SESSION.with(|slot| *slot = Some((peer_id, role)));
+                    LAST_SESSION.with(|slot| *slot = Some((peer_id, link)));
+                    SESSION_PEERS.with(|slots| slots[link.index()] = Some(peer_id));
                 }
             }
             if len > 0 {
@@ -1241,10 +1578,36 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             }
         }
         Event::Private { from, kind, len } => {
+            // Upstream's receipts: inner 0x03 (delivered) and 0x02 (read), body = the message id
+            // of the message being acknowledged (research/03 §7 Noise payload table). A stock
+            // app sends them when it receives ours; logging them is how a board's own message
+            // becomes visible as delivered instead of guessed at.
+            if kind == inner::TYPE_DELIVERED || kind == inner::TYPE_READ_RECEIPT {
+                let what = if kind == inner::TYPE_DELIVERED {
+                    "delivered"
+                } else {
+                    "read"
+                };
+                p5!(
+                    "pm: from={:02x?} {} receipt for message id {:02x?} ({} bytes)",
+                    from,
+                    what,
+                    &out[..len],
+                    len
+                );
+                return Action::Nothing;
+            }
             let mut text = [0u8; TEXT_LOG];
-            let n = if kind == inner::TYPE_PRIVATE_MESSAGE {
+            let parsed = if kind == inner::TYPE_PRIVATE_MESSAGE {
                 match private_message::PrivateMessage::parse(&out[..len]) {
-                    Ok(message) => sanitise(message.content, &mut text),
+                    Ok(message) => {
+                        let n = sanitise(message.content, &mut text);
+                        // Copied out of `out` so the reply below can reuse that buffer.
+                        let mut id = [0u8; private_message::MAX_CONTENT];
+                        let id_len = message.message_id.len();
+                        id[..id_len].copy_from_slice(message.message_id);
+                        Some((id, id_len, n))
+                    }
                     Err(e) => {
                         p5!(
                             "pm: from={:02x?} kind=0x{:02x} len={} body is not a private message ({:?})",
@@ -1258,26 +1621,33 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                         return Action::Nothing;
                     }
                 }
-            } else if kind == inner::TYPE_AUTHENTICATED_PEER_STATE {
-                // The one frame a stock app sends the instant a session establishes, always and
-                // before anything else: `finalizeNoisePeerAuthentication` emits inner type 0x21
-                // and then drains its queued messages. So this line *is* the verdict on the
-                // handshake, and it is worth its own wording — "no pm yet" and "the session
-                // never came up" are very different reports (`docs/bringup-log.md` §6p).
-                p5!(
-                    "SESSION UP: {:02x?} authenticated us (inner 0x21, {} bytes) — the handshake completed on BOTH sides",
-                    from,
-                    len
-                );
-                return Action::Nothing;
             } else {
-                p5!(
-                    "pm: from={:02x?} kind=0x{:02x} len={} (not a text message, body not decoded)",
-                    from,
-                    kind,
-                    len
-                );
-                return Action::Nothing;
+                None
+            };
+            let (message_id, id_len, n) = match parsed {
+                Some(pair) => pair,
+                None => {
+                    if kind == inner::TYPE_AUTHENTICATED_PEER_STATE {
+                        // The one frame a stock app sends the instant a session establishes, always and
+                        // before anything else: `finalizeNoisePeerAuthentication` emits inner type 0x21
+                        // and then drains its queued messages. So this line *is* the verdict on the
+                        // handshake, and it is worth its own wording — "no pm yet" and "the session
+                        // never came up" are very different reports (`docs/bringup-log.md` §6p).
+                        p5!(
+                            "SESSION UP: {:02x?} authenticated us (inner 0x21, {} bytes) — the handshake completed on BOTH sides",
+                            from,
+                            len
+                        );
+                    } else {
+                        p5!(
+                            "pm: from={:02x?} kind=0x{:02x} len={} (not a text message, body not decoded)",
+                            from,
+                            kind,
+                            len
+                        );
+                    }
+                    return Action::Nothing;
+                }
             };
             p5!(
                 "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
@@ -1296,17 +1666,57 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             let mut content = [0u8; private_message::MAX_CONTENT];
             content[..prefix.len()].copy_from_slice(prefix);
             content[prefix.len()..prefix.len() + echo_len].copy_from_slice(&text[..echo_len]);
-            match seal_text(&from, &content[..prefix.len() + echo_len], out) {
-                Ok(frame_len) => {
+            // And answer with the delivered receipt (inner 0x03, body = *their* message id).
+            // Without it the sender keeps the message queued as pending and our answer shows up
+            // as an unrelated new message — the misaligned replies a stock app shows when
+            // several messages are pending at once. The echo is queued for the next tick and
+            // the receipt goes out now, so the pending state clears first.
+            //
+            // An echo of our own echo is not answered with another echo: two boards that both
+            // do this ping-pong "ack: ack: ack: …" forever (observed on the first two-slot
+            // run, 2026-12-13), so a text that already carries our prefix gets the receipt
+            // only.
+            if !text[..n].starts_with(prefix) {
+                match seal_text(&from, &content[..prefix.len() + echo_len], out) {
+                    Ok(echo_len) => {
+                        if queue_outbound(link, from, &out[..echo_len]) {
+                            p5!(
+                                "pm: queued the {} byte echo to {:02x?} on {} for the next tick",
+                                echo_len,
+                                from,
+                                link.label()
+                            );
+                        } else {
+                            p5!(
+                                "pm: a frame is already queued for {} — the echo is dropped, the receipt still goes",
+                                link.label()
+                            );
+                        }
+                    }
+                    Err(e) => p5!("pm: could not seal the echo: {:?}", e),
+                }
+            }
+            match node(|node| {
+                node.send_private(
+                    &from,
+                    inner::TYPE_DELIVERED,
+                    &message_id[..id_len],
+                    7,
+                    wall_ms(),
+                    out,
+                )
+            }) {
+                Some(Ok(frame_len)) => {
                     p5!(
-                        "pm: replying to {:02x?} ({} byte 0x11 frame, text=\"ack: {}\")",
+                        "pm: delivered receipt to {:02x?} for message id {:02x?} ({} byte 0x11 frame)",
                         from,
-                        frame_len,
-                        ascii(&text[..echo_len])
+                        &message_id[..id_len],
+                        frame_len
                     );
                     return Action::Reply(frame_len);
                 }
-                Err(e) => p5!("pm: could not seal the reply: {:?}", e),
+                Some(Err(e)) => p5!("pm: could not seal the receipt: {:?}", e),
+                None => p5!("pm: no node to seal the receipt with"),
             }
             Action::Nothing
         }
@@ -1355,7 +1765,14 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 None => true,
                 Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
             });
-            if INITIATE_XX && sessions == 0 && (new || due) {
+            // "No session" means no session with *this* peer, not no sessions at all: with a
+            // phone session already up, `sessions == 0` never holds again and this board would
+            // never open a handshake with a second peer — while the tie-break (`should_dial`)
+            // makes the *other* board wait for us. Observed deadlock, 2026-12-13: c2 had the
+            // phone session and never initiated with c1, c1 refused because its peer id sorts
+            // higher, and the c1↔c2 link carried announces but no session.
+            let no_session_with_peer = node(|n| n.session(&peer).is_none()).unwrap_or(true);
+            if INITIATE_XX && no_session_with_peer && (new || due) && should_dial(&peer) {
                 let mut ephemeral = [0u8; 32];
                 Rng::new().read(&mut ephemeral);
                 // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
@@ -1390,7 +1807,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 "relay: frame of {} bytes to forward, ttl now {} (arrived on the {} link)",
                 len,
                 ttl,
-                role.as_str()
+                link.label()
             );
             Action::Relay(len)
         }
@@ -1435,7 +1852,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // the log.
             if let Some(snapshot) = snapshot {
                 p5!(
-                    "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} (ver={} flags=0x{:02x} ttl={} payload={} consumed={}) role={}",
+                    "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} (ver={} flags=0x{:02x} ttl={} payload={} consumed={}) link={}",
                     snapshot.kind,
                     reason,
                     received,
@@ -1445,7 +1862,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                     snapshot.ttl,
                     snapshot.payload_len,
                     snapshot.consumed,
-                    role.as_str()
+                    link.label()
                 );
             } else {
                 p5!(
@@ -1495,12 +1912,15 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                         );
                     }
                 }
-                let sessions = node(|n| n.session_count()).unwrap_or(0);
                 let due = HANDSHAKE_RETRY.with(|last| match *last {
                     None => true,
                     Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
                 });
-                if let (Some(peer), true) = (sender, sessions == 0 && due) {
+                let no_session_with_peer =
+                    node(|n| sender.is_some_and(|p| n.session(&p).is_none())).unwrap_or(false);
+                if let (Some(peer), true) = (sender, no_session_with_peer && due)
+                    && should_dial(&peer)
+                {
                     let mut ephemeral = [0u8; 32];
                     Rng::new().read(&mut ephemeral);
                     match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
@@ -1528,8 +1948,8 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // inner payload that failed to parse, or a handshake that cannot be answered.
             // Recorded, not worked around.
             p5!(
-                "unusable: frame dropped role={} (rebuilt frame larger than FRAME_BUF/OUT_BUF, no session for that sender, or an inner payload that failed to parse)",
-                role.as_str()
+                "unusable: frame dropped link={} (rebuilt frame larger than FRAME_BUF/OUT_BUF, no session for that sender, or an inner payload that failed to parse)",
+                link.label()
             );
             Action::Nothing
         }
@@ -1689,20 +2109,30 @@ fn plan_outbound(
     }
 }
 
-/// Send `bytes` over a peripheral link: one notification if it fits, fragments if not.
+/// Send `bytes` over one peripheral link: one notification if it fits, fragments if not.
 ///
-/// Returns whether the host accepted everything. Note that trouble-host reports success even
-/// when no peer has subscribed to the CCCD, so `true` means "handed to the host"; delivery is
-/// only visible as the peer answering.
-async fn send_peripheral(server: &Server<'_>, stack: &BtStack<'_>, mtu: u16, bytes: &[u8]) -> bool {
-    let handle = server.bitchat.packet.handle;
+/// `conn` is the *specific* connection, not the stack: `AttributeServer::notify` walks every
+/// connection on the stack and notifies each subscribed one, which was correct while only one
+/// peripheral link could exist and is wrong now — a frame sealed for the phone would also be sent to
+/// the other board, which cannot decrypt it and logs it as unusable. `Characteristic::notify_raw` on
+/// a `GattConnection` addresses one peer, and the CCCD check inside it is per peer identity too.
+///
+/// Returns whether the host accepted everything. Note that trouble-host reports success even when no
+/// peer has subscribed to the CCCD, so `true` means "handed to the host"; delivery is only visible as
+/// the peer answering.
+async fn send_peripheral(
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
+    server: &Server<'_>,
+    mtu: u16,
+    bytes: &[u8],
+) -> bool {
     let mut staging = [0u8; FRAGMENT_MAX * FRAGMENT_STRIDE_MAX];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
-        Plan::Single => notify_peripheral(server, stack, handle, bytes).await,
+        Plan::Single => notify_peripheral(conn, server, bytes).await,
         Plan::Fragmented { count } => {
             for (offset, len) in marks[..count].iter().copied() {
-                if !notify_peripheral(server, stack, handle, &staging[offset..offset + len]).await {
+                if !notify_peripheral(conn, server, &staging[offset..offset + len]).await {
                     return false;
                 }
                 stats(|s| s.fragments_out += 1);
@@ -1738,14 +2168,17 @@ async fn send_central(client: &Client<'_>, handle: u16, mtu: u16, bytes: &[u8]) 
     }
 }
 
-/// One notification on our characteristic.
+/// One notification on our characteristic, to this peer only.
+///
+/// `store: false` on purpose: storing would write the outbound frame into the characteristic's
+/// value, which is also where the peer's *inbound* write lands — the frame we last received would be
+/// replaced by the frame we are sending.
 async fn notify_peripheral(
+    conn: &GattConnection<'_, '_, DefaultPacketPool>,
     server: &Server<'_>,
-    stack: &BtStack<'_>,
-    handle: u16,
     bytes: &[u8],
 ) -> bool {
-    match server.notify(stack, handle, bytes).await {
+    match server.bitchat.packet.notify_raw(conn, bytes, false).await {
         Ok(()) => {
             stats(|s| s.frames_out += 1);
             true
@@ -1841,6 +2274,14 @@ impl EventHandler for Events {
                     return (false, s.adv_reports);
                 }
                 s.adv_matches += 1;
+                // Bench policy: when a peer is named, everything else is ignored — not merely
+                // logged — so a phone in the room cannot take the link we came for.
+                if let Some(only) = DIAL_ONLY
+                    && addr != Address::random(only)
+                {
+                    s.dial_only_skips += 1;
+                    return (false, s.adv_reports);
+                }
                 // One ACL per peer: dialling a peer we are already linked to (in either role)
                 // always fails, so it is never a candidate.
                 if s.linked.contains(&Some(addr)) {
@@ -1887,7 +2328,12 @@ static EVENTS: Events = Events;
 // `p3` had 32, which the phone's first announce already overflowed.
 // ---------------------------------------------------------------------------
 
-#[gatt_server]
+/// `connections_max = 2` is not decoration: the generated server keeps **one CCCD table per peer**
+/// (`ClientAttTables<CONN_MAX>`), and the default is 1. With two peers connected, the second
+/// `GattConnection::try_new` → `AttributeServer::connect` finds every slot taken and every one of them
+/// still connected, and fails with `ConnectionLimitReached` — the link would be up with no GATT
+/// server attached, which is the same dead end as the bug this file fixes. Two peers, two tables.
+#[gatt_server(connections_max = 2)]
 struct Server {
     bitchat: BitchatService,
 }
@@ -2123,40 +2569,162 @@ fn console_command(text: &str) {
     let command = text.trim();
     match command {
         "" => {}
-        "help" => p5!("console: dm <text> | status | announce | help"),
+        "help" => p5!(
+            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | status | announce | help"
+        ),
         "status" => console_status(),
         "announce" => {
             ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
             p5!("console: announce requested — it goes out on the next tick of a live link");
         }
-        _ => match command.strip_prefix("dm ") {
-            Some(body) if !body.trim().is_empty() => console_dm(body),
-            _ => p5!("console: unknown command {command:?} (try help)"),
-        },
+        _ => {
+            if let Some(rest) = command.strip_prefix("dmto ") {
+                // `dmto <16 hex chars> <text>`: seal to a peer that is not the last session
+                // peer — the phone while a board-to-board link is up, say. The frame carries
+                // the recipient, so it can leave on any live link and the mesh relays it.
+                let (id_text, body) = match rest.split_once(' ') {
+                    Some(pair) => pair,
+                    None => {
+                        p5!("console: dmto needs a 16-hex-char peer id and some text");
+                        return;
+                    }
+                };
+                match parse_peer_id(id_text) {
+                    Some(peer) => console_dm_to(peer, body),
+                    None => p5!(
+                        "console: {:?} is not a peer id (16 hex chars, e.g. e0abb195b8fc219b)",
+                        id_text
+                    ),
+                }
+                return;
+            }
+            let named = command
+                .strip_prefix("dmc ")
+                .map(|body| (body, Some(LinkRole::Central)))
+                .or_else(|| {
+                    command
+                        .strip_prefix("dmp ")
+                        .map(|body| (body, Some(LinkRole::Peripheral)))
+                })
+                .or_else(|| command.strip_prefix("dm ").map(|body| (body, None)));
+            match named {
+                Some((body, role)) if !body.trim().is_empty() => console_dm(body, role),
+                Some(_) => p5!("console: dm needs some text"),
+                None => p5!("console: unknown command {command:?} (try help)"),
+            }
+        }
     }
 }
 
 fn console_status() {
     let sessions = node(|n| n.session_count()).unwrap_or(0);
     let session = LAST_SESSION.with(|slot| *slot);
+    // One line, one slot per field: the whole point of the second peripheral slot is that a board
+    // can show `peripheral0=up(mtu=251) peripheral1=up(mtu=251)` — the phone and the other board
+    // at the same time — so the console command has to be able to print exactly that.
+    let (c0, p0, p1) = (
+        LinkId::central(0),
+        LinkId::peripheral(0),
+        LinkId::peripheral(1),
+    );
     stats(|st| {
         p5!(
-            "console: links central={} peripheral={} mtu={}/{} sessions={} clock={} session={:?}",
-            st.central_up,
-            st.peripheral_up,
-            st.central_mtu,
-            st.peripheral_mtu,
+            "console: links={} central0={}(mtu={}) peripheral0={}(mtu={}) peripheral1={}(mtu={}) free_peripheral_slots={} sessions={} clock={} session={:?}",
+            st.links(),
+            up_word(st.up(c0)),
+            st.mtu(c0),
+            up_word(st.up(p0)),
+            st.mtu(p0),
+            up_word(st.up(p1)),
+            st.mtu(p1),
+            st.free_peripheral_slots(),
             sessions,
             clock_state(),
             session
         )
     });
+    SESSION_PEERS.with(|slots| {
+        p5!(
+            "console: session peers central0={:02x?} peripheral0={:02x?} peripheral1={:02x?}",
+            slots[c0.index()],
+            slots[p0.index()],
+            slots[p1.index()]
+        )
+    });
 }
 
 /// `dm <text>`: seal a text message to the last session peer and queue it for its link.
-fn console_dm(body: &str) {
-    let Some((peer, role)) = LAST_SESSION.with(|slot| *slot) else {
-        p5!("console: no session yet — dm needs one (watch for SESSION UP)");
+///
+/// `dmc`/`dmp` name a direction, and with [`SLOTS`] peripheral slots a direction is not yet a
+/// link: the first slot of that role with a session wins, and the log line says which one it was
+/// so a DM that lands on the wrong peer is visible rather than mysterious.
+/// Seal a DM to an explicit peer id and queue it on any live link — the frame's recipient field
+/// is what routes it, so with two links up the mesh relays it to the peer that is not on the
+/// link it leaves on.
+fn console_dm_to(peer: [u8; 8], body: &str) {
+    // Prefer the link that actually carries that peer: a DM sealed for the phone must leave
+    // on the phone's link, not on the board-to-board link (where it would only be relayed —
+    // and a relay cannot decrypt or re-seal, so it dies if the relay has no route onward).
+    let link = stats(|s| {
+        let mut index = 0;
+        while index < ROLE_SLOTS {
+            let link = LinkId::from_index(index);
+            if s.up(link) && SESSION_PEERS.with(|slots| slots[link.index()]) == Some(peer) {
+                return Some(link);
+            }
+            index += 1;
+        }
+        let mut index = 0;
+        while index < ROLE_SLOTS {
+            let link = LinkId::from_index(index);
+            if s.up(link) {
+                return Some(link);
+            }
+            index += 1;
+        }
+        None
+    });
+    let Some(link) = link else {
+        p5!("console: no link is up — dmto has nowhere to leave from");
+        return;
+    };
+    let mut end = core::cmp::min(body.len(), private_message::MAX_CONTENT);
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut frame = [0u8; OUT_BUF];
+    match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
+        Ok(len) => {
+            if queue_outbound(link, peer, &frame[..len]) {
+                p5!(
+                    "console: queued a {} byte DM to {:02x?} on the {} link; it leaves on the next tick",
+                    len,
+                    peer,
+                    link.label()
+                );
+            } else {
+                p5!("console: a frame is already queued — wait for it to leave");
+            }
+        }
+        Err(e) => p5!(
+            "console: could not seal the DM to {:02x?}: {:?} (no session with that peer yet)",
+            peer,
+            e
+        ),
+    }
+}
+
+fn console_dm(body: &str, named: Option<LinkRole>) {
+    let chosen = match named {
+        Some(role) => role.links().into_iter().find_map(|link| {
+            SESSION_PEERS
+                .with(|slots| slots[link.index()])
+                .map(|peer| (peer, link))
+        }),
+        None => LAST_SESSION.with(|slot| *slot),
+    };
+    let Some((peer, link)) = chosen else {
+        p5!("console: no session on that link yet — dm needs one (watch for SESSION UP)");
         return;
     };
     // Bound to what one content TLV carries, on a character boundary so the text stays UTF-8.
@@ -2174,12 +2742,12 @@ fn console_dm(body: &str) {
     let mut frame = [0u8; OUT_BUF];
     match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
         Ok(len) => {
-            if queue_outbound(role, &frame[..len]) {
+            if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
-                    "console: queued a {} byte DM to {:02x?} on the {:?} link; it leaves on the next tick",
+                    "console: queued a {} byte DM to {:02x?} on the {} link; it leaves on the next tick",
                     len,
                     peer,
-                    role
+                    link.label()
                 );
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
@@ -2198,9 +2766,37 @@ async fn halt() -> ! {
 }
 
 // ---------------------------------------------------------------------------
-// Peripheral role: advertise the service, accept a connection, serve it, and speak bitchat on
-// it. The GAP half is `p3`'s, unchanged; the new part is that every write into our
-// characteristic is one frame for the node, and every reply leaves as a notification.
+// Peripheral role: TWO slots. Advertise the service, accept a connection, serve it, and speak
+// bitchat on it — twice, because a board has to be able to hold both the phone that dials it and
+// the other board that dials it.
+//
+// Why two slots, in the words of the run that forced it (live logs, 2026-12-13): the phone dials
+// both boards, so each serves it in the peripheral role. Then c1 dials c2 as central and the
+// controller grants the HCI connection — but c2's one peripheral slot is busy with the phone, so
+// nothing attaches the GATT server to the new connection and c1's ATT service discovery times out:
+//
+//   c1: P5 link up: role=central peer=...72.75.236 ... links=2
+//   c1: P5 gatt: service discovery failed on the central link: BleHost(Timeout)
+//
+// A peripheral role that serves one connection at a time can therefore never be linked to another
+// board while a phone holds that role, which is the whole blocker for a three-device mesh. Two
+// slots and a join is the smallest change that ends it: the role becomes
+// `serve(slot 0) ⋈ (accept + serve(slot 1))`, and the central role stays as it was.
+//
+// The one thing the two slots must NOT each have is an advertiser. This controller has a single
+// legacy advertising set and `advertise()` serialises on the host's advertising state, so exactly
+// one advertiser exists at a time: the loop below accepts a first peer, and only then starts
+// advertising for a second. Advertising also stops while the host has no link to spare
+// ([`CONNECTIONS_MAX`]) or no free peripheral slot, so no peer is ever offered a connection nobody
+// would answer — see [`accept_peripheral`].
+//
+// The deliberate side effect, so it is written down rather than rediscovered: we now advertise
+// while a peripheral link is up (that is how a second peer gets in), and a stock app that
+// re-discovers an already-connected peer answers with `cancelStaleConnection`
+// (upstream `BLEConnectionScheduler.swift:138`), which is what recycled our *central* link every
+// 15-30 s when we advertised while centrally linked (`docs/bringup-log.md` §6y). That churn is the
+// price of the second slot; with both links busy the controller has no link to grant the phone's
+// re-discovery, and the central role simply re-dials when one ends.
 // ---------------------------------------------------------------------------
 
 async fn peripheral_role(stack: &BtStack<'_>) {
@@ -2236,372 +2832,533 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         adv_len
     );
 
+    // Two slots, one advertiser, and the nesting is the shape of that constraint: there is no
+    // spawner here (no threads, one executor) and both serves share `&server`, so the two links are
+    // two futures that this one `join` drives.
+    //
+    // Slot 0 is the peer the advertiser accepts first. Slot 1 is the peer accepted *while* slot 0 is
+    // being served. Slot 1's accept loop ends as soon as slot 0's link is gone, which hands control
+    // back to the outer loop so the next connection becomes slot 0 again — that keeps the slot
+    // numbers meaningful across reconnects instead of letting them mean "whoever was here first".
+    // The cost of that choice: a connection arriving in the instant between slot 0 dropping and the
+    // inner loop noticing is not accepted, and the peer retries a second later.
+    //
+    // This build does NOT de-duplicate board-to-board links. Two boards dialling each other
+    // (`central→` in both directions) is expected — BLE dialling is "first matching advertiser not
+    // already linked", and `should_dial` only arbitrates who *opens the Noise handshake*
+    // (2026-12-13 note: "duplicate board-to-board links are expected"). Such a pair costs one of the
+    // two link slots and the second, redundant link is left alone: closing it after the handshake
+    // identifies both ends of the same peer is future work, and two working links beat a new
+    // heuristic that fights the phone for the slot it needs.
+    loop {
+        let Some(first) = accept_peripheral(&mut peripheral, &adv_data[..adv_len], 0).await else {
+            continue;
+        };
+        join(
+            serve_peripheral_link(stack, &server, LinkId::peripheral(0), first),
+            async {
+                loop {
+                    if !stats(|s| s.up(LinkId::peripheral(0))) {
+                        p5!(
+                            "periph: slot 0 is gone — slot 1 stops advertising so the next connection is accepted as slot 0 again"
+                        );
+                        break;
+                    }
+                    let Some(second) =
+                        accept_peripheral(&mut peripheral, &adv_data[..adv_len], 1).await
+                    else {
+                        continue;
+                    };
+                    serve_peripheral_link(stack, &server, LinkId::peripheral(1), second).await;
+                }
+            },
+        )
+        .await;
+        p5!("periph: both peripheral links are down — advertising for a first peer again");
+    }
+}
+
+/// Advertise once and accept one peripheral peer into `slot`, or `None` when this round came to
+/// nothing.
+///
+/// Every gate lives here rather than in the callers, because a connection that arrives when it
+/// cannot be served is the exact failure this change exists to remove: the controller grants the
+/// link, the peer starts ATT service discovery, and nobody ever answers it — 20 s later it reports
+/// `BleHost(Timeout)` (c1 on the bench, 2026-12-13). So advertising only starts while
+/// [`Stats::can_offer`] holds, i.e. this slot is free **and** the controller has a link to spare
+/// ([`CONNECTIONS_MAX`] is 2), and a connection that still arrives — a peer that began dialling a
+/// moment earlier — is hung up on and counted in [`Stats::link_refused_full`].
+///
+/// There is deliberately no timer racing `accept()` any more. The old version wrapped it in
+/// `select(advertiser.accept(), Timer::after(500 ms))` and dropped the advertiser whenever *any*
+/// link was up, which fired every 500 ms for the whole life of a link in both live logs
+/// (`adv: a link came up while advertising — advertiser dropped …`) — and every drop cancels
+/// advertising, so an in-progress connection from a peer was cancelled with it. The gate above
+/// replaces the timer: nothing can invalidate the offer while we wait, because the offer is only
+/// made when the resources it needs are free, and an arrival that races that is refused explicitly
+/// below.
+async fn accept_peripheral<'d>(
+    peripheral: &mut Peripheral<'d, Hci, DefaultPacketPool>,
+    adv_data: &[u8],
+    slot: u8,
+) -> Option<Connection<'d, DefaultPacketPool>> {
+    let link = LinkId::peripheral(slot);
+    // Wait, rather than advertise into a host that cannot serve the connection: with the phone on
+    // slot 0 and a central link up, every link is taken and advertising would only invite a peer to
+    // time out.
+    while !stats(|s| s.can_offer(link)) {
+        Timer::after(POLL_PERIOD).await;
+    }
+
+    let advertiser = match peripheral
+        .advertise(
+            &AdvertisementParameters::default(),
+            Advertisement::ConnectableScannableUndirected {
+                adv_data,
+                scan_data: &[],
+            },
+        )
+        .await
+    {
+        Ok(advertiser) => advertiser,
+        Err(e) => {
+            p5!(
+                "adv: start failed for peripheral slot {}: {:?}; retrying in 1s",
+                slot,
+                e
+            );
+            Timer::after(Duration::from_secs(1)).await;
+            return None;
+        }
+    };
+    p5!(
+        "adv: advertising for peripheral slot {} (links={} of {}, peripheral slots free={})",
+        slot,
+        links_up(),
+        CONNECTIONS_MAX,
+        stats(|s| s.free_peripheral_slots())
+    );
+
+    // A plain `accept()`: it returns when a peer connects, or with an error if the advertiser is
+    // stopped underneath us (`advertiser.accept` consumes the handle, and its `Drop` cancels
+    // advertising). Both outcomes send the caller back here, which re-checks the gate first.
+    let connection = match advertiser.accept().await {
+        Ok(connection) => connection,
+        Err(e) => {
+            p5!(
+                "adv: accept ended on peripheral slot {}: {:?}; advertising again",
+                slot,
+                e
+            );
+            return None;
+        }
+    };
+
+    let peer = connection.peer_address();
+    // Late arrival: the slot was free when we advertised and is not free now (the central role took
+    // the other link, or slot 0 came back while we were waiting). Hanging up says so immediately;
+    // keeping the link would leave the peer in a service discovery that can only time out.
+    if !stats(|s| s.can_offer(link)) {
+        stats(|s| s.link_refused_full += 1);
+        p5!(
+            "adv: refusing {:?} on peripheral slot {} — no slot to serve it (links={} of {}, peripheral slots free={}); disconnected",
+            peer,
+            slot,
+            links_up(),
+            CONNECTIONS_MAX,
+            stats(|s| s.free_peripheral_slots())
+        );
+        connection.disconnect();
+        return None;
+    }
+
+    // Bench policy: this build talks to one named peer, so a third device is hung up on rather than
+    // served. Without it a phone takes a peripheral slot whenever it likes and the other board can
+    // never get in — which is why a two-board test used to require a phone-free room.
+    if let Some(only) = DIAL_ONLY
+        && peer != Address::random(only)
+    {
+        p5!(
+            "adv: refusing {:?} on peripheral slot {} — this build dials only {:?}",
+            peer,
+            slot,
+            Address::random(only)
+        );
+        connection.disconnect();
+        stats(|s| s.dial_only_skips += 1);
+        return None;
+    }
+    Some(connection)
+}
+
+/// Serve one accepted peripheral connection until it ends.
+///
+/// This is the old inline body of `peripheral_role`, moved out so two of them can run at once.
+/// Everything that used to be a role-task local is a local of *this* future, so each link gets its
+/// own frame buffer, node scratch, announce and announce cadence; everything two links must not
+/// share is keyed by `link` — the linked-peer table, the session peer, the relay destination and the
+/// MTU in [`Stats`].
+///
+/// Stack, because it is the scarce resource on this board: about 2.5 KB per link, being `FRAME_BUF`
+/// (1088) plus `OUT_BUF` (1088) plus `ANNOUNCE_BUF` (320), and a future here is storage on the
+/// executor's stack,
+/// which `esp-rtos` puts on the 46,624-byte `.stack` (see [`HEAP_BYTES`]). Two peripheral links plus
+/// the central one is therefore about 7.5 KB of that region, where one peripheral link plus the
+/// central one was about 5 KB. That added 2.5 KB is the price of the second slot and is why these
+/// buffers were not made larger. If the guard ever trips (the panic line reads `write to the stack
+/// guard value on ProCpu`), the next lever is a `Box` for `frame`/`out` — the heap holds ~15 KB free
+/// and `STASH`/`OUTBOUND` already live there — and not a larger `HEAP_BYTES`, which would take the
+/// space straight back out of the stack.
+async fn serve_peripheral_link(
+    stack: &BtStack<'_>,
+    server: &Server<'_>,
+    link: LinkId,
+    connection: Connection<'_, DefaultPacketPool>,
+) {
+    let peer = connection.peer_address();
+    // Both slots are peers of the same board, so the peer table has to hold two addresses; BLE
+    // still allows one ACL per peer, which is what the scan side consults before dialling.
+    mark_linked(peer);
+    let links = set_link(link, true, connection.att_mtu());
+    p5!(
+        "link up: role=peripheral slot={} peer={:?} mtu={} (ATT default until the peer exchanges) links={}",
+        link.slot_of(),
+        peer,
+        connection.att_mtu(),
+        links
+    );
+    link_summary(links);
+
     let packet_handle = server.bitchat.packet.handle;
     let cccd_handle = packet_handle + 1;
 
-    loop {
-        // Advertise only while no link is up. While the central role holds a link to the
-        // phone, our advertisement makes the phone's scanner re-discover us as a peripheral
-        // candidate, and its connection scheduler answers a re-discovered, already-connected
-        // peer with `cancelStaleConnection` (upstream BLEConnectionScheduler.swift:138), which
-        // recycles the central link every ~15-30 s (bring-up log §6y: peripheral-role links
-        // were never dropped, central-role links were terminated 5-9 times per run). Not
-        // advertising while linked keeps the link stable.
-        while links_up() > 0 {
-            Timer::after(Duration::from_millis(500)).await;
+    let conn = match connection.with_attribute_server(server) {
+        Ok(conn) => conn,
+        Err(e) => {
+            p5!(
+                "gatt: attaching the server to the {} link failed: {:?}",
+                link.label(),
+                e
+            );
+            set_link(link, false, 0);
+            unmark_linked(peer);
+            return;
+        }
+    };
+
+    // Per-link buffers. They live in this serve future for the whole link, which is what makes
+    // "one frame per write" possible without a queue: the notify that answers a write is sent
+    // from this task before the next write is looked at. Two links = two sets, which is the
+    // stack cost documented on the function.
+    let mut frame = [0u8; FRAME_BUF];
+    let mut out = [0u8; OUT_BUF];
+
+    // Our announce, built once per link (it carries a timestamp).
+    let mut announce = [0u8; ANNOUNCE_BUF];
+    let mut announce_len = announce_frame(&mut announce).unwrap_or(0);
+    let mut announce_pending = announce_len > 0;
+    let mut announce_waiting_logged = false;
+    let mut since_ms: u32 = 0;
+
+    // 0, not the current MTU: the exchange may already have happened by now (the phone sends
+    // ATT_EXCHANGE_MTU_REQ right after subscribing), and seeding this with the live value
+    // means the `mtu != mtu_seen` branch below never fires — which is exactly why every
+    // `p5` status line said `peripheral=up(mtu=23)` on a link whose MTU was 251.
+    let mut mtu_seen = 0;
+
+    let reason = loop {
+        let mtu = conn.raw().att_mtu();
+        // The ATT MTU only moves when the *peer* sends ATT_EXCHANGE_MTU_REQ, and
+        // trouble-host 0.8 raises no event for that exchange, so it is re-read on every
+        // tick rather than waited for (`p3`'s note; its log shows the phone exchanging
+        // immediately after subscribing).
+        if mtu != mtu_seen {
+            mtu_seen = mtu;
+            set_mtu(link, mtu);
+            p5!(
+                "mtu: {} link negotiated att_mtu={} (one notification carries {} value bytes)",
+                link.label(),
+                mtu,
+                write_limit(mtu)
+            );
+            // A changed MTU means the exchange finished: retry the announce.
+            announce_pending = true;
+            announce_waiting_logged = false;
         }
 
-        let advertiser = match peripheral
-            .advertise(
-                &AdvertisementParameters::default(),
-                Advertisement::ConnectableScannableUndirected {
-                    adv_data: &adv_data[..adv_len],
-                    scan_data: &[],
-                },
-            )
-            .await
-        {
-            Ok(advertiser) => advertiser,
-            Err(e) => {
-                p5!("adv: start failed: {:?}; retrying in 1s", e);
-                Timer::after(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        p5!("adv: advertising, connectable (PEER: this board is discoverable now)");
-
-        // Wait for a connection, re-checking the link count twice a second: if the central
-        // side dials the phone while we are advertising, the timer branch wins, the accept
-        // future is dropped and with it the advertiser (`accept` consumes it and `Drop`
-        // cancels advertising), so we stop being discoverable for the life of that link.
-        let connection = match select(
-            advertiser.accept(),
-            Timer::after(Duration::from_millis(500)),
-        )
-        .await
-        {
-            Either::First(Ok(connection)) => connection,
-            Either::First(Err(e)) => {
-                p5!("adv: accept ended: {:?}; re-advertising", e);
-                continue;
-            }
-            Either::Second(_) => {
-                if links_up() > 0 {
-                    p5!(
-                        "adv: a link came up while advertising — advertiser dropped so the phone does not recycle the link"
-                    );
-                }
-                continue;
-            }
-        };
-        let peer = connection.peer_address();
-        mark_linked(peer);
-        let links = set_link(LinkRole::Peripheral, true, connection.att_mtu());
-        p5!(
-            "link up: role=peripheral peer={:?} mtu={} (ATT default until the peer exchanges) links={}",
-            peer,
-            connection.att_mtu(),
-            links
-        );
-        link_summary(links);
-
-        let conn = match connection.with_attribute_server(&server) {
-            Ok(conn) => conn,
-            Err(e) => {
-                p5!("gatt: attaching the server to the link failed: {:?}", e);
-                set_link(LinkRole::Peripheral, false, 0);
-                unmark_linked(peer);
-                continue;
-            }
-        };
-
-        // Per-link buffers. They live in this role's future for the whole link, which is what
-        // makes "one frame per write" possible without a queue: the notify that answers a
-        // write is sent from this task before the next write is looked at.
-        let mut frame = [0u8; FRAME_BUF];
-        let mut out = [0u8; OUT_BUF];
-
-        // Our announce, built once per link (it carries a timestamp).
-        let mut announce = [0u8; ANNOUNCE_BUF];
-        let mut announce_len = announce_frame(&mut announce).unwrap_or(0);
-        let mut announce_pending = announce_len > 0;
-        let mut announce_waiting_logged = false;
-        let mut since_ms: u32 = 0;
-
-        // 0, not the current MTU: the exchange may already have happened by now (the phone sends
-        // ATT_EXCHANGE_MTU_REQ right after subscribing), and seeding this with the live value
-        // means the `mtu != mtu_seen` branch below never fires — which is exactly why every
-        // `p5` status line said `peripheral=up(mtu=23)` on a link whose MTU was 251.
-        let mut mtu_seen = 0;
-
-        let reason = loop {
-            let mtu = conn.raw().att_mtu();
-            // The ATT MTU only moves when the *peer* sends ATT_EXCHANGE_MTU_REQ, and
-            // trouble-host 0.8 raises no event for that exchange, so it is re-read on every
-            // tick rather than waited for (`p3`'s note; its log shows the phone exchanging
-            // immediately after subscribing).
-            if mtu != mtu_seen {
-                mtu_seen = mtu;
-                set_mtu(LinkRole::Peripheral, mtu);
+        // Announce as soon as the link can carry it. At the ATT default (23) the value is
+        // 20 bytes and our ~169-byte announce does not fit, so the first pass waits.
+        if announce_pending {
+            if announce_len <= write_limit(mtu) {
+                announce_pending = false;
                 p5!(
-                    "mtu: peripheral link negotiated att_mtu={} (one notification carries {} value bytes)",
+                    "announce: sending our signed announce to {:?} as a notification ({} bytes, att_mtu={})",
+                    peer,
+                    announce_len,
+                    mtu
+                );
+                if send_peripheral(&conn, server, mtu, &announce[..announce_len]).await {
+                    stats(|s| s.announces += 1);
+                }
+            } else if !announce_waiting_logged {
+                announce_waiting_logged = true;
+                p5!(
+                    "announce: waiting for the ATT MTU exchange (att_mtu={} carries {} value bytes, the announce is {})",
                     mtu,
-                    write_limit(mtu)
+                    write_limit(mtu),
+                    announce_len
                 );
-                // A changed MTU means the exchange finished: retry the announce.
-                announce_pending = true;
-                announce_waiting_logged = false;
             }
+        }
 
-            // Announce as soon as the link can carry it. At the ATT default (23) the value is
-            // 20 bytes and our ~169-byte announce does not fit, so the first pass waits.
-            if announce_pending {
-                if announce_len <= write_limit(mtu) {
-                    announce_pending = false;
-                    p5!(
-                        "announce: sending our signed announce to {:?} as a notification ({} bytes, att_mtu={})",
-                        peer,
-                        announce_len,
-                        mtu
-                    );
-                    if send_peripheral(&server, stack, mtu, &announce[..announce_len]).await {
-                        stats(|s| s.announces += 1);
-                    }
-                } else if !announce_waiting_logged {
-                    announce_waiting_logged = true;
-                    p5!(
-                        "announce: waiting for the ATT MTU exchange (att_mtu={} carries {} value bytes, the announce is {})",
-                        mtu,
-                        write_limit(mtu),
-                        announce_len
-                    );
-                }
+        // A frame the mesh asked us to forward, parked by the central link's task — a peripheral
+        // slot only ever receives a relay from the central link, because `relay_target` picks the
+        // other *role*. It is taken into `frame` because the previous frame has already been fully
+        // handled (this runs before the next `conn.next()`), which saves a second 528-byte buffer
+        // in a future that is storage, not stack.
+        if let Some(len) = relay_take(link, &mut frame) {
+            p5!(
+                "relay: sending {} bytes parked by the central link as a notification on {}",
+                len,
+                link.label()
+            );
+            if send_peripheral(&conn, server, mtu, &frame[..len]).await {
+                stats(|s| s.relay_forwarded += 1);
             }
+        }
 
-            // A frame the mesh asked us to forward, parked by the central link's task. It is
-            // taken into `frame` because the previous frame has already been fully handled
-            // (this runs before the next `conn.next()`), which saves a second 528-byte buffer
-            // in a future that is storage, not stack.
-            if let Some(len) = relay_take(LinkRole::Peripheral, &mut frame) {
-                p5!(
-                    "relay: sending {} bytes parked by the central link as a notification",
-                    len
-                );
-                if send_peripheral(&server, stack, mtu, &frame[..len]).await {
-                    stats(|s| s.relay_forwarded += 1);
-                }
-            }
+        // A frame the console queued for this link — taken at the top of every tick, not only
+        // when a write arrives: a quiet peer must not hold our outbound frame hostage (a DM
+        // queued while the phone's link was idle sat unsent for minutes on an earlier build).
+        if let Some(queued) = take_outbound(link) {
+            p5!(
+                "console: sending a {} byte frame on the {} link",
+                queued.len,
+                link.label()
+            );
+            let _ = send_peripheral(&conn, server, mtu, &queued.bytes[..queued.len]).await;
+        }
 
-            let event = select(conn.next(), Timer::after(POLL_PERIOD)).await;
-            let event = match event {
-                Either::First(event) => event,
-                // The tick is where the announce cadence lives: the link is idle otherwise, so
-                // a timer is the only thing that moves it (see `ANNOUNCE_PERIOD`).
-                Either::Second(()) => {
-                    since_ms += POLL_PERIOD.as_millis() as u32;
-                    // The cadence, or the peer's clock having just become known: the frame built
-                    // before that stamp carried our uptime, which a stock peer drops.
-                    let clock_known = take_announce_after_sync();
-                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 || clock_known {
-                        since_ms = 0;
-                        let why = if clock_known {
-                            "the peer's clock is now known"
-                        } else {
-                            "the cadence"
-                        };
-                        match announce_frame(&mut announce) {
-                            Some(len) => {
-                                announce_len = len;
-                                announce_pending = true;
-                                announce_waiting_logged = false;
-                                p5!("announce: refreshing ours ({} bytes, {})", len, why);
-                            }
-                            None => p5!("announce: refresh could not be built; will retry"),
-                        }
-                    }
-                    continue;
-                }
-            };
-
-            match event {
-                GattConnectionEvent::Disconnected { reason } => break reason,
-                GattConnectionEvent::Gatt { event } => {
-                    let mut handle = 0u16;
-                    let mut offset = 0usize;
-                    let mut len = 0usize;
-                    let mut overlong = 0usize;
-                    match &event {
-                        GattEvent::Write(write) => {
-                            handle = write.handle();
-                            write.with_data(|write_offset, data| {
-                                offset = write_offset;
-                                len = core::cmp::min(data.len(), frame.len());
-                                overlong = data.len() - len;
-                                if write_offset == 0 {
-                                    frame[..len].copy_from_slice(&data[..len]);
-                                }
-                                stats(|s| {
-                                    s.gatt_writes += 1;
-                                    s.gatt_write_bytes += data.len() as u32;
-                                });
-                            });
-                            p5!(
-                                "gatt: write handle=0x{:04x} offset={} len={} bitchat_char={}",
-                                handle,
-                                offset,
-                                len,
-                                yes_no(handle == packet_handle)
-                            );
-                        }
-                        GattEvent::Read(read) => {
-                            p5!("gatt: read handle=0x{:04x}", read.handle());
-                        }
-                        GattEvent::NotAllowed(other) => {
-                            p5!("gatt: request not allowed handle=0x{:04x}", other.handle());
-                        }
-                        GattEvent::Other(_other) => {
-                            // OtherEvent exposes no handle accessor in trouble-host 0.8;
-                            // accepting it is what matters (the phone's ATT_EXCHANGE_MTU_REQ
-                            // lands here, `p3`'s log shows it).
-                            p5!("gatt: other request (no handle accessor in trouble-host 0.8)");
-                        }
-                    }
-                    // Always answer: an unanswered ATT request stalls the peer's stack
-                    // (trouble-host's own example does the same).
-                    match event.accept() {
-                        Ok(reply) => reply.send().await,
-                        Err(e) => p5!("gatt: could not reply: {:?}", e),
-                    }
-
-                    if handle == packet_handle {
-                        if overlong > 0 {
-                            p5!(
-                                "rx: write of {} bytes is longer than the {} byte frame buffer — dropped rather than truncated into a bad frame",
-                                len + overlong,
-                                frame.len()
-                            );
-                        } else if offset != 0 {
-                            p5!(
-                                "rx: write with offset {} — a frame is one write (research/03 §7 point 4); ignored",
-                                offset
-                            );
-                        } else if len == 0 {
-                            p5!("rx: empty write on the bitchat characteristic, ignored");
-                        } else {
-                            p5!("rx: {} bytes from {:?} (peripheral link)", len, peer);
-                            stats(|s| s.frames_in += 1);
-                            match node_on_frame(&mut frame, len, &mut out, LinkRole::Peripheral) {
-                                Action::Reply(n) => {
-                                    send_peripheral(&server, stack, mtu, &out[..n]).await;
-                                }
-                                Action::Relay(n) => {
-                                    forward_or_park(LinkRole::Peripheral, &frame[..n]);
-                                }
-                                Action::Nothing => {}
-                            }
-                            if SESSION_JUST_UP.with(|f| core::mem::replace(&mut *f, false)) {
-                                drain_stash_here!(
-                                    LinkRole::Peripheral,
-                                    reply = send_peripheral(&server, stack, mtu, reply)
-                                );
-                            }
-                            // A frame the console queued for this link.
-                            if let Some(out) = take_outbound(LinkRole::Peripheral) {
-                                p5!(
-                                    "console: sending a {} byte frame on the peripheral link",
-                                    out.len
-                                );
-                                let _ = send_peripheral(&server, stack, mtu, &out.bytes[..out.len])
-                                    .await;
-                            }
-                        }
-                    } else if handle == cccd_handle {
-                        // The CCCD (value handle + 1). A 2-byte write is subscribe or
-                        // unsubscribe; `p3`'s log shows the phone writing exactly this first
-                        // (handle 0x000a, len 2), which is also the moment our own announce can
-                        // actually reach it — trouble-host's notify() reports success even when
-                        // nobody is subscribed.
-                        // The CCCD is a little-endian u16: 0x0001 (notify) arrives as
-                        // [0x01, 0x00], so the *first* byte is the one that carries the bit.
-                        // Reading `frame[1]` reported "subscribed=no" for a phone that had
-                        // just subscribed, which is what the first `p5` run logged.
-                        let bits = if len == 2 {
-                            u16::from_le_bytes([frame[0], frame[1]])
-                        } else {
-                            0
-                        };
-                        let subscribed = bits & 0x0001 != 0;
-                        p5!(
-                            "gatt: peer {:?} wrote the CCCD ({} bytes) subscribed={} (a subscription re-sends our announce)",
-                            peer,
-                            len,
-                            yes_no(subscribed)
-                        );
-                        if subscribed {
-                            announce_pending = announce_len > 0;
-                            announce_waiting_logged = false;
-                        }
+        let event = select(conn.next(), Timer::after(POLL_PERIOD)).await;
+        let event = match event {
+            Either::First(event) => event,
+            // The tick is where the announce cadence lives: the link is idle otherwise, so
+            // a timer is the only thing that moves it (see `ANNOUNCE_PERIOD`).
+            Either::Second(()) => {
+                since_ms += POLL_PERIOD.as_millis() as u32;
+                // The cadence, or the peer's clock having just become known: the frame built
+                // before that stamp carried our uptime, which a stock peer drops.
+                let clock_known = take_announce_after_sync();
+                if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 || clock_known {
+                    since_ms = 0;
+                    let why = if clock_known {
+                        "the peer's clock is now known"
                     } else {
-                        p5!(
-                            "gatt: write to handle 0x{:04x} is not the bitchat characteristic (0x{:04x})",
-                            handle,
-                            packet_handle
-                        );
+                        "the cadence"
+                    };
+                    match announce_frame(&mut announce) {
+                        Some(len) => {
+                            announce_len = len;
+                            announce_pending = true;
+                            announce_waiting_logged = false;
+                            p5!(
+                                "announce: refreshing ours for {} ({} bytes, {})",
+                                link.label(),
+                                len,
+                                why
+                            );
+                        }
+                        None => p5!("announce: refresh could not be built; will retry"),
                     }
                 }
-                GattConnectionEvent::DataLengthUpdated {
-                    max_tx_octets,
-                    max_rx_octets,
-                    ..
-                } => {
+                continue;
+            }
+        };
+
+        match event {
+            GattConnectionEvent::Disconnected { reason } => break reason,
+            GattConnectionEvent::Gatt { event } => {
+                let mut handle = 0u16;
+                let mut offset = 0usize;
+                let mut len = 0usize;
+                let mut overlong = 0usize;
+                match &event {
+                    GattEvent::Write(write) => {
+                        handle = write.handle();
+                        write.with_data(|write_offset, data| {
+                            offset = write_offset;
+                            len = core::cmp::min(data.len(), frame.len());
+                            overlong = data.len() - len;
+                            if write_offset == 0 {
+                                frame[..len].copy_from_slice(&data[..len]);
+                            }
+                            stats(|s| {
+                                s.gatt_writes += 1;
+                                s.gatt_write_bytes += data.len() as u32;
+                            });
+                        });
+                        p5!(
+                            "gatt: write handle=0x{:04x} offset={} len={} bitchat_char={}",
+                            handle,
+                            offset,
+                            len,
+                            yes_no(handle == packet_handle)
+                        );
+                    }
+                    GattEvent::Read(read) => {
+                        p5!("gatt: read handle=0x{:04x}", read.handle());
+                    }
+                    GattEvent::NotAllowed(other) => {
+                        p5!("gatt: request not allowed handle=0x{:04x}", other.handle());
+                    }
+                    GattEvent::Other(_other) => {
+                        // OtherEvent exposes no handle accessor in trouble-host 0.8;
+                        // accepting it is what matters (the phone's ATT_EXCHANGE_MTU_REQ
+                        // lands here, `p3`'s log shows it).
+                        p5!("gatt: other request (no handle accessor in trouble-host 0.8)");
+                    }
+                }
+                // Always answer: an unanswered ATT request stalls the peer's stack
+                // (trouble-host's own example does the same).
+                match event.accept() {
+                    Ok(reply) => reply.send().await,
+                    Err(e) => p5!("gatt: could not reply: {:?}", e),
+                }
+
+                if handle == packet_handle {
+                    if overlong > 0 {
+                        p5!(
+                            "rx: write of {} bytes is longer than the {} byte frame buffer — dropped rather than truncated into a bad frame",
+                            len + overlong,
+                            frame.len()
+                        );
+                    } else if offset != 0 {
+                        p5!(
+                            "rx: write with offset {} — a frame is one write (research/03 §7 point 4); ignored",
+                            offset
+                        );
+                    } else if len == 0 {
+                        p5!("rx: empty write on the bitchat characteristic, ignored");
+                    } else {
+                        p5!("rx: {} bytes from {:?} ({})", len, peer, link.label());
+                        stats(|s| s.frames_in += 1);
+                        match node_on_frame(&mut frame, len, &mut out, link) {
+                            Action::Reply(n) => {
+                                send_peripheral(&conn, server, mtu, &out[..n]).await;
+                            }
+                            Action::Relay(n) => {
+                                forward_or_park(link, &frame[..n]);
+                            }
+                            Action::Nothing => {}
+                        }
+                        if SESSION_JUST_UP.with(|f| core::mem::replace(&mut *f, false)) {
+                            drain_stash_here!(
+                                link,
+                                reply = send_peripheral(&conn, server, mtu, reply)
+                            );
+                        }
+                    }
+                } else if handle == cccd_handle {
+                    // The CCCD (value handle + 1). A 2-byte write is subscribe or
+                    // unsubscribe; `p3`'s log shows the phone writing exactly this first
+                    // (handle 0x000a, len 2), which is also the moment our own announce can
+                    // actually reach it — trouble-host's notify() reports success even when
+                    // nobody is subscribed.
+                    // The CCCD is a little-endian u16: 0x0001 (notify) arrives as
+                    // [0x01, 0x00], so the *first* byte is the one that carries the bit.
+                    // Reading `frame[1]` reported "subscribed=no" for a phone that had
+                    // just subscribed, which is what the first `p5` run logged.
+                    let bits = if len == 2 {
+                        u16::from_le_bytes([frame[0], frame[1]])
+                    } else {
+                        0
+                    };
+                    let subscribed = bits & 0x0001 != 0;
                     p5!(
-                        "link: data length updated (peripheral) tx_octets={} rx_octets={}",
-                        max_tx_octets,
-                        max_rx_octets
+                        "gatt: peer {:?} wrote the CCCD ({} bytes) subscribed={} (a subscription re-sends our announce)",
+                        peer,
+                        len,
+                        yes_no(subscribed)
+                    );
+                    if subscribed {
+                        announce_pending = announce_len > 0;
+                        announce_waiting_logged = false;
+                    }
+                } else {
+                    p5!(
+                        "gatt: write to handle 0x{:04x} is not the bitchat characteristic (0x{:04x})",
+                        handle,
+                        packet_handle
                     );
                 }
-                GattConnectionEvent::ConnectionParamsUpdated {
+            }
+            GattConnectionEvent::DataLengthUpdated {
+                max_tx_octets,
+                max_rx_octets,
+                ..
+            } => {
+                p5!(
+                    "link: data length updated ({}) tx_octets={} rx_octets={}",
+                    link.label(),
+                    max_tx_octets,
+                    max_rx_octets
+                );
+            }
+            GattConnectionEvent::ConnectionParamsUpdated {
+                conn_interval,
+                peripheral_latency,
+                supervision_timeout,
+            } => {
+                p5!(
+                    "link: conn params ({}) interval={:?} latency={} timeout={:?}",
+                    link.label(),
                     conn_interval,
                     peripheral_latency,
-                    supervision_timeout,
-                } => {
-                    p5!(
-                        "link: conn params (peripheral) interval={:?} latency={} timeout={:?}",
-                        conn_interval,
-                        peripheral_latency,
-                        supervision_timeout
-                    );
-                }
-                GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
-                    p5!("link: phy (peripheral) tx={:?} rx={:?}", tx_phy, rx_phy);
-                }
-                GattConnectionEvent::RequestConnectionParams(request) => {
-                    // Accept whatever the peer asked for; this firmware is about frames, not
-                    // link policy. (Only a central receives this, but matching it keeps the arm
-                    // honest if that changes.)
-                    match request.accept(None, stack).await {
-                        Ok(()) => p5!("link: accepted peer connection-param request"),
-                        Err(e) => p5!("link: connection-param accept failed: {:?}", e),
-                    }
-                }
-                _ => {
-                    // GattConnectionEvent has no Debug impl in 0.8, so this arm cannot print the
-                    // payload (subrating/frame-space/rate events land here).
-                    p5!("link: event (peripheral) (unprintable in trouble-host 0.8)");
+                    supervision_timeout
+                );
+            }
+            GattConnectionEvent::PhyUpdated { tx_phy, rx_phy } => {
+                p5!(
+                    "link: phy ({}) tx={:?} rx={:?}",
+                    link.label(),
+                    tx_phy,
+                    rx_phy
+                );
+            }
+            GattConnectionEvent::RequestConnectionParams(request) => {
+                // Accept whatever the peer asked for; this firmware is about frames, not
+                // link policy. (Only a central receives this, but matching it keeps the arm
+                // honest if that changes.)
+                match request.accept(None, stack).await {
+                    Ok(()) => p5!("link: accepted peer connection-param request"),
+                    Err(e) => p5!("link: connection-param accept failed: {:?}", e),
                 }
             }
-        };
+            _ => {
+                // GattConnectionEvent has no Debug impl in 0.8, so this arm cannot print the
+                // payload (subrating/frame-space/rate events land here).
+                p5!(
+                    "link: event ({}) (unprintable in trouble-host 0.8)",
+                    link.label()
+                );
+            }
+        }
+    };
 
-        let links = set_link(LinkRole::Peripheral, false, 0);
-        unmark_linked(peer);
-        stats(|s| s.disconnects += 1);
-        p5!(
-            "link down: role=peripheral peer={:?} reason={:?} links={}",
-            peer,
-            reason,
-            links
-        );
-    }
+    let links = set_link(link, false, 0);
+    unmark_linked(peer);
+    // The slot is free again, so it no longer has a session peer: leaving the old one in would make
+    // `dmp` seal to a peer this slot no longer carries (the frame is dropped by `take_outbound`, but
+    // only after the console was told it was queued).
+    SESSION_PEERS.with(|slots| slots[link.index()] = None);
+    stats(|s| s.disconnects += 1);
+    p5!(
+        "link down: role=peripheral slot={} peer={:?} reason={:?} links={}",
+        link.slot_of(),
+        peer,
+        reason,
+        links
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2652,6 +3409,23 @@ async fn central_role(stack: &BtStack<'_>) {
         session.stop().await;
         p5!("scan: stopped to connect to {:?}", candidate);
 
+        // No free link: the controller only has CONNECTIONS_MAX, and the peripheral role may be
+        // holding both. Dialling anyway would be refused at HCI with `Connection Limit Exceeded`,
+        // or worse, granted and left unserved — the failure mode this file now refuses to offer at
+        // all. Scanning stays as it was (the central role keeps "scan while a link is free"), only
+        // the dial waits, and the candidate is dropped so the next match is tried fresh.
+        if links_up() >= CONNECTIONS_MAX as u8 {
+            stats(|s| s.candidate = None);
+            p5!(
+                "connect: {} of {} links are up — waiting for one to end before dialling {:?}",
+                links_up(),
+                CONNECTIONS_MAX,
+                candidate
+            );
+            Timer::after(Duration::from_secs(1)).await;
+            continue;
+        }
+
         let connect_config = ConnectConfig {
             scan_config: ScanConfig {
                 active: false,
@@ -2674,9 +3448,9 @@ async fn central_role(stack: &BtStack<'_>) {
                     s.candidate = None;
                 });
                 mark_linked(peer);
-                let links = set_link(LinkRole::Central, true, conn.att_mtu());
+                let links = set_link(LinkId::central(0), true, conn.att_mtu());
                 p5!(
-                    "link up: role=central peer={:?} our_role={:?} mtu={} (before the exchange) links={}",
+                    "link up: role=central slot=0 peer={:?} our_role={:?} mtu={} (before the exchange) links={}",
                     peer,
                     role,
                     conn.att_mtu(),
@@ -2686,10 +3460,15 @@ async fn central_role(stack: &BtStack<'_>) {
 
                 let remote_terminated = serve_central_link(stack, &conn).await;
 
-                let links = set_link(LinkRole::Central, false, 0);
+                let links = set_link(LinkId::central(0), false, 0);
                 unmark_linked(peer);
+                SESSION_PEERS.with(|slots| slots[LinkId::central(0).index()] = None);
                 stats(|s| s.disconnects += 1);
-                p5!("link down: role=central peer={:?} links={}", peer, links);
+                p5!(
+                    "link down: role=central slot=0 peer={:?} links={}",
+                    peer,
+                    links
+                );
                 if remote_terminated {
                     // The phone terminated a link on which it was the peripheral — observed
                     // every ~25-30 s while we dial it (`docs/bringup-log.md` §6z). Links in
@@ -2735,6 +3514,9 @@ async fn central_role(stack: &BtStack<'_>) {
 /// switch is `write_handle_without_response`.
 async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPacketPool>) -> bool {
     let peer = conn.peer_address();
+    // The central role serves one link, so its LinkId is a constant here. Kept as a value rather
+    // than written out at each site so the role's single slot is stated once.
+    let link = LinkId::central(0);
 
     // The client also performs the ATT MTU exchange (`GattClient::new`), which is why the
     // central link's MTU only becomes known here: it requests the packet pool's MTU minus the
@@ -2899,7 +3681,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
             if mtu != mtu_seen {
                 let first = mtu_seen == 0;
                 mtu_seen = mtu;
-                set_mtu(LinkRole::Central, mtu);
+                set_mtu(link, mtu);
                 // The first read is the ATT default whenever the peer has not exchanged yet, and
                 // announcing that as a negotiation would be a lie.
                 if !first || mtu > 23 {
@@ -2913,21 +3695,33 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
 
             // Taken into `frame` for the same reason as in the peripheral role: it is free at
             // this point in the loop, and a second buffer would grow a static future.
-            if let Some(len) = relay_take(LinkRole::Central, &mut frame) {
+            if let Some(len) = relay_take(link, &mut frame) {
                 p5!(
-                    "relay: sending {} bytes parked by the peripheral link as a write",
-                    len
+                    "relay: sending {} bytes parked by a peripheral link as a write on {}",
+                    len,
+                    link.label()
                 );
                 if send_central(&client, handle, mtu, &frame[..len]).await {
                     stats(|s| s.relay_forwarded += 1);
                 }
             }
 
+            // A frame the console queued for this link — taken at the top of every tick, not
+            // only when a notification arrives (same reason as the peripheral loop).
+            if let Some(queued) = take_outbound(link) {
+                p5!(
+                    "console: sending a {} byte frame on the {} link",
+                    queued.len,
+                    link.label()
+                );
+                let _ = send_central(&client, handle, mtu, &queued.bytes[..queued.len]).await;
+            }
+
             let event = select3(conn.next(), listener.next(), Timer::after(POLL_PERIOD)).await;
             match event {
                 Either3::First(ConnectionEvent::Disconnected { reason }) => {
                     p5!(
-                        "link down: role=central peer={:?} reason={:?}",
+                        "link down: role=central slot=0 peer={:?} reason={:?}",
                         peer,
                         reason
                     );
@@ -2972,28 +3766,20 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     } else {
                         p5!("rx: {} bytes notified by {:?} (central link)", len, peer);
                         stats(|s| s.frames_in += 1);
-                        match node_on_frame(&mut frame, len, &mut out, LinkRole::Central) {
+                        match node_on_frame(&mut frame, len, &mut out, link) {
                             Action::Reply(n) => {
                                 send_central(&client, handle, mtu, &out[..n]).await;
                             }
                             Action::Relay(n) => {
-                                forward_or_park(LinkRole::Central, &frame[..n]);
+                                forward_or_park(link, &frame[..n]);
                             }
                             Action::Nothing => {}
                         }
                         if SESSION_JUST_UP.with(|f| core::mem::replace(&mut *f, false)) {
                             drain_stash_here!(
-                                LinkRole::Central,
+                                link,
                                 reply = send_central(&client, handle, mtu, reply)
                             );
-                        }
-                        // A frame the console queued for this link.
-                        if let Some(out) = take_outbound(LinkRole::Central) {
-                            p5!(
-                                "console: sending a {} byte frame on the central link",
-                                out.len
-                            );
-                            let _ = send_central(&client, handle, mtu, &out.bytes[..out.len]).await;
                         }
                     }
                 }
@@ -3115,46 +3901,74 @@ fn announce_frame(out: &mut [u8]) -> Option<usize> {
     }
 }
 
-/// Forward a frame the mesh relayed: park it for the other link, or say why not.
+/// Forward a frame the mesh relayed: park it for another link, or say why not.
 ///
-/// With one board and one phone there is never a second link (`docs/STATUS.md` §3), so the
-/// useful output here is the line that says so — a dropped relay is a fact about the setup, not
-/// a bug in this firmware.
-fn forward_or_park(from: LinkRole, bytes: &[u8]) {
-    let to = from.other();
-    if stats(|s| s.up(to)) {
-        relay_park(to, bytes);
-        p5!(
-            "relay: {} bytes parked for the {} link (arrived on the {} link)",
-            bytes.len(),
-            to.as_str(),
-            from.as_str()
-        );
-    } else {
-        stats(|s| s.relay_dropped += 1);
-        p5!(
-            "relay: no {} link to forward {} bytes to (one peer = one link, docs/STATUS.md §3); dropped",
-            to.as_str(),
-            bytes.len()
-        );
+/// The destination is the first up slot of the *other role* (see [`Stats::relay_target`]), which
+/// with two peripheral slots and one central one means: a frame that arrived from the phone goes to
+/// the other peripheral peer if there is one, and a frame that arrived from the central link goes to
+/// the first peripheral peer. It is deliberately never the link it arrived on — that would be a loop
+/// — and the drop line stays, because with one peer in the room it is still the normal outcome and
+/// a fact about the setup rather than a bug in this firmware.
+fn forward_or_park(from: LinkId, bytes: &[u8]) {
+    match stats(|s| s.relay_target(from)) {
+        Some(to) => {
+            relay_park(to, bytes);
+            p5!(
+                "relay: {} bytes parked for the {} link (arrived on the {})",
+                bytes.len(),
+                to.label(),
+                from.label()
+            );
+        }
+        None => {
+            stats(|s| s.relay_dropped += 1);
+            p5!(
+                "relay: no {} link to forward {} bytes to (arrived on the {}); dropped",
+                from.role().other().as_str(),
+                bytes.len(),
+                from.label()
+            );
+        }
     }
 }
 
-/// Print the link count after every change, and say plainly what one link means.
+/// Print the per-slot link state after every change.
 ///
-/// With one board and one phone there is exactly one peer, so `links` can only be 0 or 1 here;
-/// 2 would mean the controller holds a central and a peripheral link at once, which only a
-/// second peer can show — and would make the relay path live.
+/// One line, every slot, because the state a three-device bench has to reason about is *which*
+/// links are up at once: `peripheral0` serving the phone while `peripheral1` serves the other board
+/// is the configuration this file exists to make possible, and a summary that only said "1 link up"
+/// could not tell it apart from "the phone only".
 fn link_summary(links: u8) {
-    if links >= 2 {
+    let (c0, p0, p1) = (
+        LinkId::central(0),
+        LinkId::peripheral(0),
+        LinkId::peripheral(1),
+    );
+    let (c0_state, p0_state, p1_state) = stats(|s| {
+        (
+            (s.up(c0), s.mtu(c0)),
+            (s.up(p0), s.mtu(p0)),
+            (s.up(p1), s.mtu(p1)),
+        )
+    });
+    p5!(
+        "links: {} up — central0={}(mtu={}) peripheral0={}(mtu={}) peripheral1={}(mtu={})",
+        links,
+        up_word(c0_state.0),
+        c0_state.1,
+        up_word(p0_state.0),
+        p0_state.1,
+        up_word(p1_state.0),
+        p1_state.1
+    );
+    if links as usize >= CONNECTIONS_MAX {
         p5!(
-            "dual-role: central and peripheral links are up at the same time ({} links) — relay between them is now possible",
-            links
+            "links: at CONNECTIONS_MAX ({}) — no advertiser, no dial, until one of them ends",
+            CONNECTIONS_MAX
         );
-    } else {
+    } else if stats(|s| s.free_peripheral_slots() == 0) {
         p5!(
-            "links: {} up (one peer = one link; a second link needs a second peer, which this setup does not have)",
-            links
+            "links: both peripheral slots are busy — the peripheral role serves them and does not advertise"
         );
     }
 }
@@ -3193,23 +4007,36 @@ async fn status_loop() {
                 ),
                 None => (0, 0, 0, 0, 0),
             };
+        // One field per slot, so `peripheral0=up(mtu=251) peripheral1=up(mtu=251)` — the phone and
+        // the other board at the same time — is readable straight off the status line. The role
+        // names are spelled out rather than derived so a run can be grepped for `peripheral1=up`.
+        let (c0, p0, p1) = (
+            LinkId::central(0),
+            LinkId::peripheral(0),
+            LinkId::peripheral(1),
+        );
         p5!(
-            "status t={}s clock={}(offset={}ms) links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} linked_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={} inflated={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
+            "status t={}s clock={}(offset={}ms) links={} (peak={}) central0={}(mtu={}) peripheral0={}(mtu={}) peripheral1={}(mtu={}) free_peripheral_slots={} connects={} fails={} disconnects={} link_refused_full={} adv_seen={} adv_match={} linked_skips={} dial_only_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={} inflated={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
             start.elapsed().as_secs(),
             clock_state(),
             clock_offset_ms(),
             s.links,
             s.peak_links,
-            if s.central_up { "up" } else { "down" },
-            s.central_mtu,
-            if s.peripheral_up { "up" } else { "down" },
-            s.peripheral_mtu,
+            up_word(s.slot_up[c0.index()]),
+            s.slot_mtu[c0.index()],
+            up_word(s.slot_up[p0.index()]),
+            s.slot_mtu[p0.index()],
+            up_word(s.slot_up[p1.index()]),
+            s.slot_mtu[p1.index()],
+            stats(|st| st.free_peripheral_slots()),
             s.connects,
             s.connect_failures,
             s.disconnects,
+            s.link_refused_full,
             s.adv_reports,
             s.adv_matches,
             s.linked_skips,
+            s.dial_only_skips,
             s.gatt_writes,
             s.gatt_write_bytes,
             s.packets_completed,
