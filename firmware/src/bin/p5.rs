@@ -83,6 +83,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use bitchat_node::{Clock, Event, Identity, Node};
 use bitchat_proto::{fragment, frame, inner, private_message, signing};
 use bt_hci::param::FilterDuplicates;
@@ -704,6 +706,127 @@ static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(
 
 /// Sequence number for the message ids of our auto-replies, so each reply is its own message.
 static REPLY_SEQ: NonReentrantMutex<u32> = NonReentrantMutex::new(0);
+
+/// Encrypted frames that arrived while no usable session existed (fresh boot, or the peer
+/// re-handshaking mid-link), parked so that the session which comes up a moment later can
+/// still open them. The stock app covers this gap by re-sending stored packets; this board
+/// covers it itself, so a queued message is answered even when the peer's resend lands inside
+/// the no-session window (`docs/bringup-log.md` §6z continued — the "tester offline" case).
+/// Bounded and static: [`STASH_SLOTS`] × [`STASH_FRAME`], deduplicated by the 0x11 nonce so a
+/// resend flood parks each distinct frame once.
+const STASH_SLOTS: usize = 4;
+const STASH_FRAME: usize = 512;
+
+/// Heap-allocated, not a static: `.bss` and the main stack share one DRAM region on this
+/// board, and the 2 KiB a static stash would add was enough to push the node-sized temporary
+/// in `main` past the stack guard (the "write to the stack guard value on ProCpu" crash after
+/// the 20:30 flash). The heap has ~20 KiB free, so the stash lives there instead.
+struct Stash {
+    buf: [[u8; STASH_FRAME]; STASH_SLOTS],
+    len: [usize; STASH_SLOTS],
+    tag: [[u8; 4]; STASH_SLOTS],
+    cursor: usize,
+}
+
+impl Stash {
+    const fn new() -> Self {
+        Self {
+            buf: [[0u8; STASH_FRAME]; STASH_SLOTS],
+            len: [0; STASH_SLOTS],
+            tag: [[0u8; 4]; STASH_SLOTS],
+            cursor: 0,
+        }
+    }
+
+    /// Park one whole 0x11 frame. `frame` must be the frame itself (for a reassembled set
+    /// that is the rebuilt frame, which the node has already moved to the front of the receive
+    /// buffer), not the fragment envelope.
+    fn push(&mut self, frame: &[u8]) {
+        if frame.len() > STASH_FRAME {
+            return;
+        }
+        let tag = match frame::decode(frame) {
+            Ok(f) if f.payload.len() >= 4 => {
+                let mut t = [0u8; 4];
+                t.copy_from_slice(&f.payload[..4]);
+                t
+            }
+            _ => [0u8; 4],
+        };
+        if self
+            .tag
+            .iter()
+            .zip(self.len.iter())
+            .any(|(t, l)| *l > 0 && *t == tag)
+        {
+            return; // a resend of a frame we already hold
+        }
+        let at = self.cursor;
+        self.buf[at][..frame.len()].copy_from_slice(frame);
+        self.len[at] = frame.len();
+        self.tag[at] = tag;
+        self.cursor = (at + 1) % STASH_SLOTS;
+    }
+
+    /// Take the oldest parked frame out (a single 512-byte copy, not the whole table — the
+    /// drain runs on a role-task stack), or `None` when the stash is empty.
+    fn take_one(&mut self) -> Option<([u8; STASH_FRAME], usize, [u8; 4])> {
+        let slot = if self.len.iter().all(|l| *l > 0) {
+            self.cursor % STASH_SLOTS
+        } else {
+            (0..STASH_SLOTS).find(|i| self.len[*i] > 0)?
+        };
+        let len = self.len[slot];
+        let tag = self.tag[slot];
+        let buf = self.buf[slot];
+        self.len[slot] = 0;
+        Some((buf, len, tag))
+    }
+}
+
+static STASH: NonReentrantMutex<Option<alloc::boxed::Box<Stash>>> = NonReentrantMutex::new(None);
+/// Set while parked frames are being retried, so a retry that fails again does not re-park
+/// (and recurse) forever.
+static DRAINING: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
+/// Set when a handshake completes with `established`, so the role loop retries the stash once.
+static SESSION_JUST_UP: NonReentrantMutex<bool> = NonReentrantMutex::new(false);
+
+/// Retry every parked encrypted frame through the node now that a session exists, sending any
+/// reply through the `$send` expression (which sees the reply as `$reply`). Inlined at each role
+/// loop because the send path (`send_peripheral`/`send_central`) borrows that loop's state, and a
+/// generic sink over those borrows does not satisfy the borrow checker.
+macro_rules! drain_stash_here {
+    ($role:expr, $reply:ident = $send:expr) => {{
+        DRAINING.with(|d| *d = true);
+        // One parked frame at a time: copying the whole table to the stack is what overflowed
+        // the task stack, so `take_one` hands over a single 512-byte frame.
+        loop {
+            let taken = STASH.with(|s| s.as_mut().and_then(|stash| stash.take_one()));
+            let (mut buf, len, tag) = match taken {
+                Some(t) => t,
+                None => break,
+            };
+            p5!(
+                "stash: retrying a {} byte encrypted frame (nonce {:02x?}) now that a session is up",
+                len,
+                tag
+            );
+            let mut out = [0u8; OUT_BUF];
+            match node_on_frame(&mut buf, len, &mut out, $role) {
+                Action::Reply(n) => {
+                    let $reply = &out[..n];
+                    let _ = $send.await;
+                }
+                Action::Relay(n) => {
+                    forward_or_park($role, &buf[..n]);
+                }
+                Action::Nothing => {}
+            }
+        }
+        DRAINING.with(|d| *d = false);
+    }};
+}
+
 /// Minimum gap between handshake attempts to the same peer. The app drops and re-establishes
 /// the link every ~15–30 s on its own, so a NoSession-triggered XX that lands just before a
 /// disconnect must be re-armed quickly on the next one — 5 s still keeps a flood of `0x11`s from
@@ -918,6 +1041,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                 yes_no(established),
                 sessions
             );
+            if established {
+                // A session exists now: parked encrypted frames get one retry through the node
+                // (the role loop runs `drain_stash` once it sees this flag).
+                SESSION_JUST_UP.with(|f| *f = true);
+            }
             if len > 0 {
                 Action::Reply(len)
             } else {
@@ -1193,6 +1321,18 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
                     bitchat_node::Ignored::NoSession | bitchat_node::Ignored::DecryptFailed
                 )
             {
+                // Park the frame itself before anything else: for a reassembled set the node
+                // has already moved the rebuilt 0x11 to the front of `frame`, and `decode`
+                // reports its true length in `consumed` (trailing bytes are not part of it).
+                if !DRAINING.with(|d| *d)
+                    && let Ok(f) = frame::decode(&frame[..])
+                    && f.kind == TYPE_NOISE_ENCRYPTED
+                {
+                    STASH.with(|s| {
+                        s.get_or_insert_with(|| alloc::boxed::Box::new(Stash::new()))
+                            .push(&frame[..f.consumed]);
+                    });
+                }
                 let sender = sender_id;
                 if matches!(reason, bitchat_node::Ignored::DecryptFailed)
                     && let Some(peer) = sender
@@ -2048,6 +2188,12 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                                 }
                                 Action::Nothing => {}
                             }
+                            if SESSION_JUST_UP.with(|f| core::mem::replace(&mut *f, false)) {
+                                drain_stash_here!(
+                                    LinkRole::Peripheral,
+                                    reply = send_peripheral(&server, stack, mtu, reply)
+                                );
+                            }
                         }
                     } else if handle == cccd_handle {
                         // The CCCD (value handle + 1). A 2-byte write is subscribe or
@@ -2218,12 +2364,23 @@ async fn central_role(stack: &BtStack<'_>) {
                 );
                 link_summary(links);
 
-                serve_central_link(stack, &conn).await;
+                let remote_terminated = serve_central_link(stack, &conn).await;
 
                 let links = set_link(LinkRole::Central, false, 0);
                 unmark_linked(peer);
                 stats(|s| s.disconnects += 1);
                 p5!("link down: role=central peer={:?} links={}", peer, links);
+                if remote_terminated {
+                    // The phone terminated a link on which it was the peripheral — observed
+                    // every ~25-30 s while we dial it (`docs/bringup-log.md` §6z). Links in
+                    // the other role (the phone connects to us) were never dropped, so do
+                    // not race it back: pause dialing for a few seconds while the peripheral
+                    // role advertises (links == 0), which lets the phone connect to us.
+                    p5!(
+                        "link down: remote terminated — pausing dialing 8s so the phone can connect to us (peripheral-role links are the stable ones); advertising meanwhile"
+                    );
+                    Timer::after(Duration::from_secs(8)).await;
+                }
             }
             Err(e) => {
                 stats(|s| {
@@ -2256,7 +2413,7 @@ async fn central_role(stack: &BtStack<'_>) {
 /// trouble-host 0.8 exposes both (`services_by_uuid`, `characteristic_by_uuid`, `subscribe`),
 /// so nothing is missing for this direction; when a file transfer needs the throughput the
 /// switch is `write_handle_without_response`.
-async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPacketPool>) {
+async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPacketPool>) -> bool {
     let peer = conn.peer_address();
 
     // The client also performs the ATT MTU exchange (`GattClient::new`), which is why the
@@ -2271,7 +2428,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
         Err(e) => {
             p5!("gatt: client setup on the central link failed: {:?}", e);
             conn.disconnect();
-            return;
+            return false;
         }
     };
     let mtu = conn.att_mtu();
@@ -2310,7 +2467,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                         peer
                     );
                     conn.disconnect();
-                    return;
+                    return false;
                 }
             },
             Err(e) => {
@@ -2319,7 +2476,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     e
                 );
                 conn.disconnect();
-                return;
+                return false;
             }
         };
 
@@ -2336,7 +2493,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     e
                 );
                 conn.disconnect();
-                return;
+                return false;
             }
         };
         let handle = characteristic.handle;
@@ -2378,7 +2535,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     e
                 );
                 conn.disconnect();
-                return;
+                return false;
             }
         };
 
@@ -2454,7 +2611,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                         peer,
                         reason
                     );
-                    return;
+                    return true;
                 }
                 Either3::First(other) => log_central_event(other),
                 Either3::Second(notification) => {
@@ -2504,6 +2661,12 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                             }
                             Action::Nothing => {}
                         }
+                        if SESSION_JUST_UP.with(|f| core::mem::replace(&mut *f, false)) {
+                            drain_stash_here!(
+                                LinkRole::Central,
+                                reply = send_central(&client, handle, mtu, reply)
+                            );
+                        }
                     }
                 }
                 // The tick: announce cadence, for the same reason as in the peripheral loop —
@@ -2534,12 +2697,14 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
         }
     };
 
-    // `join` yields (Result, ()) — the client's task result is logged rather than propagated,
-    // because either way the link is over and the scan loop starts again.
-    let (client_result, ()) = join(task, serve).await;
+    // `join` yields (Result, bool) — the client's task result is logged rather than
+    // propagated, because either way the link is over and the scan loop starts again; the
+    // bool says whether the *remote* ended it, which the caller uses to pause re-dialing.
+    let (client_result, remote_terminated) = join(task, serve).await;
     if let Err(e) = client_result {
         p5!("gatt: the client task ended: {:?}", e);
     }
+    remote_terminated
 }
 
 /// Log the central link's non-frame events the way `p3` did.

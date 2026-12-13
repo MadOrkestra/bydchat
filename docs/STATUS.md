@@ -289,6 +289,16 @@ peer, and the only reference implementation we can talk to. Plan of record:
    peer with no session — the app's initiator ID (`e0ab…`) sorts below ours (`fad8…`), so a
    crossed initiation is arbitrated by the app and both paths converge on one session. Next
    flash should show a stable link and `sessions=1` within the first seconds of each window.
+   Follow-up from the 19:08 flash (`bringup-log.md` §6z continued): the phone sends fragments in
+   waves (all `index: 0`s, then all `index: 1`s), which starved the 4-slot reassembler —
+   fixed with 8 slots × 512 B and "a later fragment for an unknown ID never evicts"; pending
+   DMs now reassemble and decrypt. Central-role links are still terminated by the phone every
+   ~25–30 s (cause UNVERIFIED); `p5` now pauses dialing 8 s after such a drop so the phone can
+   connect to us instead. 19:22 flash (`bringup-log.md` §6z second addendum): links stable
+   (peripheral role, 0 drops in 130 s), in-session DMs answered; remaining gap was
+   offline-queued messages landing in the no-session window — fixed by parking undecryptable
+   `0x11` frames (4×512 B stash, nonce-deduplicated) and replaying them when a handshake reports
+   `established`.
 
 ## 6. Traps already paid for (do not rediscover)
 

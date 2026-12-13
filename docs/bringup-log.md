@@ -845,6 +845,55 @@ ignores our message 1 and we answer its message 1 instead — both paths converg
 The NoSession/DecryptFailed → drop-session + re-open-XX trigger stays as the backstop. All
 suites, `cargo +esp build`, clippy `-D warnings`, fmt green (2026-12-13).
 
+## 6z (continued). Nineteenth P5 run, second flash — the pending messages were fragmented and never reassembled (2026-12-13)
+
+Console: `logs/flash-p5-20261213T190826Z.log`. The owner's two pending DMs arrived as 2-fragment
+sets (`original_type: 17`, chunk 205 + 51) — **117 fragments, 89 distinct sets, zero reassembled**;
+the run established a session only at t=60 s (whole-frame XX) and no `pm:` line ever printed.
+Root cause, two parts. (1) The phone sends fragments in *waves*: ~35 `index: 0` notifications
+in a row, then the wave of `index: 1`s. With `MAX_CONCURRENT = 4` every set's slot was evicted
+before its second fragment arrived. (2) Worse, eviction fired on *any* new fragment: each
+`index: 1` for an already-evicted ID evicted the oldest surviving `index: 0` slot, cascading
+until nothing could complete. Fix in `bitchat-mesh/src/reassembly.rs`: `MAX_CONCURRENT` 4 → 8 and
+`MAX_FRAME` 1024 → 512 (8 × 512 keeps `size_of::<Node>()` under the 12 KiB stack budget the
+loopback test guards — `.bss` and the main stack share one DRAM region on this board), and a
+fragment with `index > 0` for an unknown ID is now dropped instead of evicting (it can never
+complete; the app re-sends with fresh IDs). Host test
+`a_wave_of_first_fragments_still_lets_the_newest_sets_complete` reproduces the wave and checks
+the surviving sets reassemble byte-identically. Link drops: the phone still terminated our
+central-role link every ~25–30 s (3× `Remote User Terminated Connection` in 90 s) even with
+advertising gated off while linked — so the drops are *not* (only) the `cancelStaleConnection`
+re-discovery; the app-side trigger is UNVERIFIED. Mitigation in `p5`: after a remote-terminated
+central link, dialing pauses 8 s while the peripheral role advertises (links == 0), giving the
+phone the chance to connect to *us* — peripheral-role links were never dropped in any run.
+All suites, `cargo +esp build`, clippy `-D warnings`, fmt green (2026-12-13).
+
+## 6z (second addendum). Twentieth P5 run — links stable, in-session DMs answered; offline queue needed a retry path (2026-12-13)
+
+Console: `logs/flash-p5-20261213T192251Z.log`. Big step: the phone connected to **us**
+(`link up: role=peripheral`, `disconnects=0` for 130 s straight — the advertise-while-unlinked
+gating plus the phone's own scanning made the stable role the one that happens). Sessions
+established within seconds, and reassembled DMs were answered (`pm: text="yo"` → `ack: yo`,
+`what` → `ack: what`, `hello?` → `ack: hello?`) — the wave reassembly fix works on the air.
+Remaining gap, exactly the owner's report: a message queued on the phone while the board was
+unplugged ("tester offline") arrived in the no-session window and was dropped with
+`NoSession`/`DecryptFailed`, and only gets answered if the phone's resend happens to land after
+the sessions converge. Fix (this build): `p5` now parks every whole `0x11` frame that fails with
+NoSession/DecryptFailed in a small static stash (4 × 512 B, deduplicated by nonce) and replays each
+one through the node the moment a handshake reports `established` (`SESSION_JUST_UP` flag →
+`drain_stash_here!` in both role loops). Encrypted frames bypass the mesh dedup set, so the
+replay is not swallowed as a duplicate — proven by the loopback test
+`an_encrypted_frame_rejected_with_no_session_decrypts_when_replayed_after_handshake`.
+All suites, `cargo +esp build`, clippy `-D warnings`, fmt green (2026-12-13).
+
+Stack-guard crash after the 20:30 flash ("Detected a write to the stack guard value on
+ProCpu"): the stash was a 2 KiB static, and `.bss` plus the main stack share one DRAM region,
+so it shrank the main stack enough that the node-sized temporary in `main` (or the drain loop's
+2 KiB table copy on a role-task stack) hit the guard. Fix: the stash is heap-allocated now
+(`Option<Box<Stash>>` behind the mutex, ~20 KiB heap free), and the drain takes one 512-byte
+frame at a time instead of copying the table. `.bss` is back to the 19:22 build's, which booted
+fine. All suites, build, clippy, fmt green (2026-12-13).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
