@@ -69,8 +69,17 @@ pub enum Ignored {
     UnknownType(u8),
     /// TTL reached zero: this node is the end of the line.
     TtlExpired,
-    /// A fragment that completed nothing, or a set that could not be accepted.
-    FragmentPending,
+    /// A fragment that completed nothing: it is parked, or it was the first of a set. The
+    /// fields are the header it carried, because "pending" alone cannot distinguish a set that
+    /// is still arriving from one whose other half we never recognised as belonging to it —
+    /// which is the difference between patience and a bug (`docs/bringup-log.md` §6o).
+    FragmentPending {
+        id: [u8; 8],
+        index: u16,
+        total: u16,
+        original_type: u8,
+        chunk: usize,
+    },
     /// A fragment set that was refused, with the reassembler's own verdict so the caller can
     /// say *which* rule failed: `BadIndex` (index ≥ total, or a second set claiming one ID with
     /// a different total), `Truncated`, `TooLarge` (a chunk or a set past the buffer), `Busy`
@@ -245,7 +254,21 @@ impl Node {
                     self.stats.reassembled = self.stats.reassembled.saturating_add(1);
                     Outcome::Reassembled(complete)
                 }
-                Ok(None) => Outcome::Ignored(Ignored::FragmentPending),
+                Ok(None) => Outcome::Ignored(match bitchat_proto::fragment::parse(frame.payload) {
+                    // Already parsed by the reassembler: this is only for the report.
+                    Ok(f) => {
+                        let mut id = [0u8; 8];
+                        id.copy_from_slice(f.id);
+                        Ignored::FragmentPending {
+                            id,
+                            index: f.index,
+                            total: f.total,
+                            original_type: f.original_type,
+                            chunk: f.chunk.len(),
+                        }
+                    }
+                    Err(_) => Ignored::Malformed,
+                }),
                 Err(e) => Outcome::Ignored(Ignored::FragmentRejected(e)),
             };
         }
@@ -918,7 +941,13 @@ mod tests {
         })
         .expect("the frame splits");
         let mut out = [0u8; 512];
-        let mut last = Outcome::Ignored(Ignored::FragmentPending);
+        let mut last = Outcome::Ignored(Ignored::FragmentPending {
+            id: [0; 8],
+            index: 0,
+            total: 1,
+            original_type: 0,
+            chunk: 0,
+        });
         for i in 0..total {
             last = feed_fragment(node, &pieces[i][..lens[i]], 1000 + i as u64, &mut out);
         }
@@ -1158,14 +1187,14 @@ mod tests {
         let mut node = node();
         let mut out = [0u8; 512];
         // Index 0 and 2 with index 1 missing.
-        assert_eq!(
+        assert!(matches!(
             feed_fragment(&mut node, &pieces[0][..lens[0]], 1, &mut out),
-            Outcome::Ignored(Ignored::FragmentPending)
-        );
-        assert_eq!(
+            Outcome::Ignored(Ignored::FragmentPending { .. })
+        ));
+        assert!(matches!(
             feed_fragment(&mut node, &pieces[2][..lens[2]], 2, &mut out),
-            Outcome::Ignored(Ignored::FragmentPending)
-        );
+            Outcome::Ignored(Ignored::FragmentPending { .. })
+        ));
         // A byte-for-byte repeat of index 0 is stopped by dedup before the reassembler sees
         // it. A repeat that differs only in its timestamp gets past dedup and is caught by the
         // reassembler instead (`Reassembler::duplicates`, covered next to the reassembler);
@@ -1175,10 +1204,10 @@ mod tests {
             Outcome::Ignored(Ignored::Duplicate)
         );
         assert_eq!(node.stats().duplicates, 1);
-        assert_eq!(
+        assert!(matches!(
             feed_fragment(&mut node, &pieces[0][..lens[0]], 3, &mut out),
-            Outcome::Ignored(Ignored::FragmentPending)
-        );
+            Outcome::Ignored(Ignored::FragmentPending { .. })
+        ));
         assert_eq!(
             node.stats().duplicates,
             1,

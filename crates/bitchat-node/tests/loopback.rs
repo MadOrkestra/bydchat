@@ -402,7 +402,7 @@ fn a_fragmented_announce_is_tabled_exactly_once() {
         assert!(
             matches!(
                 ignored_reason(&event),
-                Some(bitchat_mesh::node::Ignored::FragmentPending)
+                Some(bitchat_mesh::node::Ignored::FragmentPending { .. })
             ),
             "an incomplete set is pending, not delivered: {event:?}"
         );
@@ -853,7 +853,7 @@ fn two_compressed_fragments_reassemble_into_the_message() {
     assert!(
         matches!(
             ignored_reason(&first),
-            Some(bitchat_mesh::node::Ignored::FragmentPending)
+            Some(bitchat_mesh::node::Ignored::FragmentPending { .. })
         ),
         "half a set delivers nothing: {first:?}"
     );
