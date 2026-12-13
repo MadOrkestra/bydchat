@@ -720,6 +720,45 @@ enum Action {
     Nothing,
 }
 
+/// What one received frame looked like on the wire, captured before the node runs.
+///
+/// Why a copy: `Node::on_frame` **writes into the caller's buffer** — it inflates a compressed
+/// frame in place and rebuilds it, and reassembly replaces the fragments. A diagnostic that
+/// decodes the buffer after the call therefore describes a frame the peer did not send; the
+/// sixth `p5` run printed `header did not decode` for a 183-byte compressed fragment that had
+/// decoded perfectly. Sixteen bytes of head is enough to recognise a type, and the header
+/// fields are what say whether a fragment's index is our misreading or the sender's.
+#[derive(Clone, Copy)]
+struct FrameSnapshot {
+    kind: u8,
+    version: u8,
+    flags: u8,
+    ttl: u8,
+    payload_len: usize,
+    consumed: usize,
+    head_len: usize,
+    head: [u8; IGNORED_HEAD],
+}
+
+impl FrameSnapshot {
+    fn of(bytes: &[u8]) -> Option<Self> {
+        let header = frame::decode(bytes).ok()?;
+        let head_len = core::cmp::min(header.payload.len(), IGNORED_HEAD);
+        let mut head = [0u8; IGNORED_HEAD];
+        head[..head_len].copy_from_slice(&header.payload[..head_len]);
+        Some(Self {
+            kind: header.kind,
+            version: header.version,
+            flags: header.flags,
+            ttl: header.ttl,
+            payload_len: header.payload.len(),
+            consumed: header.consumed,
+            head_len,
+            head,
+        })
+    }
+}
+
 /// Feed one inbound frame to the node and log what it meant.
 ///
 /// `frame[..received]` is what arrived and the rest of `frame` is spare capacity the node uses
@@ -747,6 +786,12 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
     {
         clock_observe(header.timestamp);
     }
+
+    // What the frame *looked like on the wire*, taken before the node touches it. The node
+    // inflates a compressed frame in place and rebuilds it — so a diagnostic that decodes the
+    // buffer afterwards reads a frame it did not receive, and the sixth run printed
+    // `header did not decode` for a frame that decoded perfectly did.
+    let snapshot = FrameSnapshot::of(&frame[..received]);
 
     let event = match node(|n| n.on_frame(frame, received, now_ms, ephemeral, out)) {
         Some(event) => event,
@@ -919,60 +964,27 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], role: LinkRo
             // hex for the same reason — a type we do not implement is recognisable by its
             // first bytes (research/03 §4's table), and it is bounded so one peer cannot bury
             // the log.
-            let head = frame::decode(&frame[..received]).ok().map(|decoded| {
-                let n = core::cmp::min(decoded.payload.len(), IGNORED_HEAD);
-                let mut bytes = [0u8; IGNORED_HEAD];
-                bytes[..n].copy_from_slice(&decoded.payload[..n]);
-                (n, bytes)
-            });
-            // For a fragment, the *fields* matter more than the hex: a set that cannot be built
-            // is either a peer bug or our parse being off by some bytes, and only the numbers say
-            // which. `ver`/`flags` are here because a header this port reads differently from the
-            // sender is exactly how a fragment ends up with an impossible index.
-            if let Ok(header) = frame::decode(&frame[..received])
-                && header.kind == 0x20
-            {
-                match fragment::parse(header.payload) {
-                    Ok(f) => p5!(
-                        "frag: id={:02x?} index={} total={} type=0x{:02x} chunk={} (ver={} flags=0x{:02x} ttl={} payload={} consumed={})",
-                        f.id,
-                        f.index,
-                        f.total,
-                        f.original_type,
-                        f.chunk.len(),
-                        header.version,
-                        header.flags,
-                        header.ttl,
-                        header.payload.len(),
-                        header.consumed
-                    ),
-                    Err(e) => p5!(
-                        "frag: header refused ({:?}) payload={} head={:02x?} (ver={} flags=0x{:02x} ttl={} consumed={})",
-                        e,
-                        header.payload.len(),
-                        &header.payload[..core::cmp::min(header.payload.len(), 13)],
-                        header.version,
-                        header.flags,
-                        header.ttl,
-                        header.consumed
-                    ),
-                }
-            }
-            match head {
-                Some((n, bytes)) => p5!(
-                    "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} role={}",
-                    kind.unwrap_or(0),
+            if let Some(snapshot) = snapshot {
+                p5!(
+                    "frame: ignored kind=0x{:02x} reason={:?} len={} head={:02x?} (ver={} flags=0x{:02x} ttl={} payload={} consumed={}) role={}",
+                    snapshot.kind,
                     reason,
                     received,
-                    &bytes[..n],
+                    &snapshot.head[..snapshot.head_len],
+                    snapshot.version,
+                    snapshot.flags,
+                    snapshot.ttl,
+                    snapshot.payload_len,
+                    snapshot.consumed,
                     role.as_str()
-                ),
-                None => p5!(
-                    "frame: ignored kind=? reason={:?} len={} (header did not decode) role={}",
+                );
+            } else {
+                p5!(
+                    "frame: ignored kind=? reason={:?} len={} — not even a v1/v2 header (first bytes {:02x?})",
                     reason,
                     received,
-                    role.as_str()
-                ),
+                    &frame[..core::cmp::min(received, IGNORED_HEAD)],
+                );
             }
             Action::Nothing
         }

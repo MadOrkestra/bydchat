@@ -390,6 +390,41 @@ subscriber, announce, the frame loop — runs inside the future that `join`s it,
 trouble-host's own examples use. The task now being polled is also what makes the subscribe's
 listener deliver notifications, which is the next thing this path needs.
 
+## 6i. Sixth P5 run — **Noise XX completes over the air** (2026-12-13)
+
+Owner-flashed the client-task fix. Console: `logs/flash-p5-20261213T162310Z.log`. The board again
+ran as **central** (the phone was advertising), and this time the whole sequence ran:
+
+```text
+gatt: peer characteristic handle=0x0043 props=0x9e writable=yes notifies=yes
+gatt: subscribed to the peer's characteristic (CCCD written)
+announce: sending our signed announce … as a write to handle 0x0043 (163 bytes, att_mtu=251)
+rx: 168 bytes notified by … (central link)
+clock: adopted the peer's time, offset 1797179034643 ms
+peer: [e0,ab,b1,95,b8,fc,21,9b] new=yes (announce checked and tabled; sessions=0)
+noise: starting XX with [e0,ab,…] (62 byte frame, XX message 1)
+rx: 183 bytes notified by …            ← the compressed first fragment
+rx:  94 bytes notified by …            ← the second fragment completes the set
+noise: handshake step role=central peer=Some([e0,ab,…]) reply_len=94 established=yes sessions=1
+status t=10s … sessions=1 inflated=1
+```
+
+| Fact | What it settles |
+|---|---|
+| `established=yes sessions=1` | **Noise XX completes with a stock app over BLE.** First session this project has had on hardware |
+| `inflated=1` | The session needed the DEFLATE decoder: the app compressed the first fragment of its XX answer. Without it the set is refused and XX cannot finish |
+| characteristic `0x0043`, `props=0x9e`, writable + notifies | The app's GATT table matches research/03 §2.1 |
+| clock synced before the handshake | The announce's stamp was adopted in time for our XX message 1 to be inside ±120 s |
+| `requestSync` answered three times | The app asks; we answer with an announce and it writes an announce back |
+
+Not yet seen: a `pm:` line. The capture ends at the 10 s status line, so the private message either
+arrived after the monitor stopped or never left the app — the next run will say which.
+
+One diagnostic bug came out of this run and is fixed: the drop line decoded the receive buffer
+*after* `Node::on_frame` had inflated and rebuilt it, so a compressed fragment that decoded
+perfectly printed `header did not decode`. `p5` now snapshots the header and the first 16 payload
+bytes before handing the frame over.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
