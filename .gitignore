@@ -26,3 +26,6 @@ sdkconfig.old
 .vscode/
 .idea/
 .DS_Store
+
+# Console logs captured by flash-host.sh: local evidence, not repo content.
+logs/

@@ -155,7 +155,7 @@ invert_y=false`, 12/12 buttons (`docs/bringup-log.md` §3). The maths is host-te
 `crates/cyd-board/src/touch.rs`, including board C's measured corner taps (the run-1 set:
 `x_min=585 x_max=3527 y_min=461 y_max=3476`), so rerun `p2` after touching the touch stack.
 
-## The P3 BLE spike (`src/bin/p3.rs`) — written, never run
+## The P3 BLE spike (`src/bin/p3.rs`) — run once, one link
 
 Answers the question that decides the architecture (decision 0a in `docs/STATUS.md` §4):
 **can the classic ESP32 controller hold a central link and a peripheral link at the same
@@ -167,9 +167,23 @@ peak links, per-link MTU, connect/fail/disconnect counters, advertisements seen 
 GATT writes, completed packets and heap use. The line that answers the question is
 `P3 dual-role:` — it only appears when both links are up at the same time.
 
-Status, 2026-12-13: **written and building, never flashed, never run on a board** (commit
-`7c3ed2b`; `docs/STATUS.md` §3 keeps the honest list). It is a normal default bin, so the
-plain build produces it:
+Status, 2026-12-13: **run once on board C, and it works up to one link.** The full log is
+`logs/flash-p3-run1-2026-12-13.log` (`logs/` is git-ignored; `flash-host.sh` writes one per
+run now). Measured: the whole stack boots on the classic ESP32 (`esp-hal` → `esp-radio`
+BTDM → `esp-rtos` → `trouble-host`), the 128-bit service UUID fits a 21-of-31-byte legacy
+advertisement, advertising and a 100 %-duty scan run together, a stock bitchat app connects
+as the **peripheral**, the link settles at **ATT MTU 251**, and the app writes real packets
+to us (13 writes / 1645 bytes in 30 s: 168-byte announces, then 104–108-byte frames) while
+the heap sits at 14.7 KB of 73 KB.
+
+Two links at once is still unproven, and the first run's negative signal was a bug here, not
+a controller limit: BLE allows **one ACL per peer**, so the scan side kept dialling the phone
+that was already connected to us and got `Hci(Connection Already Exists)` six times. `p3` now
+remembers the peers it has links to (either role), never dials one of them, counts the skips
+in `linked_skips=`, and dumps the head of the first five packets a peer writes — the only
+real-world wire bytes this project can get without a second board.
+
+It is a normal default bin, so the plain build produces it:
 
 ```sh
 cargo +esp build --release           # p3 is in the output like the other five

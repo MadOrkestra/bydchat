@@ -40,7 +40,7 @@ target**, A and B are interop peers. Plan of record:
 | `firmware/src/bin/probe.rs` | P0.5 probe (one-shot scripted steps 0–8) — found the pin map |
 | `firmware/src/bin/p1.rs` | P1 acceptance: fills, six colour bars, border, text, counter |
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
-| `firmware/src/bin/p3.rs` | P3 BLE dual-role spike: advertise + scan + accept one link, logs the link count and negotiated ATT MTU (decision 0a) |
+| `firmware/src/bin/p3.rs` | P3 BLE dual-role spike: advertise + scan + accept one link, logs link count, MTU and the head of the first packets a real app writes. **Run once on board C** (`bringup-log.md` §6b): one peripheral link, MTU 251, dual role still open |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
@@ -67,6 +67,13 @@ target**, A and B are interop peers. Plan of record:
   now covered by host tests: inset crosshairs treated as panel edges (systematic 24 px
   inward error) and taps accepted for a target that had just replaced another (aiming lag;
   the demo now arms after 400 ms and rejects a pass whose taps do not map back).
+- **P3 partly measured (2026-12-13, no code proven beyond boot and one link).** On board C,
+  `p3` brought up `esp-hal` 1.3.0 → `esp-radio` 1.0.0-rc.0 → `trouble-host` 0.8, advertised
+  the real bitchat service UUID (21 of 31 adv bytes), scanned at 100 % duty at the same
+  time, accepted a stock bitchat app as a peripheral link, negotiated **ATT MTU 251**, and
+  received **13 writes / 1645 bytes** of real packets (168-byte announces, then 104–108-byte
+  frames) while using 14,752 of 73,728 bytes of heap. Dual role itself is unproven — see
+  decision 0a.
 - **Touch quality is not the risk it looks like.** 15.3 counts/px horizontally and
   11.1 vertically means the controller resolves ~1/15 of a pixel, so the fingertip is the
   only error source; 64 px buttons are comfortable. Freehand drawing was dropped from the
@@ -89,6 +96,8 @@ target**, A and B are interop peers. Plan of record:
 **Assumed, not verified (do not build on these silently):**
 - `p4` has never run on target. Its cases pass on the host through the same
   `selftest::run`, so the risk is target-only (endianness/usize width), not logic.
+- **Two simultaneous links are unproven.** One link plus a 100 %-duty scan works; nothing
+  yet shows the controller holding a central *and* a peripheral link at once.
 - `esp-radio`'s BLE for `esp32` (`ble` feature pulls `esp-wifi-sys-esp32?/bt`) is what
   `p3` is built on; whether it links is a compile result, whether *dual role* works is a
   hardware result. The second half is decision 0a and only the board can answer it.
@@ -102,10 +111,15 @@ target**, A and B are interop peers. Plan of record:
    PSRAM, BLE 4.2, CH340 bridge. No S3 support, no chip-selection feature, no second CI
    target. A and B are interop peers only. The PSRAM/8 MB assumptions in `05` §2.1 are
    void; `08` §3 replaces them with a stripe budget.
-0a. **BLE dual role on the classic ESP32 controller — open, blocking P5.** bitchat needs
-   peer and scanner at once; BLE 4.2 link count is unverified. P3 starts with a spike that
-   advertises *and* scans while connecting to another board, logging both links and the
-   negotiated MTU (`08` §4). Fallback if it cannot: role time-slicing.
+0a. **BLE dual role on the classic ESP32 controller — half answered, blocking P5.** The
+   first `p3` run (2026-12-13, `bringup-log.md` §6b) proved the stack boots, advertises and
+   scans at once, accepts a real bitchat app as a **peripheral**, and negotiates an **ATT
+   MTU of 251**. Link *count* is still open, and the run's negative signal was a spike bug:
+   BLE allows one ACL per peer, so the scan side was dialling the phone it was already
+   connected to (`Connection Already Exists`). `p3` now remembers its linked peers. What is
+   missing is a second distinct peer: phone on the peripheral link + board A on the central
+   one (`ELF_REL=…/p3 ./flash-host.sh` on A, phone stays connected to C). Fallback if two
+   roles ever conflict: role time-slicing.
 1. **Noise implementation — resolved.** Hand-rolled `no_std` XX in `crates/bitchat-noise`
    (RustCrypto primitives, no allocator, ephemerals injected by the caller). The tie-breaker
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
@@ -135,8 +149,10 @@ target**, A and B are interop peers. Plan of record:
 
    ```sh
    ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
-   ./dev.sh monitor
    ```
+
+   `flash-host.sh` now tees the console to `logs/flash-p3-<UTC>.log` (git-ignored), so a run
+   can be handed over as a path instead of a paste.
 2. **First target run of the codec self-test (needs the owner + board C, no code work).**
 
    ```sh
@@ -190,6 +206,9 @@ target**, A and B are interop peers. Plan of record:
   because the container never sees that directory. `CARGO_TARGET_DIR=/target`, created and
   chowned in the image. Symptom of a stale volume: the entrypoint warns;
   `docker volume rm bitchat-cyd_target-cache` fixes it.
+- **BLE allows one ACL per peer.** "Connection Already Exists" when dialling a peer we are
+  already linked to (in either role) is normal, not a dual-role verdict; a mesh node must
+  remember its links before it decides to dial. The first `p3` run burned its verdict on it.
 - All three boards enumerate as `/dev/cu.usbserial-21440` (identical CH340 serial
   strings), so a port name cannot select a board: flash and monitor one at a time.
 - **`target/` in the sandbox is root-owned**: always build with

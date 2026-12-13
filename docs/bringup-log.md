@@ -204,7 +204,40 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | 2026-12-12 | P2 | `p2` v1: four-corner calibration, corner-error check, live dots | **failed twice, both demo bugs**: corner taps mapped 32 px inward (inset crosshairs used as panel edges) and a later pass accepted taps aimed at the previous target (aiming lag) | fixed in `crates/cyd-board/src/touch.rs` (`d7490a5`) and in the demo (`2cbf396`); host tests added |
 | 2026-12-12 | P2 | `p2` v2 on board C: calibration, corner re-check, 3×4 grid of 64 px buttons | **passed**: calibration run 2 → `x_min=549 x_max=3519 y_min=495 y_max=3390 x_at=(216,24) y_at=(24,296) swap=false invert_x=true invert_y=false`; button phase **12/12 hit**, worst offset from centre 13 px; corner self-check worst error well inside the 40 px reject limit | owner-run; §3 now holds the transform, the spread and the accuracy numbers. `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
 | 2026-12-13 | P4 | `p4`: ten codec cases through `bitchat_proto::selftest` | **host only**: the same ten cases pass on the host (`cargo +stable test -p bitchat-proto --features selftest`); the image builds, but it has **not been flashed** | waiting on the owner: `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh`, expect `P4 RESULT: OK` |
-| 2026-12-13 | P3 | `p3`: BLE dual-role spike (advertise + scan + one link, logs MTU) | **written, not flashed**: answers open decision 0a (central and peripheral link at the same time, negotiated ATT MTU) | `firmware/src/bin/p3.rs`; needs the owner to flash it |
+| 2026-12-13 | P3 | `p3` first run: BLE stack boot, advertise + scan, accept one link, log the ATT MTU | **mostly passed**: the esp-radio/trouble-host stack boots and runs on the classic ESP32; a real bitchat phone app connected, negotiated **ATT MTU 251**, and wrote 168-byte packets into the characteristic. Link *count* still unproven — see §6b | `firmware/src/bin/p3.rs`; log in `logs/flash-p3-run1-2026-12-13.log` |
+
+## 6b. BLE — first P3 run (2026-12-13)
+
+First time any BLE code ran on this board. Owner-flashed `p3`; the full console is
+`logs/flash-p3-run1-2026-12-13.log` (`logs/` is git-ignored, and `flash-host.sh`
+now writes one file per run). What it established:
+
+| Fact | Evidence |
+|---|---|
+| The whole stack boots on a classic ESP32: `esp-hal` 1.3.0 → `esp-radio` 1.0.0-rc.0 BTDM controller → `esp-rtos` → `trouble-host` 0.8, with a 72 KB heap | `P3 boot: esp-hal init ok (cpu 240MHz, ble_lp_clk=Xtal)`, `radio: BLE controller up (esp32 BTDM, max_connections=2, hci_slots=4)`, `host: trouble-host 0.8 up` — app running 210 ms after `POWERON_RESET` |
+| Our 128-bit service UUID fits a legacy advertisement | `adv payload 21 of 31 bytes` |
+| Advertising and scanning run at the same time | `adv: advertising, connectable` and `scan: scanning… 100% duty` interleaved in one log; 23 advertising reports collected in 30 s in a normal room |
+| A stock bitchat app finds us and connects, in the peripheral role | `link up: role=peripheral peer=… mtu=23` (the phone's resolvable-random address, `d8:23:04:ae:cc:70`) |
+| The ATT MTU it negotiates is **251** (requested 251, granted 251), i.e. a 247-byte payload per packet | `mtu: peripheral link negotiated att_mtu=251`, `link: data length updated (peripheral) tx_octets=27 rx_octets=251` |
+| A real client *sends* bitchat packets to us | 13 writes / 1645 bytes in 30 s: `len=168` (an announce), then 106/108/104/106/105 — plus one 2-byte write to a non-packet handle |
+| Runtime memory is not a problem at one link | `heap_used=14752/73728` with the GATT server live — ~59 KB spare |
+| **Dual role is still unproven**, and the first attempt to prove it was measuring the wrong thing | `connect: failed … Hci(Connection Already Exists)` ×6 — the scan side kept dialling the phone that was *already connected to us*, see below |
+
+**One ACL per peer.** BLE allows a single link per peer address, so dialling the
+peer that already holds a link always fails with `Connection Already Exists`.
+The spike had no memory of its own links and retried every scan cycle, which
+produced the six failures and burned the first run's verdict line. That is a
+bug in the spike, not a limit of the controller: `p3` now tracks the peers it is
+linked to (either role), skips them as connect candidates, reports the skip in
+`linked_skips=`, and names the case if it ever happens again. The remaining
+question — two links, two *different* peers — needs a second device: the phone
+holds the peripheral link, and board A or B (flashed with `p3`) supplies the
+central one.
+
+Two smaller findings for later phases: the app writes packets larger than the
+32-byte characteristic value, so the real GATT table must use a ≥512-byte value
+plus notifications; and `gatt: other request (no handle accessor in 0.8)` is
+`trouble-host` 0.8 lacking accessors, not a protocol error.
 
 ## 7. Notes and vendor claims (not yet verified)
 

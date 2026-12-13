@@ -40,6 +40,11 @@ host. Do not start UI work before the wire format passes conformance.
 - Building and flashing happen through `./dev.sh` on the host:
   `./dev.sh build`, `./dev.sh flash`, `./dev.sh test`, `./dev.sh board`; on macOS
   the flash goes through `./flash-host.sh` (`ELF_REL=` picks the bin).
+- **Ask for a log path, not a paste.** `./flash-host.sh` writes every board
+  interaction to `logs/<command>-<UTC>.log` (git-ignored), so `logs/flash-p3-…`
+  is readable from the sandbox exactly like any other file in the working
+  directory. When the owner reports "it printed X", the first move is to read
+  the newest file in `logs/`.
 - The toolchain image is `docker/Dockerfile` + `compose.yaml`; credentials persist
   in the `vibe-secrets` volume. `compose.yaml` masks repo `.env` files with
   `/dev/null`, so reading a `.env` inside the container yields nothing — by design.

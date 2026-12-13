@@ -143,6 +143,14 @@ struct Stats {
     packets_completed: u32,
     /// Highest number of links seen up at once — the answer to the question.
     peak_links: u8,
+    /// Peers that already have a link, in either role. BLE allows one ACL per
+    /// peer, so dialling an address that is already connected fails with
+    /// "Connection Already Exists" — a property of the controller, not a
+    /// dual-role failure. The first flash run did exactly that and spent 30 s
+    /// retrying the phone that was already connected to us as a peripheral.
+    linked: [Option<Address>; CONNECTIONS_MAX],
+    /// Discovery reports ignored because that peer is already linked.
+    linked_skips: u32,
     /// Address of the first matching advertiser, waiting for the central task.
     candidate: Option<Address>,
     /// Our own BLE address, so a scan report of ourselves is not mistaken for a peer.
@@ -165,6 +173,8 @@ impl Stats {
             gatt_write_bytes: 0,
             packets_completed: 0,
             peak_links: 0,
+            linked: [None; CONNECTIONS_MAX],
+            linked_skips: 0,
             candidate: None,
             self_addr: None,
         }
@@ -181,6 +191,36 @@ fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
     STATS.with(f)
 }
 
+/// Remember that this peer now has a link, so the scan side stops dialling it.
+fn mark_linked(addr: Address) {
+    stats(|s| {
+        for slot in s.linked.iter_mut() {
+            if *slot == Some(addr) {
+                return;
+            }
+            if slot.is_none() {
+                *slot = Some(addr);
+                return;
+            }
+        }
+    });
+}
+
+/// The peer's link is gone; it is diallable again.
+fn unmark_linked(addr: Address) {
+    stats(|s| {
+        for slot in s.linked.iter_mut() {
+            if *slot == Some(addr) {
+                *slot = None;
+            }
+        }
+    });
+}
+
+fn is_linked(addr: Address) -> bool {
+    stats(|s| s.linked.contains(&Some(addr)))
+}
+
 /// Snapshot of the bookkeeping the status line needs, taken in one lock.
 struct Snapshot {
     links: u8,
@@ -191,6 +231,7 @@ struct Snapshot {
     peripheral_mtu: u16,
     adv_reports: u32,
     adv_matches: u32,
+    linked_skips: u32,
     connects: u32,
     connect_failures: u32,
     disconnects: u32,
@@ -209,6 +250,7 @@ fn snapshot() -> Snapshot {
         peripheral_mtu: s.peripheral_mtu,
         adv_reports: s.adv_reports,
         adv_matches: s.adv_matches,
+        linked_skips: s.linked_skips,
         connects: s.connects,
         connect_failures: s.connect_failures,
         disconnects: s.disconnects,
@@ -317,6 +359,12 @@ impl EventHandler for Events {
                     return (false, s.adv_reports);
                 }
                 s.adv_matches += 1;
+                // One ACL per peer: dialling a peer we are already linked to
+                // (in either role) always fails, so it is never a candidate.
+                if s.linked.contains(&Some(addr)) {
+                    s.linked_skips += 1;
+                    return (false, s.adv_reports);
+                }
                 // First match wins; later ones are logged but not queued, so a
                 // second identical board does not make the central task chase
                 // a moving target.
@@ -566,6 +614,7 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         // 23 until the peer sends ATT_EXCHANGE_MTU_REQ, so this first print is
         // "before", and the status line shows the settled value.
         let peer = connection.peer_address();
+        mark_linked(peer);
         let links = set_link(LinkRole::Peripheral, true, connection.att_mtu());
         p3!(
             "link up: role=peripheral peer={:?} mtu={} (ATT default until the peer exchanges) links={}",
@@ -616,9 +665,10 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                             let packet_handle = server.bitchat.packet.handle;
                             let to_packet = write.handle() == packet_handle;
                             write.with_data(|offset, data| {
-                                stats(|s| {
+                                let n = stats(|s| {
                                     s.gatt_writes += 1;
                                     s.gatt_write_bytes += data.len() as u32;
+                                    s.gatt_writes
                                 });
                                 p3!(
                                     "gatt: write handle=0x{:04x} offset={} len={} bitchat_char={}",
@@ -627,6 +677,14 @@ async fn peripheral_role(stack: &BtStack<'_>) {
                                     data.len(),
                                     if to_packet { "yes" } else { "no" }
                                 );
+                                // The first few packets from a real app are the
+                                // only real-world wire bytes this project can get
+                                // without a second board: dump their heads so the
+                                // codec can be checked against a live peer later.
+                                if to_packet && n <= 5 {
+                                    let head = &data[..data.len().min(32)];
+                                    p3!("gatt: write #{} head: {:02x?}", n, head);
+                                }
                             });
                         }
                         GattEvent::Read(read) => {
@@ -693,6 +751,7 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         };
 
         let links = set_link(LinkRole::Peripheral, false, 0);
+        unmark_linked(peer);
         stats(|s| s.disconnects += 1);
         p3!(
             "link down: role=peripheral peer={:?} reason={:?} links={}",
@@ -774,6 +833,7 @@ async fn central_role(stack: &BtStack<'_>) {
                     s.connects += 1;
                     s.candidate = None;
                 });
+                mark_linked(peer);
                 let links = set_link(LinkRole::Central, true, conn.att_mtu());
                 p3!(
                     "link up: role=central peer={:?} our_role={:?} mtu={} (before exchange) links={}",
@@ -807,6 +867,7 @@ async fn central_role(stack: &BtStack<'_>) {
                     match conn.next().await {
                         ConnectionEvent::Disconnected { reason } => {
                             let links = set_link(LinkRole::Central, false, 0);
+                            unmark_linked(peer);
                             stats(|s| s.disconnects += 1);
                             p3!(
                                 "link down: role=central peer={:?} reason={:?} links={}",
@@ -855,7 +916,14 @@ async fn central_role(stack: &BtStack<'_>) {
                     // that refuses us should not be retried forever.
                     s.candidate = None;
                 });
-                p3!("connect: failed to {:?}: {:?}", candidate, e);
+                if is_linked(candidate) {
+                    p3!(
+                        "connect: {:?} is already linked in the other role — one ACL per peer, not a dual-role result",
+                        candidate
+                    );
+                } else {
+                    p3!("connect: failed to {:?}: {:?}", candidate, e);
+                }
                 // Cooldown, so a peer that refuses us (e.g. its own connection
                 // slots are full because it is already linked to us in the other
                 // role) is retried at a readable rate instead of spinning.
@@ -891,7 +959,7 @@ async fn status_loop() {
         let heap = esp_alloc::HEAP.stats();
         let heap_used = heap.current_usage;
         p3!(
-            "status t={}s links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} gatt_writes={} gatt_bytes={} pkts_completed={} heap_used={}/{}",
+            "status t={}s links={} (peak={}) central={}(mtu={}) peripheral={}(mtu={}) connects={} fails={} disconnects={} adv_seen={} adv_match={} linked_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} heap_used={}/{}",
             start.elapsed().as_secs(),
             s.links,
             s.peak_links,
@@ -904,6 +972,7 @@ async fn status_loop() {
             s.disconnects,
             s.adv_reports,
             s.adv_matches,
+            s.linked_skips,
             s.gatt_writes,
             s.gatt_write_bytes,
             s.packets_completed,
