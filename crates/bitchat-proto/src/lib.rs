@@ -23,6 +23,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod board;
+pub mod courier;
 pub mod ed25519;
 pub mod file;
 pub mod fragment;
@@ -33,6 +35,7 @@ pub mod padding;
 pub mod peer_id;
 pub mod peer_state;
 pub mod private_message;
+pub mod request_sync;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 pub mod signing;

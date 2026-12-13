@@ -13,6 +13,12 @@
 //! (v2 only), 4 = RSR. Unknown bits are preserved untouched: a frame we relay must come
 //! out the far side byte-identical, so re-encoding may not "clean up" what we do not
 //! understand.
+//!
+//! `IS_COMPRESSED` (bit 2) is the one flag this port treats asymmetrically, by decision
+//! (`docs/STATUS.md` §4 decision 4, 2026-12-13): we **decode** compressed frames — a stock
+//! peer sends them, and `inflate.rs` exists because the wire proved the question — but we
+//! never **emit** the flag. A receiver has to accept uncompressed frames anyway, and a
+//! DEFLATE compressor costs RAM we do not have on the CYD, so compression is receive-only here.
 
 /// Header length for protocol version 1 (2-byte payload length field).
 pub const V1_HEADER_LEN: usize = 14;

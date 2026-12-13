@@ -18,15 +18,18 @@ upstream's golden vectors — see `tests/conformance.rs`.
 | `private_message` | `0x00` message id (1-byte length), `0x01` content (1 byte, ≤255) or `0x02` extended content (2 bytes, ≤16 000); unknown tags and duplicates rejected as upstream does |
 | `file` | `0x01` name / `0x02` size (u32 BE) / `0x03` mime (2-byte lengths) plus `0x04` content with a **4-byte** length, legacy 2-byte content length and 8-byte size accepted, repeated content TLVs concatenated via `chunks()` |
 | `peer_state` | `version(1)` + capabilities + 32-byte signing key, with duplicate, length and non-canonical-capabilities rejection |
+| `request_sync` | the `0x21` payload: `0x01` p / `0x02` m (u32 BE) / `0x03` GCS bitstream (≤1024 B) / `0x04` type mask / `0x05` since-timestamp (u64 BE) / `0x06` fragment-ID filter, all with 2-byte lengths; unknown tags and duplicates tolerated exactly as upstream tolerates them |
+| `courier` | the `0x04` envelope: `0x01` 16-byte recipient tag, `0x02` expiry (u64 BE ms), `0x03` ciphertext (1..=16 KiB), `0x04` copies (clamped to 1..=8, omitted when 1), `0x05` prekey id (u32 BE); pinned against upstream's published `docs/courier-test-vectors.json` envelope |
+| `board` | the `0x23` payload, post and tombstone, 2-byte lengths: kind, 16-byte post id, geohash (empty = mesh-local, ≤12 base32 chars), content (1..=512 B), author key/nickname, created/expires (u64 BE, ≤7 days apart), flags, 64-byte signature, deleted-at; plus the Ed25519 preimage (`bitchat-board-v1` / `bitchat-board-del-v1`) |
 | `signing` | the Ed25519 preimage: TTL zeroed, signature and RSR flag removed, payload exactly as received, padded to the *signing* bucket — plus the legacy wire-padded form a verifier must also accept |
 | `ed25519` | the signature itself: `KeyPair` from a 32-byte seed, `PublicKey` verify (strict), `sign_frame` over the preimage, and `with_signature` to get the frame that goes on the wire. Two preimages are accepted on verify — the signing-bucket form and the wire-padded one iOS 2.0.0/2.1.0 produced |
 | `selftest` | eleven cases in one function, behind the `selftest` feature, run by `firmware/src/bin/p4.rs` on the board and by `tests/selftest.rs` on the host |
 
 Conformance gate — `cargo +stable test -p bitchat-proto --target <host> --features selftest`,
-which is what `./dev.sh test` and CI run. **81 host tests** as of 2026-12-13, summed from the
-`test result:` lines: 66 unit tests in `src/` (11 of them Ed25519), 14 in `tests/conformance.rs`,
+which is what `./dev.sh test` and CI run. **125 host tests** as of 2026-12-13, summed from the
+`test result:` lines: 110 unit tests in `src/` (11 of them Ed25519), 14 in `tests/conformance.rs`,
 1 in `tests/selftest.rs` (without `--features selftest` the last one does not exist, so a bare run
-reports 80). What they gate:
+reports 124). What they gate:
 
 - all three frames in `binaryProtocol.frames` decode, agree with their stated fields, and
   re-encode byte-identically — v1 public message, v1 directed+signed, and v2
@@ -53,6 +56,11 @@ reports 80). What they gate:
   together;
 - the ten `selftest` cases pass, which is the same code `firmware/src/bin/p4.rs` prints on
   the board (it has not run on target yet — `docs/STATUS.md` §3).
+- the three 2-byte-length payloads round-trip byte-identically, reject truncation, an
+  over-long length, an oversized field and a trailing partial header where upstream does, and
+  each is pinned to bytes computed independently of this crate's encoders; the courier envelope
+  is additionally pinned to the 74-byte TLV published in upstream
+  `docs/courier-test-vectors.json` (`envelopeTLV.encoded` at commit `669d5ea1`).
 
 CI runs this crate's suite (with `--features selftest`) in its *host* job alongside clippy,
 and builds it for `xtensa-esp32-none-elf` in the *firmware* job; both were green at `6dbe968`
@@ -89,9 +97,15 @@ parser on the target (`serde_json` is a dev-dependency only).
    pinned by real `zlib` output, including the 218-byte padding-heavy payload that shape
    produced, plus a truncation sweep and a single-byte-corruption sweep.~~
    What is still open: *compressing* what we send. Nothing here writes DEFLATE, and the port
-   sends everything uncompressed, which a peer accepts.
-2. `requestSync` / courier / board payloads, if the roadmap needs them before the UI
-   (`docs/research/05` §3 defers most of these deliberately).
+   sends everything uncompressed, which a peer accepts — that is now a recorded decision, not
+   an omission: see the `IS_COMPRESSED` note at the top of `src/frame.rs` and
+   `src/inflate.rs` (`docs/STATUS.md` §4 decision 4).
+2. ~~`requestSync` / courier / board payloads~~ — **done** (2026-12-13): `src/request_sync.rs`,
+   `src/courier.rs` and `src/board.rs`, all 2-byte-length TLVs, read from upstream at pinned
+   commit `669d5ea1` (`bitchat/Models/RequestSyncPacket.swift`,
+   `localPackages/BitFoundation/.../CourierEnvelope.swift`, `bitchat/Protocols/BoardPackets.swift`).
+   Not wired into `bitchat-mesh`/`bitchat-node` yet: nothing here sends or answers a sync
+   request, carries a courier envelope, or posts to a board.
 
 3. ~~**Wiring the signature into the node.**~~ — **done** (commit `e237598`): `bitchat-mesh`
    signs announces and public messages, verifies announces against their own key TLV and other

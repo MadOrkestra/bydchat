@@ -17,6 +17,14 @@
 //! so a peer that compresses cannot be talked to at all without this. Refusing compressed
 //! frames was a defensible budget decision when they were hypothetical; it is not one now.
 //!
+//! # Why we never emit `IS_COMPRESSED`
+//!
+//! Sender-side compression is deliberately **not** implemented (decision 4 in
+//! `docs/STATUS.md` §4). We decode compressed frames because a stock peer sends them, but we
+//! never set the flag ourselves: the receiver must accept uncompressed frames anyway, and a
+//! compressor costs RAM we do not have on the CYD. So `inflate` is the only direction that
+//! exists here; there is no deflate counterpart in this crate.
+//!
 //! # Why not a crate
 //!
 //! `miniz_oxide` keeps a 32 KiB LZ dictionary in its decompressor state, which is a third of

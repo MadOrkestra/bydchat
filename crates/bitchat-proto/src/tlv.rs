@@ -114,6 +114,74 @@ pub fn write(out: &mut [u8], offset: usize, tag: u8, value: &[u8]) -> Result<usi
     Ok(end)
 }
 
+/// Iterate `tag(1) length(2, big-endian) value` pairs — the width the request-sync, courier
+/// and board payloads use (`TLVLengthWidth.twoBytes` in `TLVCoding.swift`, lines 37-47).
+///
+/// Unknown tags are yielded like any other; skipping them is the caller's decision.
+pub struct Reader16<'a> {
+    buf: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader16<'a> {
+    pub const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, offset: 0 }
+    }
+
+    /// Read the next entry. With `allow_trailing_header_remainder` set, fewer than three
+    /// trailing bytes end the iteration cleanly instead of failing — upstream's
+    /// `TLVReader.next(allowTrailingHeaderRemainder:)` (TLVCoding.swift:131-141), which some
+    /// decoders pass and others do not. A value shorter than its length is always
+    /// [`Error::Truncated`].
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(
+        &mut self,
+        allow_trailing_header_remainder: bool,
+    ) -> Result<Option<(u8, &'a [u8])>, Error> {
+        let remaining = self.buf.len() - self.offset;
+        if remaining == 0 {
+            return Ok(None);
+        }
+        if remaining < 3 {
+            // Too short for a full header: a clean stop where upstream allows it, a typed
+            // error where it does not — never an index past the buffer.
+            return if allow_trailing_header_remainder {
+                Ok(None)
+            } else {
+                Err(Error::Truncated)
+            };
+        }
+        let tag = self.buf[self.offset];
+        let len = u16::from_be_bytes([self.buf[self.offset + 1], self.buf[self.offset + 2]]);
+        let start = self.offset + 3;
+        let end = start.checked_add(len as usize).ok_or(Error::Truncated)?;
+        if end > self.buf.len() {
+            return Err(Error::Truncated);
+        }
+        self.offset = end;
+        Ok(Some((tag, &self.buf[start..end])))
+    }
+}
+
+/// Append one `tag(1) length(2, big-endian) value` TLV to `out` at `offset`, returning the new
+/// offset. A value longer than 65,535 bytes does not fit the width and is
+/// [`Error::BadLength`], never silently truncated.
+pub fn write16(out: &mut [u8], offset: usize, tag: u8, value: &[u8]) -> Result<usize, Error> {
+    if value.len() > u16::MAX as usize {
+        return Err(Error::BadLength(tag));
+    }
+    let end = offset
+        .checked_add(3 + value.len())
+        .ok_or(Error::BufferTooSmall)?;
+    if end > out.len() {
+        return Err(Error::BufferTooSmall);
+    }
+    out[offset] = tag;
+    out[offset + 1..offset + 3].copy_from_slice(&(value.len() as u16).to_be_bytes());
+    out[offset + 3..end].copy_from_slice(value);
+    Ok(end)
+}
+
 /// The announce payload, parsed into its known fields.
 ///
 /// Everything is optional because an announce from a peer we do not understand is still
