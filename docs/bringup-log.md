@@ -69,18 +69,23 @@ Discriminators, cheapest first:
 
 ## 1c. Board variants on the bench (2026-12-14)
 
-There is more than one physical board in play, and they are **not** the same variant:
+There is more than one physical board in play, and they are **not** the same variant.
+**Case colour identifies a board** (owner, 2026-12-14): the **yellow** case is the current
+primary with the working touchscreen; the two newly connected boards are **black**
+(secondary) and **green** (primary) — from 2026-12-14 all bring-up probes are re-run from
+P0 on those two.
 
-| MAC | Role | Display + touch | Verdict |
-|---|---|---|---|
-| `6c:c8:40:5c:54:fc` | **primary** (c1) | panel driven correctly, XPT2046 touch works, calibration in §3 measured on this board | the outlier — full P7 UI acceptance runs here |
-| `00:70:07:81:4b:ec` | secondary (old c2) | white screen (backlight on, no image), no touch response | radio-only test node |
-| `c0:cd:d6:85:75:9c` | secondary (new c2) | white screen, no touch response — same symptom as the old secondary | radio-only test node; keep for two-board P5 tests, screen off / no UI fixes |
+| MAC | Case | Role | Display + touch | Verdict |
+|---|---|---|---|---|
+| `6c:c8:40:5c:54:fc` | **yellow** | primary (c1) until 2026-12-14 | panel driven correctly, XPT2046 touch works, calibration in §3 measured on this board | the outlier — full P7 UI acceptance ran here |
+| `00:70:07:81:4b:ec` | — | secondary (old c2) | white screen (backlight on, no image), no touch response | radio-only test node |
+| `c0:cd:d6:85:75:9c` | — | secondary (previous c2) | white screen, no touch response — same symptom as the old secondary | radio-only test node |
+| `ec:64:c9:90:f9:28` | green or black (UNVERIFIED which — enumerated on `/dev/ttyUSB0` 2026-12-14) | new board, probe target | not yet probed | bring-up probes re-run from P0 on this + its pair |
 
-Observed 2026-12-14: both secondary boards show the identical white-screen / no-touch
-behaviour, so they are probably the same board type as each other and the primary is the
-outlier (different panel or touch wiring — UNVERIFIED which). Do not spend UI effort on
-the secondary boards; use them for radio/mesh testing only.
+Observed 2026-12-14: both old secondary boards show the identical white-screen / no-touch
+behaviour, so they are probably the same board type as each other and the yellow-case
+primary is the outlier (different panel or touch wiring — UNVERIFIED which). Do not spend
+UI effort on white-screen boards; use them for radio/mesh testing only.
 
 ## 2. Display
 
