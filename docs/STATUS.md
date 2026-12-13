@@ -86,10 +86,10 @@ peer, and the only reference implementation we can talk to. Plan of record:
 
 **Verified in the sandbox (no board):**
 - `cargo +esp build --release` and `cargo +esp clippy --release -- -D warnings` are clean
-  for `main`, `p1`, `p2`, `p4` (and `p3` once it compiles). `cargo +stable test` is green
-  for all five host crates: `cyd-board` 23, `bitchat-proto` 80 (`--features selftest` adds
-  the on-target case, 81), `bitchat-mesh` 36, `bitchat-noise` 17, `bitchat-node` 8 — 164
-  cases in total.
+  for `main`, `p1`, `p2`, `p3`, `p4`. `cargo +stable test` is green for all five host
+  crates: `cyd-board` 38, `bitchat-proto` 80 (`--features selftest` adds the on-target
+  case, 81), `bitchat-mesh` 36, `bitchat-noise` 17, `bitchat-node` 8 — 179 cases in
+  total.
 - The **upstream conformance gate passes**: every section of
   `crates/bitchat-proto/tests/data/wire-format-test-vectors.json` that this port claims to
   implement decodes, agrees with its stated fields, and re-encodes byte-identically.
@@ -128,7 +128,12 @@ peer, and the only reference implementation we can talk to. Plan of record:
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
    byte, so "battle-tested" is a test result rather than a dependency. `snow` stays the
    reference implementation to diff against when a vector disagrees.
-2. **Persistence:** NVS layout for identity, nickname, favourites, last N messages.
+2. **Persistence:** the log format is decided and host-tested
+   (`crates/cyd-board/src/store.rs`: append-only records over a `Flash` trait, two 4 KiB
+   sectors, CRC-32/ISO-HDLC, commit byte programmed last, 15 tests covering torn writes and
+   an interrupted compaction). What is missing is the `esp-storage` `impl` of `Flash`
+   against a real partition, and wiring it into `bitchat_node::identity`. Favourites and
+   message history have no record keys yet.
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
 4. **Compressed payloads:** upstream sets a "compressed" flag and uses raw DEFLATE. This

@@ -1,7 +1,7 @@
 //! Board support for the **classic ESP32 CYD** on the desk (the board).
 //!
-//! Everything hardware-independent lives in [`geom`] and [`font`] and is tested on
-//! the host; the esp-hal driver sits behind the `hardware` feature.
+//! Everything hardware-independent — [`geom`], [`font`], [`touch`] and [`store`] — is
+//! compiled and tested on the host; the esp-hal drivers sit behind the `hardware` feature.
 //!
 //! The pin numbers are not typed here — esp-hal wants its own peripheral singletons —
 //! but [`pins`] holds them as constants so the code and
@@ -12,6 +12,7 @@
 pub mod font;
 pub mod geom;
 pub mod pins;
+pub mod store;
 pub mod touch;
 
 #[cfg(feature = "hardware")]
