@@ -768,13 +768,14 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     let bob_id = bob.peer_id();
     handshake(&mut alice, &mut bob);
 
-    // 500 bytes of body: the sealed frame is bigger than either buffer below.
+    // 300 bytes of body: the sealed frame fits the reassembler's MAX_FRAME but is bigger
+    // than either buffer below.
     let mut buf = [0u8; 1024];
     let n = alice
         .send_private(
             &bob_id,
             inner::TYPE_PRIVATE_MESSAGE,
-            &[b'y'; 500],
+            &[b'y'; 300],
             7,
             1_766_000_000_000,
             &mut buf,
@@ -1228,4 +1229,62 @@ fn the_xx_static_key_is_the_announced_noise_key() {
         "the static key from XX is the announce's noise key, byte for byte"
     );
     assert_eq!(session.peer_id(), bob_announced);
+}
+
+/// The retry path `p5`'s stash relies on: an encrypted frame that arrives before any session
+/// exists is rejected with `NoSession`, and re-feeding the *same bytes* after the handshake
+/// completes must decrypt — encrypted frames do not go through the mesh dedup set, so the
+/// retry is not swallowed as a duplicate (`docs/bringup-log.md` §6z continued).
+#[test]
+fn an_encrypted_frame_rejected_with_no_session_decrypts_when_replayed_after_handshake() {
+    let mut alice = node(0x31, "alice");
+    let mut bob = node(0x32, "bob");
+    let alice_id = alice.peer_id();
+    let bob_id = bob.peer_id();
+
+    // The real scenario is the peer re-handshaking mid-link: handshake, seal, then bob drops
+    // the session (fresh boot / the §6y stale-session path) and the frame arrives →
+    // NoSession; after the *next* handshake the same bytes must open.
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    handshake(&mut alice, &mut bob);
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            b"queued while offline",
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .expect("sealed");
+    let whole = frame[..n].to_vec();
+
+    // Bob drops the session (fresh boot / peer re-handshaked): the frame can no longer open.
+    assert!(bob.drop_session(&alice_id));
+    let (event, _) = deliver(&mut bob, &whole, 0xB2, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Ignored {
+                reason: bitchat_mesh::node::Ignored::NoSession,
+                ..
+            }
+        ),
+        "expected NoSession, got {event:?}"
+    );
+
+    // The handshake runs again; the parked frame is replayed and must decrypt — the dedup set
+    // must not eat it.
+    handshake(&mut alice, &mut bob);
+    let (event, body) = deliver(&mut bob, &whole, 0xB3, &mut out);
+    match event {
+        Event::Private { from, kind, len } => {
+            assert_eq!(from, alice_id);
+            assert_eq!(kind, inner::TYPE_PRIVATE_MESSAGE);
+            assert_eq!(len, 20);
+        }
+        other => panic!("expected the replayed frame to decrypt, got {other:?}"),
+    }
+    assert_eq!(&body, b"queued while offline");
 }
