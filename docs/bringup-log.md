@@ -117,6 +117,55 @@ behaviour, so they are probably the same board type as each other and the yellow
 primary is the outlier (different panel or touch wiring — UNVERIFIED which). Do not spend
 UI effort on white-screen boards; use them for radio/mesh testing only.
 
+## 1e. What was tried on the white-screen boards (2026-12-14) — all clean misses
+
+The green (`ec:64:c9:90:f9:28`) and black (`00:70:07:81:4b:ec`) boards were labelled
+`ESP32-2432S028` (black has two USB ports, like the working yellow board) and their
+seller demo drove display *and* touch. Everything below failed: the panel stayed white.
+
+| Probe | Covered | Result |
+|---|---|---|
+| `probe` (P0.5 one-shot) | known-good CYD map, ILI9341 minimal, INVON off/on | no colour change; XPT2046 reads x=0 y=4095, PENIRQ never low |
+| `probe3` | paint-per-candidate bus sweep: 14/13 cs15 dc2; +reset 4; +reset 5; 18/23 cs15 dc2; 18/23 cs5 dc4; 14/13 cs15 dc4 | white on every candidate |
+| full ILI9341 (TFT_eSPI `ILI9341_Init.h`, power/VCOM/DFUNCTL/gammas) | the init a CYD actually needs | white |
+| full ST7789 (`ST7789_Init.h`), reset variants: none / GPIO4 pulse / GPIO5 pulse | the CYD2USB controller | white |
+| ST7796 in the same footprint | — | white |
+| ILI9341 + ST7789 with the touch CS (33) and SD CS (5) parked high | bus contention from floating chip selects | white |
+| `probe10` read-id sweep | 12 buses x 16 (cs, dc) pairs, commands 0x04/0xD3/0xDA/0x0B | only hits on sclk 25 / mosi 32 / miso 39 — that is the **XPT2046 answering**, not a display. Note a read-id sweep cannot prove a display absent: `TFT_MISO` is often not wired on clones. |
+| I²C sweep for a capacitive touch controller | 21 SDA/SCL pairs, 0x08–0x77 | never completed: the driver blocks on a pair with no pull-ups and hangs (no hardware timeout in `esp_hal` I²C) |
+
+Read-offs worth keeping:
+
+- **The touch chip is alive on 25/32/39** and answers whatever CS is driven, i.e. its CS
+  floats on these boards. The earlier "no touch" verdict came from reading an *untouched*
+  panel (x=0, y=4095) with nobody touching during the window — not proof of absence.
+- The yellow board shows colours with the *minimal* ILI9341 init and the same pins, so the
+  init sequence is not the variable; these two panels are on a different bus or controller
+  that no candidate here reached.
+- One cyan frame was seen once, in the `probe12` matrix (ST7789 + GPIO4 reset), and never
+  reproduced with that same combination alone — treated as a transition artefact, not a hit.
+
+Follow-ups after the black board was swapped for another two-USB unit (`c0:cd:d6:85:75:9c`):
+
+- The damaged unit's replacement behaves identically: white, no read-id, no touch.
+- The seller demo did drive both display and touch on these units, so the hardware works —
+  the wiring/controller simply is not any documented CYD configuration.
+- lcdwizard's board presets (read 2026-12-14) were checked against the symptoms: the
+  capacitive variant `ESP32-2432S028C` uses a **CST820 at I²C 0x15 on SDA 33 / SCL 32**
+  with RGB colour order and inversion off. Neither board answers 0x15/0x38/0x48/0x5D on
+  33/32 or 27/22, so they are not the capacitive variant either. Painting with the
+  capacitive variant's own colour settings (MADCTL 0x40/0x00, inversion off) is also white.
+- Both panels did show one CYAN frame in the `probe12` matrix (the ST7789 + GPIO4-reset
+  slot) and again on the fresh board; replaying that combination alone, and replaying it
+  with the ILI9341-full prelude, is white. Treated as a transition artefact.
+
+**Status: unresolved, and out of software guesses.** The display answers no controller
+init that exists for a 240x320 panel, no read-id, and no touch controller is present on
+any documented pin pair. What would settle it, in order of value: the **seller's demo
+.bin** (flash it back, then read its configuration or its behaviour), a photo of the LCD
+ribbon and its seating, or a return/exchange. The boards remain usable as **radio-only
+nodes**, and all UI work continues on the yellow board.
+
 ## 2. Display
 
 | Field | Value | How confirmed |
