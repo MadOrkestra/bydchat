@@ -1,9 +1,12 @@
 # firmware/ — ESP32 CYD firmware, phase by phase
 
-A deliberately boring binary whose only job is to prove the **build → flash →
-monitor** loop works on the real board. It is not bitchat yet: no display, no
-touch, no BLE, no protocol. Acceptance criterion is the roadmap's (docs/research/05
-§3, P0): the log appears in `espflash monitor`.
+The binary crate for the board. `src/main.rs` is the deliberately boring **P0 skeleton**
+whose only job was to prove the build → flash → monitor loop on real hardware. Next to it
+sits one throwaway binary per phase (`probe`, `p1`, `p2`, `p4`, and the unfinished `p3`),
+each answering a question the host tests cannot: what does this panel do, where does a tap
+land, does the target agree with the host about bytes, can this chip hold two BLE roles.
+Acceptance criteria are the roadmap's (`docs/research/05` §3); the phase state is
+`docs/STATUS.md`.
 
 ## The board it targets (read this first)
 
@@ -21,9 +24,9 @@ Consequences baked into this crate and `.cargo/config.toml`:
 | target `xtensa-esp32s3-none-elf` | `xtensa-esp32-none-elf` |
 | logs over USB-Serial-JTAG | logs over **UART0 at 115200** through the CH34x/CP210x bridge (`esp-println` backend `uart`) |
 | 8/16 MB flash, PSRAM for framebuffers | 4 MB, no PSRAM: the RGB565 framebuffer budget in `05` §2.1 does not apply |
-| BLE 5, dual-role comfortable | BLE 4.2; dual-role needs a fresh look (see STATUS §4) |
+| BLE 5, dual-role comfortable | BLE 4.2; dual-role is an open question, and the P3 spike exists to answer it (`08` §4) |
 
-## What it does
+## The P0 skeleton (`src/main.rs`)
 
 ```
 bitchat-cyd P0 skeleton v0.1.0
@@ -38,16 +41,18 @@ tick 1
 * One line per 500 ms. Tick numbers are monotonic per boot: watching them restart
   distinguishes "the app reset" from "the monitor reconnected" — the cheap crash
   detector, and the reason the log is the acceptance criterion rather than the LED.
-* GPIO4 is toggled in the same loop: in the classic CYD map (bringup log §4a
-  candidate B) it is one of the discrete RGB LEDs, so on this board it should
-  actually blink. It is still a *hypothesis* until P0.5 confirms the pin map, which
-  is why nothing else is driven yet.
+* GPIO4 is toggled in the same loop. It is **LED 4** in the confirmed pin map
+  (`docs/bringup-log.md` §4b) and the owner saw it blink at 1 Hz during the P0 run, which
+  made it the first electrically confirmed pin. Only one GPIO is wired up on purpose:
+  before the pin map existed, every pin driven was a guess that could fight the panel.
 * Panics print a `PANIC: …` line (with file:line) and halt instead of vanishing.
 
 ## The P0.5 probe (`src/bin/probe.rs`)
 
-A second, throwaway binary in the same package. It exists to turn "a Sunton-style
-CYD" into a pin map, and it is deleted once `docs/bringup-log.md` §2–§4b are filled.
+The binary that turned "a Sunton-style CYD" into the pin map in `docs/bringup-log.md` §4b.
+It did its job; it stays in the tree because it is the reproducible record of *how* each row
+was confirmed, and because any doubt about a pin is settled by running it again, not by
+reading a vendor wiki.
 
 ```sh
 ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
@@ -60,14 +65,16 @@ than memory. Run it once and read the steps off:
 1. `step=0` — both backlight candidates low for 5 s: is the panel dark? If it still
    glows, the backlight is hardwired.
 2. `step=1` / `step=2` — GPIO21 then GPIO27 high, 5 s each, with dark gaps between:
-   which one lights the panel.
-3. I²C scan on 16/17 and 22/23 — a hit is a capacitive controller with an address;
-   silence points at the resistive XPT2046 on SPI.
+   which one lights the panel. (Result: the panel is GPIO-backlight-controlled; the
+   pin-level 21-vs-27 attribution was not captured, so `LCD_BL = 21` is still *inferred*.)
+3. I²C scan on 16/17 and 22/23 — a hit would be a capacitive controller with an address;
+   there was silence, which pointed at the resistive XPT2046 on SPI.
 4. `step=3` — generic init with INVON=off, filling white, red, green, blue, black
    (4 s each): are the primaries correct, is the fill full-screen, is it clean?
 5. `step=4` — same init with INVON=on, white then black first: do white and black
    swap? That is how the controller type is decided (ILI9341-like wants INVOFF,
-   ST7789-IPS wants INVON).
+   ST7789-IPS wants INVON). (Result: INVOFF is right for this panel; INVON is honoured,
+   so the controller is not identified and does not need to be.)
 6. `step=6` — XPT2046 presence test on its own bus (SPI3: SCLK 25, MOSI 32, MISO 39,
    CS 33, PENIRQ 36): idle readings, then a verdict. Constant `0x000`/`0xFFF` means no
    chip at that wiring; plausible, slightly noisy values mean the pins are right.
@@ -102,28 +109,74 @@ driver; inverted image = flip `Config::inverted` (ST7789 wants INVON, ILI9341 do
 not); smearing around the counter = the panel is being written while it scans out
 (there is no framebuffer to double-buffer, so keep animated regions small).
 
+Result: **passed on board C, 2026-12-12** — bars in the expected order, 5×7 text
+readable, MADCTL 0x48 and INVOFF confirmed (`docs/bringup-log.md` §2).
+
 ## The P2 touch demo (`src/bin/p2.rs`)
 
-Acceptance test for the XPT2046 driver: does a tap land where it should?
+Acceptance test for the XPT2046 driver and the calibration maths: does a tap land where it
+should?
 
 ```sh
 ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh
 ```
 
-Three passes, all announced on the panel and on the serial log:
+Four passes, all announced on the panel and on the serial log:
 
-1. **Calibration** — tap each corner target in the order it appears (top-left, top-right,
-   bottom-left, bottom-right). It prints `P2 <CORNER>: raw=(x, y)` for each and then a
-   single `P2 calibration: x_min=… y_min=… swap=… invert_x=… invert_y=…` line. Swap and
-   inversion are *derived* from where the taps landed, not assumed.
+1. **Calibration** — tap each inset crosshair in the order it appears (top-left, top-right,
+   bottom-left, bottom-right; targets at 24/216 × 24/296 px). Each tap prints
+   `P2 <CORNER>: raw=(x, y)`, then one line:
+   `P2 calibration: x_min=… x_max=… y_min=… y_max=… x_at=(…) y_at=(…) swap=… invert_x=…
+   invert_y=… self_check=…px`. Swap and inversion are *derived* from where the taps landed,
+   not assumed, and the four taps are treated as **anchors, not panel edges** — a tap aimed
+   at pixel 24 must map to 24. A pass whose taps map more than `MAX_CALIBRATION_ERROR_PX`
+   (40 px) from their own targets is **rejected** and asked for again, up to three times
+   (`P2 calibration attempt N: REJECTED …`). The demo arms each target only after release
+   plus a 400 ms delay, because a target that moves under the finger is how the first
+   session produced 186 px and 344 px "errors" that were aiming lag, not hardware.
 2. **Tolerance** — the same four corners again; each reports
-   `target=(tx,ty) got=(x,y) dx=… dy=… err=…px`, and the run ends with the worst error.
-   Under ~25 px is a pass; a large but consistent offset means the calibration span is
-   short, a swap/invert error means the corner pass was mis-tapped.
-3. **Live** — draw with a finger and coordinates stream as `P2 live: (x, y)`.
+   `P2 check <CORNER>: target=(tx,ty) got=(x,y) dx=… dy=… err=…px`, and the run ends with
+   `P2 tolerance: worst corner error Npx (accept if under 25)`. A clean pass maps back to
+   ~6 px rather than 0, because the corner taps themselves scatter by ~90 raw counts
+   (film resistance varies with pressure).
+3. **Buttons** — a 3×4 grid of 64 px buttons, 8 px gaps; tap the yellow one each time it
+   moves. Every tap prints `P2 button i/12: got=(x,y) centre=(cx,cy) err=…px hit=true|false`,
+   then `P2 buttons: 12/12 hit, worst offset from a button centre 13px (accept if all hit)`
+   and `P2 RESULT: OK` or `P2 PARTIAL`. This is the criterion that matters: twelve buttons
+   is what the UI is.
+4. Freehand drawing is deliberately **not** a pass criterion — it measured penmanship, not
+   tap accuracy.
 
 Nobody should have to guess x from y here: if the axes come out transposed or mirrored,
-the corner pass detects it and the printed line says so.
+the corner pass detects it and the printed line says so. Result: **P2 accepted on board C,
+2026-12-12** — `x_min=549 x_max=3519 y_min=495 y_max=3390`, `swap=false invert_x=true
+invert_y=false`, 12/12 buttons (`docs/bringup-log.md` §3). The maths is host-tested in
+`crates/cyd-board/src/touch.rs`, including the measured taps of that run, so rerun `p2`
+after touching the touch stack.
+
+## The P3 BLE spike (`src/bin/p3.rs`) — in progress
+
+Answers the question that decides the architecture (decision 0a in `docs/STATUS.md` §4):
+**can the classic ESP32 controller hold a central link and a peripheral link at the same
+time?** It advertises bitchat's service UUID with one read/write/notify characteristic,
+scans for the same UUID, connects to the first peer that advertises it, and logs links,
+negotiated MTUs and free heap — the `P3 dual-role:` line only appears with both links up.
+
+Status, 2026-12-13: **written, never flashed, never run on a board**, and therefore not
+part of any build path — CI builds the other five bins, and `./dev.sh build` skips `p3`
+because its dependencies are optional:
+
+```sh
+cargo +esp build --release --bin p3 --features p3-ble -Z build-std=core,alloc
+ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh
+```
+
+`p3-ble` is load-bearing rather than cosmetic: the radio dependency set
+(`esp-radio` 1.0.0-rc.0, `esp-rtos` 0.5.0, `esp-alloc` 0.12.0, `trouble-host` 0.8.0,
+`bt-hci` 0.10.1) links `alloc`, and `.cargo/config.toml` rebuilds only `core` from source —
+so with the feature always on, every other build in this package would fail with
+`can't find crate for 'alloc'`. Treat the binary as in motion until `docs/STATUS.md` says
+otherwise.
 
 ## The P4 codec self-test (`src/bin/p4.rs`)
 
@@ -162,22 +215,37 @@ P4 RESULT: OK - board codec matches upstream vectors
 
 A failure names the case and the first differing byte (`got 0x… want 0x…`), which is
 usually enough to tell an endianness bug from a wrong constant without a debugger.
+**`p4` has not run on target yet** (`docs/STATUS.md` §3): the same cases pass on the host,
+so the residual risk is target-only width and endianness. That run is the next thing that
+needs the owner and board C.
 
 ## Build, flash, monitor
 
-Build in the dev container, flash from the host (Docker on macOS cannot pass the USB
-serial device into a container):
+All five complete binaries, each with the command that flashes it:
+
+| Binary | Proves | Flash |
+|---|---|---|
+| `bitchat-cyd` | P0: the build → flash → monitor loop; tick on UART0 | `./flash-host.sh` (it is the default `ELF_REL`) |
+| `probe` | P0.5: the pin map | `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
+| `p1` | P1: fills, bars, border, text, counter | `ELF_REL=/target/xtensa-esp32-none-elf/release/p1 ./flash-host.sh` |
+| `p2` | P2: corners, tolerance, 12 buttons | `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
+| `p4` | P4: the board's codec equals the host's | `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh` |
+
+`p3` is the sixth target and is built with its own features (previous section). The build
+happens in the dev container; flashing happens on the host, because Docker on macOS cannot
+pass the USB serial device into a container:
 
 ```sh
 ./flash-host.sh            # build in the container, copy ELF out, flash + monitor
+./flash-host.sh nobuild    # flash the ELF copied last time
 ./flash-host.sh board      # espflash board-info (read-only, ~10 s)
 ./flash-host.sh monitor    # just the log
 ```
 
-On Linux, where passthrough works, `./dev.sh build` / `./dev.sh flash` do the same
-thing. The agent cannot do any of this: no board is attached to the sandbox. Both
-arches are compiler-verified here — `xtensa-esp32` (current target) and
-`xtensa-esp32s3` (before the board turned out to be a classic ESP32).
+On Linux, where passthrough works, `./dev.sh build` / `./dev.sh flash [ELF]` /
+`./dev.sh monitor` / `./dev.sh board` do the same thing. `./dev.sh test` runs the host-side
+suites for `cyd-board`, `bitchat-proto` (with `selftest`), `bitchat-mesh` and
+`bitchat-noise`. The agent cannot do any of this: no board is attached to the sandbox.
 
 ## What success and failure look like
 
@@ -187,9 +255,10 @@ arches are compiler-verified here — `xtensa-esp32` (current target) and
 | boot ROM text, then nothing | app did not start: wrong chip/target flashed, or monitor on the wrong port |
 | `PANIC: …` | reported at the panic site |
 | ticks restart from 0 repeatedly | brownout or watchdog reset — record it in the bring-up log |
-| `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux), or set `ESPFLASH_PORT` |
+| `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux), or set `ESPFLASH_PORT`. All three boards answer to `/dev/cu.usbserial-21440`, so unplug the others |
 | `error: failed to create directory '…/target/release'` | a stale, root-owned `target-cache` volume from an image that used `/work/target`: `docker volume rm bitchat-cyd_target-cache`, then rebuild. `CARGO_TARGET_DIR` is `/target` now (outside the bind mount) exactly so this cannot happen |
 | `error: no such command: '+esp'` | a real `cargo` precedes rustup's shims on `PATH`; rebuild the image (`./dev.sh build`) — `docker/entrypoint.sh` now puts `/opt/cargo/bin` first and verifies it at startup |
+| `can't find crate for 'alloc'` | a bin that needs `alloc` was built without the allocator in `build-std`: only `p3-ble` does, and its documented command passes `-Z build-std=core,alloc` |
 | garbage characters | baud mismatch: `espflash monitor` defaults to 115200, which matches |
 
 ## Build decisions worth knowing (2026-12-12)
@@ -200,21 +269,34 @@ arches are compiler-verified here — `xtensa-esp32` (current target) and
   `-nostartfiles` is rejected by lld ("unknown argument"), and startup is handled by
   `linkall.x` anyway.
 * **No `esp_hal::delay`**: it sits behind esp-hal's `unstable` feature in 1.3.0, so
-  the skeleton busy-waits on `Instant`: fine at 500 ms, revisit for P1.
+  every wait in this crate busy-waits on `Instant` (`main.rs`, `p1`, `p2`, and the driver's
+  own `wait_ms`). Fine at 500 ms; revisit if the UI ever needs a real timer.
 * **`esp-println` with `default-features = false`**: its build script panics if more
   than one backend is enabled, and the default `auto` counts as one.
 * **Version pins**: esp-hal 1.3.0, esp-bootloader-esp-idf 0.7.0, esp-println 0.18.0;
-  `Cargo.lock` is committed, as `docs/research/02` requires.
+  `Cargo.lock` is committed, as `docs/research/02` requires. The P3 set added on
+  2026-12-13 is esp-radio 1.0.0-rc.0, esp-rtos 0.5.0, esp-alloc 0.12.0, bt-hci 0.10.1,
+  bt-hci-transport 0.1.0, trouble-host 0.8.0, embassy-executor 0.10.0, embassy-time 0.5.0,
+  embassy-futures 0.1, esp-sync 0.4.0, static_cell 2.1.1 — every one of them optional
+  behind `p3-ble`.
+* **Two `bt-hci` versions coexist** (0.10.1 for our code, 0.9 through esp-radio's `ble`
+  feature). That is a semver-range split, not a duplicate requirement, and cargo allows it;
+  it is documented at the dependency site so the next reader does not "fix" it.
 
 ## Verified, and not
 
-Verified here (container, no board): `cargo build --release`, `cargo clippy
---release -- -D warnings` and `cargo fmt --check` pass, the ELF is a
-`Tensilica Xtensa` binary, and `espflash save-image --chip esp32 --flash-size 4mb`
-accepts it (85 KB app, 2.07 % of the table).
+Verified in the sandbox (no board), 2026-12-13: `cargo +esp build --release --bins` builds
+`bitchat-cyd`, `probe`, `p1`, `p2` and `p4` for `xtensa-esp32-none-elf`; `p3` builds with
+the feature command above; `cargo +esp clippy --release -- -D warnings` is clean; the ELFs
+are `Tensilica Xtensa` binaries and `espflash save-image --chip esp32 --flash-size 4mb`
+accepts them (measured 2026-12-13 on the `p1` ELF: 95,568 bytes, 2.31 % of a 4 MB app
+partition). CI's *esp32 firmware build* job does
+the build and clippy for the five default bins (green at `6dbe968`, 2026-12-13).
 
 Verified on hardware too: **P0 passed on 2026-12-12** — this binary was flashed on
 board C through the CH340 bridge and its tick line appeared on UART0 at 115200 in
-`espflash monitor` (`docs/bringup-log.md` §6). What is *not* recorded is whether the
-GPIO4 heartbeat is visible on the board: that is a pin-map question for P0.5, not a
-P0 one.
+`espflash monitor` (`docs/bringup-log.md` §6), with the GPIO4 heartbeat blinking.
+P1 and P2 passed on the same board the same day (§2, §3).
+
+Not verified: `p4` on target (host-green only), `p3` on anything at all, and the panel
+*controller* model — no ID register has been read and nothing needs it.

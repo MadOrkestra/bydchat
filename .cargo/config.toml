@@ -8,9 +8,11 @@
 target = "xtensa-esp32-none-elf"
 
 [unstable]
-# core is rebuilt from the pinned source: the esp toolchain ships no prebuilt
-# xtensa-esp32 core.
-build-std = ["core"]
+# core and alloc are rebuilt from the pinned source: the esp toolchain ships no
+# prebuilt xtensa-esp32 core, and the P3 BLE stack (esp-radio, trouble-host)
+# links `alloc` for its queues and packet pool. Keeping both here means
+# `cargo +esp build` needs no `-Z build-std` on the command line.
+build-std = ["core", "alloc"]
 
 [target.xtensa-esp32-none-elf]
 # rust-lld ships inside the esp toolchain (MabezDev LLVM fork) and links Xtensa

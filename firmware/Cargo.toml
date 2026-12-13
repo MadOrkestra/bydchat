@@ -12,6 +12,12 @@ description = "bitchat-cyd firmware: ESP32 CYD port of bitchat (Phase P0 skeleto
 name = "bitchat-cyd"
 path = "src/main.rs"
 
+# The P3 BLE spike (`p3`). Built by default like every other bin, so
+# `./dev.sh build` / `./flash-host.sh` produce it with no extra flags.
+[[bin]]
+name = "p3"
+path = "src/bin/p3.rs"
+
 [dependencies]
 # Pinned from docs/research/02 (esp-hal 1.3.0, 2026-12-08). Keep Cargo.lock committed.
 # Feature esp32, not esp32s3: espflash board-info reports "esp32 (revision v3.1)"
@@ -33,3 +39,114 @@ cyd-board = { path = "../crates/cyd-board", features = ["hardware"] }
 # The wire format itself. `no_std`, so it links; p4 uses it to replay upstream's vectors
 # on the board (host tests in that crate are the authority, target runs are the check).
 bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest"] }
+
+# ---------------------------------------------------------------------------
+# Phase P3: BLE bring-up spike (`src/bin/p3.rs`).
+#
+# These are package-wide, so every bin in this crate now shares this dependency
+# graph (cargo unifies features per package, not per bin). They are inert for
+# p1/p2/p4/main: unused crates are not linked into those binaries.
+#
+# Version set is the one published together for the esp-hal 1.3.0 line
+# (esp-radio 1.0.0-rc.0 depends on `esp-hal ~1.3.0`, so no upgrade is implied):
+#   esp-hal 1.3.0 | esp-radio 1.0.0-rc.0 | esp-rtos 0.5.0 | esp-alloc 0.12.0
+#   bt-hci 0.10.1 | bt-hci-transport 0.1.0 | trouble-host 0.8.0
+# ---------------------------------------------------------------------------
+
+# BLE controller (BTDM) + HCI transport for esp32. `ble` is what pulls
+# esp-wifi-sys-esp32?/bt and the bt-hci(-transport) plumbing; `unstable` is
+# mandatory because the whole BleConnector API is gated behind it.
+esp-radio = { version = "1.0.0-rc.0", features = ["esp32", "ble", "unstable"], optional = true }
+
+# Heap. The controller, the HCI transport and trouble-host all allocate
+# (`alloc`/`Box`/`Vec`), so a global allocator must exist before the radio is
+# brought up. No PSRAM on this board: `heap_allocator!` puts its backing array
+# in internal DRAM (.bss), which is exactly what we want — do NOT reach for
+# `psram_allocator!` here, it would not link.
+esp-alloc = { version = "0.12.0", features = ["esp32"], optional = true }
+
+# Scheduler. esp-radio's controller calls the OS glue (queues, semaphores, task
+# notifications) through esp-radio-rtos-driver; esp-rtos is the implementation.
+# `embassy` gives the time driver + `esp_rtos::embassy::Executor` that
+# `#[esp_hal::main] async fn` expands to.
+esp-rtos = { version = "0.5.0", features = ["esp32", "esp-radio", "embassy"], optional = true }
+
+# HCI command layer the host stack speaks. NOTE: esp-radio 1.0.0-rc.0 itself
+# depends on bt-hci ^0.9 (its `ble` feature) and implements BOTH that trait set
+# and the bt-hci-transport 0.1 `Transport` trait. trouble-host 0.8 uses bt-hci
+# ^0.10, hence the second copy of bt-hci in the tree below. Only the 0.10 copy
+# is used by our code; the version skew is real and cargo allows it because the
+# two are different semver ranges, not two versions of the same requirement.
+bt-hci = { version = "0.10.1", optional = true }
+bt-hci-transport = { version = "0.1.0", optional = true }
+
+# The host stack: GATT server + GATT client + GAP central and peripheral in one
+# `Host`, which is the whole point of the spike.
+#   default-packet-pool-mtu-255 : packet pool with a 255-byte MTU allowance,
+#                                 which is what lets the central side request an
+#                                 ATT MTU of 251 (the pool MTU minus the 4-byte
+#                                 L2CAP header) and see what the peer grants.
+#   derive                      : the #[gatt_server]/#[gatt_service] macros.
+#   scan                        : Scanner (GAP central scanning).
+# `central`, `peripheral`, `gatt` are in trouble-host's default set already;
+# they are listed so that default-features stays flipped on deliberately.
+trouble-host = { version = "0.8.0", optional = true, features = [
+    "central",
+    "peripheral",
+    "gatt",
+    "derive",
+    "scan",
+    "default-packet-pool-mtu-255",
+] }
+
+# Executor + timers. embassy-executor 0.10 is the version esp-rtos 0.5 links
+# against, and `#[esp_hal::main]` on an async fn expands to
+# `embassy_executor::task`, so this must be a *direct* dependency.
+embassy-executor = { version = "0.10.0", optional = true }
+embassy-time = { version = "0.5.0", optional = true }
+# join of the runner and the three role tasks.
+embassy-futures = { version = "0.1", optional = true }
+
+# Shared link bookkeeping between the role tasks and the status line. This is
+# the same non-reentrant mutex esp-radio uses for its HCI state (0.4 is the
+# version esp-radio/esp-rtos 0.5 already depend on), so no new code enters the
+# tree. Nothing is held across an await. `esp32` selects the chip's spinlock;
+# esp-hal/esp32 turns it on as well, but naming it here keeps the dependency
+# honest instead of borrowing another crate's feature.
+esp-sync = { version = "0.4.0", features = ["esp32"], optional = true }
+
+# The #[gatt_service] / #[gatt_server] macros expand to code that names
+# `static_cell::StaticCell` for characteristics larger than MAX_SMALL_DATA_SIZE
+# (trouble-host-macros 0.6, service.rs). It must therefore be a direct
+# dependency even though we never mention it — same note as the
+# `[package.metadata.cargo-machete] ignored` list in the esp-hal examples.
+static_cell = { version = "2.1.1", optional = true }
+
+[features]
+# The BLE stack is on by default: `cargo build --release` here must produce every
+# acceptance bin, including `p3`, so that `./dev.sh build` and `./flash-host.sh`
+# need no extra flags. It adds no code to bins that do not mention it (unused
+# crates are compiled but not linked), it only costs build time.
+default = ["p3-ble"]
+
+# Everything the Phase P3 spike needs, and nothing else. Disable it with
+# `--no-default-features` to compile a firmware build that pulls in no BLE
+# crates at all (and needs no `alloc` from `build-std`).
+#
+# Enabling it also turns on `esp-hal/unstable`, which is mandatory here because
+# esp-radio 1.0.0-rc.0 gates the whole `ble::controller` API (BleConnector)
+# behind `#[instability::unstable]` and forwards to `esp-hal/requires-unstable`.
+p3-ble = [
+    "esp-hal/unstable",
+    "dep:esp-radio",
+    "dep:esp-alloc",
+    "dep:esp-rtos",
+    "dep:bt-hci",
+    "dep:bt-hci-transport",
+    "dep:trouble-host",
+    "dep:embassy-executor",
+    "dep:embassy-time",
+    "dep:embassy-futures",
+    "dep:esp-sync",
+    "dep:static_cell",
+]
