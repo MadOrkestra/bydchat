@@ -13,22 +13,30 @@
 
 use bitchat_proto::fragment;
 
-/// Concurrent assemblies. Upstream allows 128; four covers a single peer sending a file
-/// while another sends a message, and costs 4 × [`MAX_FRAME`] of DRAM.
-pub const MAX_CONCURRENT: usize = 4;
+/// Concurrent assemblies. Upstream allows 128; this is 8, and the number is not arbitrary:
+/// a stock app sends a whole *wave* of first fragments and only then the wave of second
+/// fragments (observed on the wire, `docs/bringup-log.md` §6z — 35 `index: 0` notifications in a
+/// row, then the matching `index: 1`s), and each set's slot must survive the first wave or
+/// its second half is dropped (a later fragment for an unknown ID never evicts, `accept`).
+/// The app re-sends queued messages with fresh fragment IDs each round, so completing the
+/// newest few copies of a set at the tail of a wave is enough. Eight also keeps
+/// `MAX_CONCURRENT × MAX_FRAME` at the size the node's stack budget allows (loopback test).
+pub const MAX_CONCURRENT: usize = 8;
 /// Largest frame that can be reassembled here. Above this the frame has to be rejected:
 /// there is no allocator to grow into.
 ///
-/// 1024, not upstream's 1 MiB, and not the 4096 this started at. A frame can only be as large
-/// as the characteristic that carried it: this board's GATT value is 512 bytes and the ATT MTU
-/// the phone negotiates is 251, so 1024 already covers twice the largest frame any peer can
-/// hand us. The ceiling is not free — every slot owns `MAX_FRAME` bytes of `.bss` on a board
-/// with no PSRAM, and four 4 KiB slots were 16 KiB of DRAM spent on frames that cannot arrive
-/// (and, on the first `p5` boot, a `.bss` large enough to make the node's own construction
-/// overflow the stack). A set that claims more is `Error::TooLarge`, logged as unusable.
-pub const MAX_FRAME: usize = 1024;
-/// Fragments one assembly may have. 1024 / 64 = 16, so this matches the buffer at our own
-/// chunk size and still bounds the bookkeeping: a peer using 208-byte chunks needs six.
+/// 512: a frame arrives one notification at a time (248 value bytes at ATT MTU 251) and is
+/// fragmented precisely because it does not fit one, so the reassembled whole is larger than
+/// any single write — but this board's GATT value is 512 bytes and the DRAM budget is hard
+/// (`.bss` and the main stack share one region, `firmware/src/bin/p5.rs` HEAP_BYTES comment),
+/// so 512 covers a full-size text message and anything larger is `Error::TooLarge`, logged.
+/// The ceiling is not free — every slot owns `MAX_FRAME` bytes of `.bss` on a board with no
+/// PSRAM (and, on the first `p5` boot, a `.bss` large enough to make the node's own
+/// construction overflow the stack).
+pub const MAX_FRAME: usize = 512;
+/// Fragments one assembly may have. 512 / 64 = 8, so this matches the buffer at our own
+/// chunk size and still bounds the bookkeeping: a peer using 205-byte chunks (the phone's,
+/// at our MTU) needs three.
 pub const MAX_FRAGMENTS: usize = MAX_FRAME / 64;
 /// Assemblies older than this are dropped. Upstream: 30 s.
 pub const TIMEOUT_MS: u64 = 30_000;
@@ -169,7 +177,18 @@ impl Reassembler {
 
         let slot_index = match self.find_or_allocate(&parsed, now_ms)? {
             Some(index) => index,
-            None => return Err(Error::Busy),
+            // No slot for this ID and every slot is taken. A fragment with index > 0 whose
+            // set we do not hold can never complete (its earlier pieces are gone), and the
+            // app sends first fragments first, so dropping it costs nothing — the set is
+            // re-sent. Evicting here instead would let the tail of a second-fragment wave
+            // destroy the surviving first-fragment sets one by one and complete nothing
+            // (observed on the air, `docs/bringup-log.md` §6z). Only a first fragment may
+            // evict, which keeps the denial-of-service bound: a flood of first fragments
+            // still recycles the oldest set instead of blocking for TIMEOUT_MS.
+            None => {
+                self.duplicates = self.duplicates.saturating_add(1);
+                return Ok(None);
+            }
         };
         let slot = &mut self.slots[slot_index];
 
@@ -261,16 +280,22 @@ impl Reassembler {
             }
         }
 
-        // Every slot is taken. Refusing here is how a peer with no ack deadlocks us: it retries
-        // a set we already hold half of, that half never completes (the piece we are missing is
-        // the one it will not resend until it sees a reply), and four such sets stop all
-        // reassembly for `TIMEOUT_MS`. A set is therefore reclaimed instead — bounded work, no
-        // growth, and the frame it was building is lost either way. But not any set: a stock
-        // app completes XX as initiator by *writing* message 3 and never resends it, then
-        // immediately floods its queued encrypted frames, so an unlucky eviction of the
-        // handshake's set leaves us without a session forever while every `0x11` behind it is
-        // `NoSession` (`docs/bringup-log.md` §6u). Handshake sets are therefore evicted only
-        // when every slot holds one; otherwise the oldest non-handshake set goes first.
+        // Every slot is taken and this fragment starts a set we do not hold. Only a first
+        // fragment reaches here and may evict: a later fragment for an unknown ID is dropped
+        // by the caller instead (see `accept`). Reclaiming is how a peer with no ack cannot
+        // deadlock us: it retries a set we already hold half of, that half never completes
+        // (the piece we are missing is the one it will not resend until it sees a reply), and
+        // a full table of such sets would stop all reassembly for `TIMEOUT_MS`. A set is
+        // therefore reclaimed instead — bounded work, no growth, and the frame it was building
+        // is lost either way. But not any set: a stock app completes XX as initiator by
+        // *writing* message 3 and never resends it, then immediately floods its queued
+        // encrypted frames, so an unlucky eviction of the handshake's set leaves us without a
+        // session forever while every `0x11` behind it is `NoSession` (`docs/bringup-log.md`
+        // §6u). Handshake sets are therefore evicted only when every slot holds one;
+        // otherwise the oldest non-handshake set goes first.
+        if parsed.index > 0 {
+            return Ok(None);
+        }
         let victim = (0..MAX_CONCURRENT)
             .filter(|i| self.slots[*i].kind != crate::node::TYPE_NOISE_HANDSHAKE)
             .min_by_key(|i| self.slots[*i].started_ms)
@@ -581,5 +606,52 @@ mod tests {
         assert_eq!(complete.len, 150);
         assert_eq!(&out[..100], &[0xA0; 100]);
         assert_eq!(&out[100..150], &[0xA1; 50]);
+    }
+
+    /// The on-air pattern that starved the four-slot reassembler (`docs/bringup-log.md` §6z):
+    /// a stock app sends a whole wave of first fragments, then the wave of second fragments,
+    /// and re-sends queued messages with fresh fragment IDs each round. With more first
+    /// fragments in the wave than slots, the *oldest* sets are evicted, but the newest
+    /// `MAX_CONCURRENT` survive to meet their second fragments and complete byte-identically.
+    #[test]
+    fn a_wave_of_first_fragments_still_lets_the_newest_sets_complete() {
+        let mut reassembler = Reassembler::new();
+        let mut out = [0u8; MAX_FRAME];
+
+        fn frag(id: u8, index: u16, total: u16, kind: u8, chunk: &[u8]) -> std::vec::Vec<u8> {
+            let mut buf = std::vec![0u8; fragment::FRAGMENT_HEADER_LEN + chunk.len()];
+            let n = fragment::write(&mut buf, &[id; 8], index, total, kind, chunk).unwrap();
+            buf.truncate(n);
+            buf
+        }
+
+        let wave = MAX_CONCURRENT + 4;
+        // First-fragment wave, like the phone's: 205-byte chunks, all index 0.
+        for i in 0..wave {
+            let f = frag(i as u8, 0, 2, 0x11, &[i as u8; 205]);
+            assert!(
+                reassembler
+                    .accept(&f, 1000 + i as u64, &mut out)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(reassembler.active(), MAX_CONCURRENT, "slots are bounded");
+        assert!(reassembler.abandoned() >= 4, "the oldest sets went");
+
+        // Second-fragment wave, same order. Every surviving set completes with the right
+        // bytes; the evicted ones re-park as one-sided and simply time out.
+        let mut completed = 0;
+        for i in 0..wave {
+            let f = frag(i as u8, 1, 2, 0x11, &[0xEE; 51]);
+            if let Some(done) = reassembler.accept(&f, 2000 + i as u64, &mut out).unwrap() {
+                assert_eq!(done.kind, 0x11);
+                assert_eq!(done.len, 256);
+                assert_eq!(&out[..205], &[i as u8; 205]);
+                assert_eq!(&out[205..256], &[0xEE; 51]);
+                completed += 1;
+            }
+        }
+        assert_eq!(completed, MAX_CONCURRENT, "the newest wave-half completes");
     }
 }
