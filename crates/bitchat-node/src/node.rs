@@ -66,16 +66,25 @@ pub enum Event {
         kind: Option<u8>,
         reason: mesh::Ignored,
     },
-    /// A peer announced itself.
-    Peer { peer: [u8; PEER_ID_LEN], new: bool },
+    /// A peer announced itself. `relay` is the TTL to forward the announce with, if it should
+    /// travel on (discovery beyond one hop depends on it): the frame's TTL is already
+    /// decremented in place in the caller's buffer.
+    Peer {
+        peer: [u8; PEER_ID_LEN],
+        new: bool,
+        relay: Option<u8>,
+    },
     /// A peer said goodbye.
     Left { peer: [u8; PEER_ID_LEN] },
     /// A public message for us. Its `len` payload bytes are `out[..len]`, the same place a
-    /// decrypted private body arrives — see the module docs.
+    /// decrypted private body arrives — see the module docs. `relay` is the TTL to forward the
+    /// whole frame with (already decremented in place in the caller's buffer): a public message
+    /// is delivered *and* flooded, which is how a mesh reaches peers that are not adjacent.
     Public {
         from: [u8; PEER_ID_LEN],
         timestamp: u64,
         len: usize,
+        relay: Option<u8>,
     },
     /// A frame to forward: `len` bytes at the start of the buffer passed to
     /// [`Node::on_frame`], with its TTL already decremented in place. `len` is the received
@@ -466,9 +475,14 @@ impl Node {
         let kind = frame::decode(frame).ok().map(|decoded| decoded.kind);
         match self.mesh.on_frame(frame, now_ms, out) {
             Outcome::Ignored(reason) => Event::Ignored { kind, reason },
-            Outcome::Peer { from, change, .. } => Event::Peer {
+            Outcome::Peer {
+                from,
+                change,
+                relay,
+            } => Event::Peer {
                 peer: from,
                 new: matches!(change, Change::New),
+                relay,
             },
             Outcome::Left { from, relay } => match relay {
                 Some(ttl) => Event::Relay { ttl, len: received },
@@ -480,7 +494,7 @@ impl Node {
                 sender,
                 timestamp,
                 len,
-                ..
+                relay,
             } => {
                 // The mesh leaves the payload in the frame it read; move it to `out` so that
                 // every delivered body this crate reports lives in the same place and the
@@ -501,6 +515,7 @@ impl Node {
                     from: sender,
                     timestamp,
                     len,
+                    relay,
                 }
             }
             Outcome::Relay { ttl } => Event::Relay { ttl, len: received },

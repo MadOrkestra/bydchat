@@ -1199,11 +1199,15 @@ fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
 /// one peer's sealed message over another's link looks like a delivered message that never arrives
 /// (observed 2026-12-13: `queued a 113 byte DM` with no `pm:` on the other board). Mismatched
 /// frames are dropped, loudly.
+/// The peer tag a broadcast frame (a public post) carries: no single recipient, so it is taken
+/// on whatever link it was queued for.
+const BROADCAST_PEER: [u8; 8] = [0; 8];
+
 fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
     let current = SESSION_PEERS.with(|slots| slots[link.index()]);
     OUTBOUND.with(|slot| match slot {
         Some(outbound) if outbound.link == link => {
-            if current == Some(outbound.peer) {
+            if outbound.peer == BROADCAST_PEER || current == Some(outbound.peer) {
                 slot.take()
             } else {
                 let stale = slot.take();
@@ -1724,6 +1728,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             from,
             timestamp,
             len,
+            relay,
         } => {
             // `bitchat-node` moves a delivered payload into `out`, whether the frame arrived
             // whole or was reassembled from fragments, so the text is `out[..len]` and this
@@ -1736,16 +1741,43 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // the phone as malformed.
             let mut text = [0u8; TEXT_LOG];
             let n = sanitise(&out[..len], &mut text);
-            p5!(
-                "public: from={:02x?} ts={} len={} text=\"{}\"",
-                from,
-                timestamp,
-                len,
-                ascii(&text[..n])
-            );
-            Action::Nothing
+            // The channel is a hashtag in the text, not a payload field (research/03 §6):
+            // a leading #tag selects the channel, and the body after it is what the app shows.
+            let (channel, body) = match text[..n].iter().position(|&b| b == b'#') {
+                Some(0) => {
+                    let end = text[..n].iter().position(|&b| b == b' ').unwrap_or(n);
+                    (
+                        ascii(&text[..end]),
+                        ascii(&text[core::cmp::min(end + 1, n)..n]),
+                    )
+                }
+                _ => ("", ascii(&text[..n])),
+            };
+            if channel.is_empty() {
+                p5!(
+                    "public: from={:02x?} ts={} len={} text=\"{}\"",
+                    from,
+                    timestamp,
+                    len,
+                    body
+                );
+            } else {
+                p5!(
+                    "public: from={:02x?} channel={} len={} body=\"{}\"",
+                    from,
+                    channel,
+                    len,
+                    body
+                );
+            }
+            // A public message is delivered *and* flooded: forward the whole frame (its TTL is
+            // already decremented in place) so peers beyond one hop see it too.
+            match relay {
+                Some(_) => Action::Relay(received),
+                None => Action::Nothing,
+            }
         }
-        Event::Peer { peer, new } => {
+        Event::Peer { peer, new, relay } => {
             let sessions = node(|n| n.session_count()).unwrap_or(0);
             p5!(
                 "peer: {:02x?} new={} (announce checked and tabled; sessions={})",
@@ -1792,7 +1824,12 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     None => p5!("noise: the node is not initialised"),
                 }
             }
-            Action::Nothing
+            // An announce is flooded too (its TTL is already decremented in place), so a peer
+            // two hops away can table this one; the handshake reply above wins if both apply.
+            match relay {
+                Some(_) => Action::Relay(received),
+                None => Action::Nothing,
+            }
         }
         Event::Left { peer } => {
             p5!("peer: {:02x?} said goodbye (frame type 0x03)", peer);
@@ -2570,7 +2607,7 @@ fn console_command(text: &str) {
     match command {
         "" => {}
         "help" => p5!(
-            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | status | announce | help"
+            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | status | announce | help"
         ),
         "status" => console_status(),
         "announce" => {
@@ -2578,6 +2615,10 @@ fn console_command(text: &str) {
             p5!("console: announce requested — it goes out on the next tick of a live link");
         }
         _ => {
+            if let Some(rest) = command.strip_prefix("pub ") {
+                console_pub(rest);
+                return;
+            }
             if let Some(rest) = command.strip_prefix("dmto ") {
                 // `dmto <16 hex chars> <text>`: seal to a peer that is not the last session
                 // peer — the phone while a board-to-board link is up, say. The frame carries
@@ -2658,6 +2699,91 @@ fn console_status() {
 /// `dmc`/`dmp` name a direction, and with [`SLOTS`] peripheral slots a direction is not yet a
 /// link: the first slot of that role with a session wins, and the log line says which one it was
 /// so a DM that lands on the wrong peer is visible rather than mysterious.
+/// Post to the public channel: `pub [#channel] <text>`.
+///
+/// The owner's rule for anything a board publishes is that the body is a bare SHA-256 digest,
+/// never content (`bitchat_node::Digest` has no constructor that takes a body without hashing
+/// it), so the text given here is hashed and only the 64 hex characters go on the wire. An
+/// optional leading `#channel` selects the channel — upstream carries the channel as a hashtag
+/// in the message text, there is no channel field in the payload (`research/03` §6/§7) — and
+/// stays in front of the digest, because a channel name is not content.
+fn console_pub(rest: &str) {
+    let (channel, text) = match rest.strip_prefix('#') {
+        Some(after_hash) => match after_hash.split_once(' ') {
+            Some((tag, text)) => (Some(tag), text),
+            None => (None, after_hash),
+        },
+        None => (None, rest),
+    };
+    if text.trim().is_empty() {
+        p5!("console: pub needs some text to hash");
+        return;
+    }
+    if let Some(tag) = channel {
+        let ok = !tag.is_empty()
+            && tag.len() <= 24
+            && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !ok {
+            p5!(
+                "console: {:?} is not a channel tag (1-24 chars of [a-z0-9_])",
+                tag
+            );
+            return;
+        }
+    }
+    let digest = bitchat_node::Digest::of(text.as_bytes());
+    let mut body = [0u8; 1 + 24 + 1 + bitchat_node::public::DIGEST_LEN];
+    let mut body_len = 0;
+    if let Some(tag) = channel {
+        body[0] = b'#';
+        body[1..1 + tag.len()].copy_from_slice(tag.as_bytes());
+        body[1 + tag.len()] = b' ';
+        body_len = 1 + tag.len() + 1;
+    }
+    body[body_len..body_len + bitchat_node::public::DIGEST_LEN].copy_from_slice(digest.as_bytes());
+    body_len += bitchat_node::public::DIGEST_LEN;
+
+    let mut preimage = [0u8; 2048];
+    let mut frame = [0u8; OUT_BUF];
+    let len =
+        match node(|n| n.send_public(&body[..body_len], wall_ms(), 7, &mut preimage, &mut frame)) {
+            Some(Ok(len)) => len,
+            Some(Err(e)) => {
+                p5!("console: could not build the public frame: {:?}", e);
+                return;
+            }
+            None => {
+                p5!("console: the node is not initialised");
+                return;
+            }
+        };
+    // A public post goes out on every live link at once; peers relay it onward (TTL-1).
+    let mut queued = 0;
+    let mut index = 0;
+    while index < ROLE_SLOTS {
+        let link = LinkId::from_index(index);
+        if stats(|s| s.up(link)) && queue_outbound(link, BROADCAST_PEER, &frame[..len]) {
+            queued += 1;
+        }
+        index += 1;
+    }
+    match channel {
+        Some(tag) => p5!(
+            "console: posted a {} byte frame to #{} (digest {}) — queued on {} link(s)",
+            len,
+            tag,
+            digest.as_str(),
+            queued
+        ),
+        None => p5!(
+            "console: posted a {} byte frame to the public channel (digest {}) — queued on {} link(s)",
+            len,
+            digest.as_str(),
+            queued
+        ),
+    }
+}
+
 /// Seal a DM to an explicit peer id and queue it on any live link — the frame's recipient field
 /// is what routes it, so with two links up the mesh relays it to the peer that is not on the
 /// link it leaves on.

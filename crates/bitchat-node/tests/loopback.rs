@@ -478,7 +478,7 @@ fn an_announce_from_one_node_reaches_the_other() {
     let mut out = [0u8; 256];
     let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
     match event {
-        Event::Peer { peer, new } => {
+        Event::Peer { peer, new, .. } => {
             assert_eq!(peer, alice_id, "the announce carries alice's derived id");
             assert!(new, "bob had not seen alice before");
         }
@@ -580,14 +580,20 @@ fn a_fragmented_announce_is_tabled_exactly_once() {
     assert_eq!(bob.stats().verified, 0);
 
     let (event, _) = deliver(&mut bob, &pieces[2], 0xB2, &mut [0u8; 576]);
-    assert_eq!(
-        event,
+    match event {
         Event::Peer {
-            peer: alice_id,
-            new: true
-        },
-        "the rebuilt announce tables alice, exactly like a whole one"
-    );
+            peer,
+            new,
+            relay: Some(_),
+        } => {
+            assert_eq!(peer, alice_id);
+            assert!(
+                new,
+                "the rebuilt announce tables alice, exactly like a whole one"
+            );
+        }
+        other => panic!("expected a relayed announce, got {other:?}"),
+    }
     assert_eq!(bob.stats().announcements, 1);
     assert_eq!(bob.stats().verified, 1, "and its signature was checked");
     assert_eq!(bob.stats().reassembled, 1);
@@ -697,14 +703,17 @@ fn a_forged_reassembled_announce_is_dropped_and_not_relayed() {
 
     // Nothing was tabled: alice's own signed announce is still news.
     let (event, _) = deliver(&mut bob, &buf[..n], 0xB2, &mut [0u8; 576]);
-    assert_eq!(
-        event,
+    match event {
         Event::Peer {
-            peer: alice.peer_id(),
-            new: true
-        },
-        "the forged announce left no entry behind"
-    );
+            peer,
+            new,
+            relay: Some(_),
+        } => {
+            assert_eq!(peer, alice.peer_id());
+            assert!(new, "the forged announce left no entry behind");
+        }
+        other => panic!("expected a relayed announce, got {other:?}"),
+    }
 }
 
 /// A rebuilt frame addressed to somebody else is forwarded exactly once, and what the transport
@@ -857,10 +866,12 @@ fn a_public_message_is_raw_text_and_arrives_signed() {
             from,
             timestamp,
             len,
+            relay,
         } => {
             assert_eq!(from, board.peer_id());
             assert_eq!(timestamp, 1_766_000_000_000);
             assert_eq!(&text[..len], body);
+            assert_eq!(relay, Some(6), "a public message is flooded with TTL-1");
         }
         other => panic!("expected a public message, got {other:?}"),
     }
