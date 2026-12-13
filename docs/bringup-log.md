@@ -67,6 +67,21 @@ Discriminators, cheapest first:
 | Does the panel flex when pressed? | resistive film | capacitive glass |
 | Do GPIO 14/13/12/15/2/21 drive the panel? | candidate B (classic CYD numbering) | trace the ribbon, or sweep pins in the P0.5 probe |
 
+## 1c. Board variants on the bench (2026-12-14)
+
+There is more than one physical board in play, and they are **not** the same variant:
+
+| MAC | Role | Display + touch | Verdict |
+|---|---|---|---|
+| `6c:c8:40:5c:54:fc` | **primary** (c1) | panel driven correctly, XPT2046 touch works, calibration in §3 measured on this board | the outlier — full P7 UI acceptance runs here |
+| `00:70:07:81:4b:ec` | secondary (old c2) | white screen (backlight on, no image), no touch response | radio-only test node |
+| `c0:cd:d6:85:75:9c` | secondary (new c2) | white screen, no touch response — same symptom as the old secondary | radio-only test node; keep for two-board P5 tests, screen off / no UI fixes |
+
+Observed 2026-12-14: both secondary boards show the identical white-screen / no-touch
+behaviour, so they are probably the same board type as each other and the primary is the
+outlier (different panel or touch wiring — UNVERIFIED which). Do not spend UI effort on
+the secondary boards; use them for radio/mesh testing only.
+
 ## 2. Display
 
 | Field | Value | How confirmed |
@@ -95,6 +110,7 @@ Discriminators, cheapest first:
 | Mapping convention | the four taps are **anchors, not panel edges**: a tap aimed at pixel 24 must map to 24, so the transform interpolates between `(x_min → x_at_min)` and `(x_max → x_at_max)`. Treating inset crosshairs as the edges compressed the mapping and produced a systematic ~24 px inward error at every corner (32 px worst) — a demo bug, not hardware. Fixed 2026-12-12; the measured taps now land within **7 px** (host test `board_c_measured_taps_land_within_ten_pixels`) | `crates/cyd-board/src/touch.rs`, same log |
 | Raw span | x 2942 counts across 192 px of travel ≈ 15.3 counts/px; y 3015 counts across 272 px ≈ 11.1 counts/px — so one count is well under a pixel and the panel is not the limiting factor, the fingertip is | derived from the corner taps above |
 | Raw sample quality | samples reach the rails (**x 0…2719, y 1342…4095** in the touch window), i.e. invalid readings are mixed in with real ones: the P2 driver must settle/discard (dummy clock, discard first conversion, median of N) | probe step 7, 2026-12-12 |
+| Dead zone | **there is none — on the hardware.** The XPT2046 keeps reporting plausible values past the outermost calibration anchors all the way to the panel edge (raw x≈3890 at pixel 0 is a real reading, not a rail). The 24 px edge dead zone seen in the P7 UI on 2026-12-14 was an artifact of the mapper, not the panel: `Calibration::map` clamped raw to the anchor span, so every edge tap collapsed onto the anchor pixel (x=24) and the left keyboard column (x=0..23) was unreachable. Fixed by `Calibration::extend_to_edges`, which extrapolates the same linear map to the panel edges; host test `extend_to_edges_keeps_anchors_and_unlocks_the_edges` | code analysis + host test, 2026-12-14 |
 
 ## 4. Pin map: candidates, then the confirmed table
 

@@ -1,6 +1,17 @@
 # STATUS — read this first
 
-**Last updated:** 2026-12-13 (late session). P0/P0.5/P1/P2/P3/P4 pass on hardware; `p5` is a real
+**Last updated:** 2026-12-14 (late session). P0–P7 are implemented and hardware-tested:
+`p5` links to the phone and to a second board at once (two peripheral slots), Noise XX
+completes, DMs/receipts/queued-offline all work board-to-board, public flooding and
+`#channels` work, group chats (frame `0x25`, ChaCha20-Poly1305) work board-to-board, and
+the P7 touch UI runs on the primary board. Touch edge dead zone fixed 2026-12-14
+(`Calibration::extend_to_edges` — the panel never had a dead zone, the mapper's raw clamp
+manufactured one) and **confirmed fixed by the owner on hardware**. Board variants are
+documented in `bringup-log.md` §1c: only the primary `6c:c8:40:5c:54:fc` has a working
+display+touch; both secondary boards are white-screen radio-only nodes. Remaining open
+work is P8: NVS persistence, invite/key-update frames, settings screen, fuzzing, and the
+phone's ~25–30 s central-link drops (cause UNVERIFIED). The 2026-12-13 text below is kept
+for provenance. P0/P0.5/P1/P2/P3/P4 pass on hardware; `p5` is a real
 bitchat peer over BLE: it links to the phone, syncs the clock, announces, answers
 `requestSync`, receives public messages, and **Noise XX completes with the stock app**
 (`established=yes`). The one missing piece — a private message decrypted on the board (`pm:`

@@ -170,6 +170,75 @@ impl Calibration {
         )?;
         Some((x, y))
     }
+
+    /// Re-anchor the map so it covers the whole panel instead of only the inset targets
+    /// the calibration was measured at.
+    ///
+    /// The panel itself has **no dead zone**: the XPT2046 keeps reporting plausible values
+    /// past the outermost anchors all the way to the edge (bringup-log §3, 2026-12-14).
+    /// But `map` clamps raw to the anchor span, so with anchors at 24/216 px every edge
+    /// tap collapsed onto the anchor pixel — an artificial 24 px dead zone that swallowed
+    /// the left keyboard column (1/Q/A/Z at x=0..23) and the top room row in the P7 UI.
+    /// Extending assumes the panel stays linear past the anchors, the same assumption
+    /// the inter-anchor map already makes.
+    pub fn extend_to_edges(&self, panel_w: u16, panel_h: u16) -> Self {
+        assert!(panel_w > 0 && panel_h > 0);
+        // Raw counts that the linear map assigns to the panel edges, by inverting the
+        // anchor mapping: raw(p) = min + (p - at_min) * (max - min) / (at_max - at_min).
+        let raw_at = |min: u16, max: u16, at_min: u16, at_max: u16, pixel: u16| -> u16 {
+            if at_max == at_min {
+                return min;
+            }
+            let offset = (max as i32 - min as i32) * (pixel as i32 - at_min as i32)
+                / (at_max as i32 - at_min as i32);
+            (min as i32 + offset).clamp(0, 0x0FFF) as u16
+        };
+        // Keep the invariant x_min <= x_max, with x_at_min the pixel at the smaller raw
+        // (`anchor` subtracts u16 min/max and would wrap otherwise).
+        let (x_lo, x_hi) = (
+            raw_at(self.x_min, self.x_max, self.x_at_min, self.x_at_max, 0),
+            raw_at(
+                self.x_min,
+                self.x_max,
+                self.x_at_min,
+                self.x_at_max,
+                panel_w - 1,
+            ),
+        );
+        let (y_lo, y_hi) = (
+            raw_at(self.y_min, self.y_max, self.y_at_min, self.y_at_max, 0),
+            raw_at(
+                self.y_min,
+                self.y_max,
+                self.y_at_min,
+                self.y_at_max,
+                panel_h - 1,
+            ),
+        );
+        let (x_min, x_max, x_at_min, x_at_max) = if x_lo <= x_hi {
+            (x_lo, x_hi, 0, panel_w - 1)
+        } else {
+            (x_hi, x_lo, panel_w - 1, 0)
+        };
+        let (y_min, y_max, y_at_min, y_at_max) = if y_lo <= y_hi {
+            (y_lo, y_hi, 0, panel_h - 1)
+        } else {
+            (y_hi, y_lo, panel_h - 1, 0)
+        };
+        Self {
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            x_at_min,
+            x_at_max,
+            y_at_min,
+            y_at_max,
+            swap: self.swap,
+            invert_x: self.invert_x,
+            invert_y: self.invert_y,
+        }
+    }
 }
 
 /// Linear map from the raw span `min..=max` onto the pixel span `at_min..=at_max`, then
@@ -257,6 +326,53 @@ mod tests {
     fn median_needs_one_plausible_sample() {
         assert_eq!(median(&[0, 0x0FFF, 0, 0, 0]), None);
         assert_eq!(median(&[1500]), Some(1500));
+    }
+
+    /// The P7 keyboard bug (2026-12-14): anchors inset at 24/216 px made `map` clamp every
+    /// edge tap onto the anchor pixel, so x=0..23 was unreachable and the left key column
+    /// (1/Q/A/Z at x=0..23, KEY_W=24) could never register. The panel has no such dead
+    /// zone — raw keeps moving past the anchors — so the fix is to extend the linear map
+    /// to the panel edges. These raws are the measured §3-run-2 corners of the primary
+    /// board (`6c:c8:40:5c:54:fc`).
+    #[test]
+    fn extend_to_edges_keeps_anchors_and_unlocks_the_edges() {
+        let taps = [
+            Raw { x: 3519, y: 495 },
+            Raw { x: 549, y: 486 },
+            Raw { x: 3429, y: 3390 },
+            Raw { x: 536, y: 3443 },
+        ];
+        let cal = Calibration::from_targets(taps[0], taps[1], taps[2], taps[3], INSET_TARGETS);
+        let full = cal.extend_to_edges(240, 320);
+
+        // The extension must not disturb the measured region: the three taps inside the
+        // anchor span map to (within 2 px of) where the un-extended calibration put them.
+        for tap in &taps[..3] {
+            let before = cal.map(*tap, 240, 320).unwrap();
+            let after = full.map(*tap, 240, 320).unwrap();
+            let drift = approx_distance(
+                after.0 as i32 - before.0 as i32,
+                after.1 as i32 - before.1 as i32,
+            );
+            assert!(drift <= 2, "tap {tap:?} drifted {drift}px under extension");
+        }
+        // The fourth (bottom-right) tap sat *past* the anchors, which is why the old clamp
+        // lost it; extended, it lands near its own target again.
+        let err = tap_error(&full, taps[3], INSET_TARGETS[3], (240, 320)).unwrap();
+        assert!(err <= 8, "out-of-span corner tap is {err}px off its target");
+
+        // Before the fix, an edge tap clamped onto the anchor pixel…
+        let (x, _) = cal.map(Raw { x: 3900, y: 1500 }, 240, 320).unwrap();
+        assert_eq!(x, 24, "un-extended calibration should clamp at the anchor");
+        // …after it, the same tap reaches the panel edge instead.
+        let (x, _) = full.map(Raw { x: 3900, y: 1500 }, 240, 320).unwrap();
+        assert!(x <= 1, "edge tap mapped to x={x}, want the left edge");
+        let (x, _) = full.map(Raw { x: 200, y: 1500 }, 240, 320).unwrap();
+        assert!(x >= 238, "right edge tap mapped to x={x}");
+        let (_, y) = full.map(Raw { x: 2000, y: 200 }, 240, 320).unwrap();
+        assert!(y <= 1, "top edge tap mapped to y={y}");
+        let (_, y) = full.map(Raw { x: 2000, y: 3900 }, 240, 320).unwrap();
+        assert!(y >= 318, "bottom edge tap mapped to y={y}");
     }
 
     #[test]

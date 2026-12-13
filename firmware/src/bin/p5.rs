@@ -3477,13 +3477,16 @@ async fn ui_loop(
 ) {
     use cyd_board::touch::Calibration;
     // Measured on this board, bringup-log section 3 run 2: raw corners at panel 24/216 x 24/296.
+    // Extended to the panel edges: the panel has no dead zone, but `map` clamps raw to the
+    // anchor span, which made the outer 24 px unreachable (left keyboard column, top room row).
     let cal = Calibration::from_targets(
         cyd_board::touch::Raw { x: 3519, y: 495 },
         cyd_board::touch::Raw { x: 549, y: 486 },
         cyd_board::touch::Raw { x: 3429, y: 3390 },
         cyd_board::touch::Raw { x: 536, y: 3443 },
         [(24, 24), (216, 24), (24, 296), (216, 296)],
-    );
+    )
+    .extend_to_edges(240, 320);
     let mut dirty = true;
     let mut was_pressed = false;
     loop {
