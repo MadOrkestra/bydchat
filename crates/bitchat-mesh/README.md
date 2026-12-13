@@ -10,6 +10,8 @@ because the board has 512 KB of DRAM and no PSRAM (`docs/research/08` §3).
 |---|---|
 | `dedup` | upstream's key `<sender>-<timestamp>-<type>-<SHA256(payload)[0:4]>` as a 16-byte struct; fixed 64-entry table, 300 s window, duplicates counted, evictions counted |
 | `reassembly` | fragment sets: 4 concurrent assemblies, 30 s timeout, 4 KB frame ceiling, `index < total` enforced, repeated fragments counted and ignored, chunks compacted into index order on completion |
+| `peer` | the announce-derived table: 8 slots, nickname truncated at 24 bytes, keys and capabilities copied in, and the one check that matters — the frame's sender must equal `SHA-256(noise key)[0..8]` or the announce is refused |
+| `node` | one frame in, one decision out: dedup, announce → table, message → deliver *and* flood, fragment → reassemble then re-enter, TTL decremented in place, unknown types counted and relayed. Counters for a single log line |
 
 ## Why the key is not the whole frame
 
@@ -37,8 +39,24 @@ be made to allocate.
 150-byte frame reassembling byte-identically from upstream's three fragment payloads, out
 of order, with a resend in the middle.
 
+## The shape of `node`
+
+`Node::on_frame(buf, now_ms, out) -> Outcome` is a pure function of the frame plus the
+node's tables, which is why every rule in it is a host test. The transport (BLE, P3) owns
+the loop; this crate never touches a radio or a clock.
+
+Two decisions worth knowing:
+
+- **A public message is delivered *and* relayed.** Flooding is how a mesh reaches peers that
+  are not adjacent; dropping after delivery would leave two-hop peers deaf. So `Outcome`
+  carries the TTL to forward with alongside the payload for the UI.
+- **The TTL is decremented in the caller's buffer**, because the frame that goes out is the
+  frame that came in with one byte changed — re-encoding risks a different (equally valid)
+  byte string, and the signature covers everything else.
+
 ## What is next
 
-`peer`: the announce-derived peer table (nickname, Noise key, signing key, capabilities,
-last seen) keyed by the 8-byte IDs `bitchat-proto::peer_id` derives, then `node`, which is
-the state machine that ties the three together and answers "relay this or drop it".
+`noise`: the XX handshake and transport keys, which need `x25519-dalek`/`chacha20poly1305`
+(not in this sandbox's offline registry, so that crate starts where the network does).
+Everything below it — framing, dedup, fragments, peers, relay policy — is already
+host-tested and needs only a transport to become a mesh.

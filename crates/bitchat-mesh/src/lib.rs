@@ -17,6 +17,8 @@
 #![no_std]
 
 pub mod dedup;
+pub mod node;
+pub mod peer;
 pub mod reassembly;
 
 #[cfg(test)]
