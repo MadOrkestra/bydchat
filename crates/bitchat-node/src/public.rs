@@ -30,8 +30,6 @@
 //! Note that this constrains *us*, not the peer: a stock app is free to publish whatever it
 //! likes, and we still accept and display it. The rule governs what our boards emit.
 
-use sha2::{Digest as _, Sha256};
-
 /// Length of a published digest: `SHA-256` rendered as lowercase hex.
 pub const DIGEST_LEN: usize = 64;
 
@@ -53,7 +51,7 @@ pub struct Digest {
 impl Digest {
     /// Hash `content`. This is the only way to make one, so a body is hashed by construction.
     pub fn of(content: &[u8]) -> Self {
-        let digest = Sha256::digest(content);
+        let digest = bitchat_proto::sha256::sha256(content);
         let mut hex = [0u8; DIGEST_LEN];
         for (at, byte) in digest.iter().enumerate() {
             hex[at * 2] = lower_hex(*byte >> 4);

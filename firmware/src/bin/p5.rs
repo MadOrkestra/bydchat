@@ -3274,6 +3274,28 @@ async fn main(_spawner: Spawner) {
     // monitor, nothing below it ran and the problem is the console, not BLE.
     p5!("boot: esp-hal init ok (cpu 240MHz, ble_lp_clk=Xtal)");
 
+    // 0a. The hardware SHA-256 accelerator, before anything that hashes (the node's dedup
+    //     tag, peer IDs, public digests, the Noise HKDF all route through
+    //     `bitchat_proto::sha256`, which uses this peripheral when built with `hw-sha` —
+    //     issue #35). The known-answer self-test below must pass before the radio starts:
+    //     a wrong hash would corrupt dedup and peer IDs silently.
+    bitchat_proto::sha256::init_hw(peripherals.SHA);
+    {
+        use bitchat_proto::sha256::{sha256, sha256_parts};
+        // NIST FIPS 180-4: SHA-256("abc").
+        let expect: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        let ok = sha256(b"abc") == expect && sha256_parts(&[b"a", b"b", b"c"]) == expect;
+        if ok {
+            p5!("boot: hw sha256 self-test ok (NIST abc vector)");
+        } else {
+            p5!("boot: hw sha256 self-test FAILED — hashes are wrong, dedup/peer ids unsafe");
+        }
+    }
+
     // 0. The node first, and for a stack reason rather than a hardware one: `Node::new` returns
     //    the whole node by value, so it exists as a temporary before it is written into the
     //    static, and that temporary is as large as the node. Built here it sits on a `main`

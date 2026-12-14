@@ -49,8 +49,7 @@ impl Key {
 
 /// `SHA-256(payload)[0..4]`.
 pub fn payload_tag(payload: &[u8]) -> [u8; 4] {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(payload);
+    let digest = bitchat_proto::sha256::sha256(payload);
     let mut tag = [0u8; 4];
     tag.copy_from_slice(&digest[..4]);
     tag

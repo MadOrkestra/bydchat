@@ -90,7 +90,6 @@ name = "bitchat-mesh"
 version = "0.1.0"
 dependencies = [
  "bitchat-proto",
- "sha2",
 ]
 
 [[package]]
@@ -101,15 +100,14 @@ dependencies = [
  "bitchat-noise",
  "bitchat-proto",
  "chacha20poly1305",
- "sha2",
 ]
 
 [[package]]
 name = "bitchat-noise"
 version = "0.1.0"
 dependencies = [
+ "bitchat-proto",
  "chacha20poly1305",
- "sha2",
  "x25519-dalek",
 ]
 
@@ -117,7 +115,10 @@ dependencies = [
 name = "bitchat-proto"
 version = "0.1.0"
 dependencies = [
+ "critical-section",
  "ed25519-dalek",
+ "esp-hal",
+ "nb 1.1.0",
  "serde_json",
  "sha2",
 ]
