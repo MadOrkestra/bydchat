@@ -6570,6 +6570,11 @@ async fn status_loop() {
         if NICKNAME_DIRTY.swap(false, Ordering::SeqCst) {
             nickname_save();
         }
+        // The header carries the (active/total) user count, which changes as peers come and
+        // go with no message involved — bump the generation so the band repaints on this tick
+        // (mark-only: header + open dropdown, no log flash; bench showed (0/0) frozen at the
+        // boot value until a message arrived, 2026-12-14).
+        ui_wake();
         let s = snapshot();
         let heap = esp_alloc::HEAP.stats();
         // `bitchat_mesh::Stats` is not named here (the firmware does not depend on that crate),

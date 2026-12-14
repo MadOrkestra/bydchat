@@ -1516,6 +1516,15 @@ board itself (the raw table does; only the dropdown's chat list filters self). H
 verified on c1: header read `#PUBLIC (3/3)` with c1+c2+phone around, then `(2/2)` after the
 phone's announce aged past 30 s.
 
+## 6zl. Header count was frozen at boot (2026-12-14)
+
+Bench saw `#PUBLIC (0/0)` on the displays with c1+c2+phone in the room. The count itself was
+correct (tick-time log read `(3/3)`, then `(2/2)` as the phone aged out) — but the header band
+only repaints when `UI_GEN` changes (message/mark/invite), so the count stayed at its boot
+value until a message arrived. Fix: the status tick now bumps `UI_GEN` (`ui_wake()`), a
+mark-only repaint of header + open dropdown every 10 s — verified on c1: `ui: mark-only
+repaint` now fires once per status tick (4 ticks / 4 repaints in a 45 s capture).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
