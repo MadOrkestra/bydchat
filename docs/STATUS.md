@@ -2,7 +2,16 @@
 
 # STATUS — read this first
 
-**Last updated:** 2026-12-14 (night session, late). **The boot halt is fixed.** The group-flash
+**Last updated:** 2026-12-14 (late night; boards disconnected at end of session). **Boot halt,
+duplicate-link hang-up and double-echo all fixed and hardware-verified.** The relayed-announce
+bug: an announce *relayed* by the phone (c1's, arriving on the phone's link to c2) condemned
+that link as a "duplicate" and hung it up mid-XX, so c2 never verified with the phone —
+duplicate detection now requires the announce sender to be the link's own session peer
+(`SESSION_PEERS`). UI: incoming message in the open chat repaints one row instead of the log
+band (9dc2c17), and a touchscreen send echoes once, not twice (6b32e80 — `ui_send` no longer
+pushes to `UI_LOG` itself, the `console_*` path already echoes). Audit agents filed the
+repaint-path, ordering, security and open-items findings as GitHub issues (#1, #2, …). The
+boot halt is fixed. The group-flash
 persistence had put `group_store_load()` inside `node_init()` (12 KiB `Node` temporary in that
 frame) on top of esp-storage 0.11's always-on-stack 4 KiB sector buffer — both boards died at
 the stack guard right after `boot: esp-hal init ok`. The load now runs from `main` after

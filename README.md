@@ -5,13 +5,13 @@ A from-scratch Rust implementation of [bitchat](https://github.com/permissionles
 touchscreen** (a "Cheap Yellow Display"): a pocket terminal that finds nearby bitchat users,
 shows the mesh, and chats without internet, accounts or phones.
 
-**Status (2026-12-13).** P0 (build → flash → monitor), P0.5 (pin map measured), P1 (display)
-and P2 (touch) have passed on hardware. P4 (the wire format) is done except for the
-compressed-payload decision; P3's dual-role spike is written and builds but has never run on a
-board; the Noise crate for P5 is written and host-tested but not yet wired to the mesh; P6+ has
-not started. Per-phase state, open decisions and the next three actions live in
-[`docs/STATUS.md`](docs/STATUS.md) — read that before starting anything. Where each test number
-in this repository comes from is recorded in the crate READMEs.
+**Status (2026-12-14).** P0–P7 are implemented and hardware-tested: the board is a real
+bitchat peer over BLE (Noise XX with the stock app, encrypted DMs with receipts, two
+simultaneous links, group chats, the P7 touch UI). Per-phase state, open decisions and the
+next actions live in [`docs/STATUS.md`](docs/STATUS.md) — read that before starting anything.
+Releases and versioning are in [`CHANGELOG.md`](CHANGELOG.md) and
+[`docs/releases.md`](docs/releases.md). Where each test number in this repository comes from
+is recorded in the crate READMEs.
 
 **The board is a classic ESP32, not the ESP32-S3 the research assumed.** `espflash board-info`
 (2026-12-12) reports `esp32` revision v3.1, 4 MB flash, **no PSRAM**, BLE 4.2, behind a CH340
@@ -45,12 +45,14 @@ excellent reconnaissance and a poor base:
 Full line-level analysis and the list of what is still worth copying:
 [`docs/research/04-bitchat-esp32-repo-analysis.md`](docs/research/04-bitchat-esp32-repo-analysis.md).
 
-## Target hardware: the board on hand
+## Target hardware: the boards on the bench
 
-One classic-ESP32 CYD (MAC `6c:c8:40:5c:54:fc`, the touch unit), and a phone running the
-official bitchat app. That phone is the only peer the project has: every interop test is
-this board against that app. The board enumerates as `/dev/cu.usbserial-21440`, a CH340
-string that says nothing about the device — confirm the MAC with `board-info`
+Two classic-ESP32 CYD2USB boards — green `ec:64:c9:90:f9:28` (c1, `/dev/ttyUSB0`) and black
+`c0:cd:d6:85:75:9c` (c2, `/dev/ttyUSB1`) — running the same `p5` binary with per-MAC identity,
+plus a phone running the official bitchat app as the reference peer. (The original
+`6c:c8:40:5c:54:fc` yellow board was the first touch unit; see `docs/bringup-log.md` §1c for
+the case-colour table.) A CH340 bridge enumerates each board as a `/dev/ttyUSBx` port — that
+string says nothing about the device, so confirm the MAC with `espflash board-info`
 (`docs/bringup-log.md` §1).
 
 The pin map is measured, not copied. [`docs/bringup-log.md`](docs/bringup-log.md) §4b is the

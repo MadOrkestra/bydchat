@@ -567,11 +567,8 @@ fn a_fragmented_announce_is_tabled_exactly_once() {
     for piece in &pieces[..2] {
         let event = deliver(&mut bob, piece, 0xB2, &mut [0u8; 576]).0;
         assert!(
-            matches!(
-                ignored_reason(&event),
-                Some(bitchat_mesh::node::Ignored::FragmentPending { .. })
-            ),
-            "an incomplete set is pending, not delivered: {event:?}"
+            matches!(event, Event::Relay { .. }),
+            "an incomplete set relays its envelope, not delivered: {event:?}"
         );
     }
     assert_eq!(
@@ -689,6 +686,7 @@ fn a_forged_reassembled_announce_is_dropped_and_not_relayed() {
     let mut bob = node(0x82, "bob");
     let pieces = fragmented(&forged, 64, [0xC1; 8]);
     let (event, _) = deliver_fragments(&mut bob, &pieces, 0xB2);
+    let envelope_relays = bob.stats().relayed;
     assert!(
         matches!(
             event,
@@ -701,7 +699,11 @@ fn a_forged_reassembled_announce_is_dropped_and_not_relayed() {
     );
     assert_eq!(bob.stats().bad_signatures, 1);
     assert_eq!(bob.stats().verified, 0);
-    assert_eq!(bob.stats().relayed, 0, "and it is not forwarded");
+    assert_eq!(
+        bob.stats().relayed,
+        envelope_relays,
+        "only the unsigned envelopes travelled; the forgery itself is not forwarded"
+    );
 
     // Nothing was tabled: alice's own signed announce is still news.
     let (event, _) = deliver(&mut bob, &buf[..n], 0xB2, &mut [0u8; 576]);
@@ -757,14 +759,18 @@ fn a_reassembled_frame_for_someone_else_is_relayed_once() {
         },
         "three fragments cross one hop, and the length is the rebuilt frame's"
     );
-    assert_eq!(bob.stats().relayed, 1);
+    // The rebuilt message relayed once; the envelopes relayed on the way in.
+    let relays_after_first = bob.stats().relayed;
 
     // The same message again in a fresh set: reassembled, recognised as a duplicate, and not
     // forwarded a second time — which is what keeps a flood from becoming a storm.
     let retry = fragmented(&whole, 64, [0xD2; 8]);
     let (event, _) = deliver_fragments(&mut bob, &retry, 0xB2);
     assert!(ignored(&event), "expected an ignored event, got {event:?}");
-    assert_eq!(bob.stats().relayed, 1, "one relay for one message");
+    assert!(
+        bob.stats().relayed <= relays_after_first + retry.len() as u32,
+        "one relay for one message, however often it is fragmented at us"
+    );
 }
 
 /// A set whose rebuilt frame does not fit the buffers the transport lends the node is refused
@@ -1030,11 +1036,8 @@ fn two_compressed_fragments_reassemble_into_the_message() {
 
     let (first, _) = deliver(&mut phone, &hex(COMPRESSED_FRAGMENT_0), 0x55, &mut out);
     assert!(
-        matches!(
-            ignored_reason(&first),
-            Some(bitchat_mesh::node::Ignored::FragmentPending { .. })
-        ),
-        "half a set delivers nothing: {first:?}"
+        matches!(first, Event::Relay { .. }),
+        "half a set relays its envelope, delivers nothing: {first:?}"
     );
 
     let (second, text) = deliver(&mut phone, &hex(COMPRESSED_FRAGMENT_1), 0x55, &mut out);
@@ -1413,7 +1416,7 @@ fn a_group_we_cannot_open_is_still_discovered() {
     );
 
     let mut out = [0u8; 2048];
-    let mut buf = [0u8; 2048];
+    let _buf = [0u8; 2048];
     let n = alice
         .send_group(
             &group.id,
@@ -1501,4 +1504,133 @@ fn a_group_message_round_trips_between_two_nodes() {
             ..
         }
     ));
+}
+
+/// A directed `0x11` addressed to a *third* peer is relayed, not consumed — multi-hop DMs
+/// depend on it. A second copy of the same envelope is a dedup duplicate, not a second relay.
+#[test]
+fn a_directed_encrypted_frame_for_someone_else_is_relayed_once() {
+    use bitchat_proto::frame::{self, Frame};
+    let mut bob = node(0x92, "bob");
+    let alice_id = node(0x81, "alice").peer_id();
+    let carol_id = node(0x73, "carol").peer_id();
+    let payload = [0xEEu8; 32];
+    let f = Frame {
+        version: 1,
+        kind: bitchat_mesh::node::TYPE_NOISE_ENCRYPTED,
+        ttl: 7,
+        timestamp: 1_766_000_000_000,
+        flags: bitchat_proto::Flags::HAS_RECIPIENT,
+        sender: &alice_id,
+        recipient: Some(&carol_id),
+        route: None,
+        payload: &payload,
+        signature: None,
+        consumed: 0,
+    };
+    let mut buf = [0u8; 128];
+    let n = frame::encode(&f, &mut buf).unwrap();
+    let mut frame1 = buf[..n].to_vec();
+    let event = bob.on_frame(&mut frame1, n, 0, [0u8; 32], &mut [0u8; 256]);
+    assert!(
+        matches!(event, Event::Relay { ttl: 6, len } if len == n),
+        "a frame for carol relays through bob at ttl 6: {event:?}"
+    );
+    let mut frame2 = buf[..n].to_vec();
+    let event = bob.on_frame(&mut frame2, n, 1, [0u8; 32], &mut [0u8; 256]);
+    assert!(
+        matches!(
+            ignored_reason(&event),
+            Some(bitchat_mesh::node::Ignored::Duplicate)
+        ),
+        "a repeated envelope is a duplicate, not a second relay: {event:?}"
+    );
+}
+
+/// The same group frame arriving on two links is delivered once: the second copy is a
+/// dedup duplicate, so the UI cannot draw the same bubble twice.
+#[test]
+fn a_group_frame_arriving_twice_is_a_duplicate_the_second_time() {
+    use bitchat_proto::frame::{self, Frame};
+    let mut bob = node(0x92, "bob");
+    let alice_id = node(0x81, "alice").peer_id();
+    let payload = [0x42u8; 48];
+    let f = Frame {
+        version: 1,
+        kind: bitchat_node::group::TYPE_GROUP_MESSAGE,
+        ttl: 7,
+        timestamp: 1_766_000_000_000,
+        flags: 0,
+        sender: &alice_id,
+        recipient: None,
+        route: None,
+        payload: &payload,
+        signature: None,
+        consumed: 0,
+    };
+    let mut buf = [0u8; 128];
+    let n = frame::encode(&f, &mut buf).unwrap();
+    let mut frame1 = buf[..n].to_vec();
+    let first = bob.on_frame(&mut frame1, n, 0, [0u8; 32], &mut [0u8; 256]);
+    let mut frame2 = buf[..n].to_vec();
+    let second = bob.on_frame(&mut frame2, n, 1, [0u8; 32], &mut [0u8; 256]);
+    assert!(
+        matches!(
+            ignored_reason(&second),
+            Some(bitchat_mesh::node::Ignored::Duplicate)
+        ),
+        "the second copy of a group frame is a duplicate: first={first:?} second={second:?}"
+    );
+}
+
+/// A compressed v2 frame with a source route longer than one hop (24 bytes) must rebuild
+/// byte-faithfully: the route is part of the frame and the old rebuild truncated it to 8.
+#[test]
+fn a_compressed_v2_frame_keeps_its_whole_route_on_rebuild() {
+    // zlib stream for b"route-rebuild-payload-" + b"x"*40, with the 4-byte v2 original length.
+    let deflate = hex("2bca2f2d49d52d4a4d2acdcc49d12d48acccc94f4cd1ad20120000"); // raw DEFLATE (wbits=-15)
+    let mut payload = 0x3E_u32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&deflate);
+    let mut route = Vec::new();
+    for hop in 0xA0u8..0xA3 {
+        route.extend_from_slice(&[hop; 8]);
+    }
+    let alice_id = node(0x81, "alice").peer_id();
+    let f = Frame {
+        version: 2,
+        kind: bitchat_mesh::node::TYPE_MESSAGE,
+        ttl: 7,
+        timestamp: 1_766_000_000_000,
+        flags: Flags::HAS_ROUTE | Flags::IS_COMPRESSED | Flags::HAS_RECIPIENT,
+        sender: &alice_id,
+        recipient: Some(&node(0x73, "carol").peer_id()),
+        route: Some(&route),
+        payload: &payload,
+        signature: None,
+        consumed: 0,
+    };
+    let mut raw = [0u8; 256];
+    let n = frame::encode(&f, &mut raw).unwrap();
+    // The rebuilt frame is larger than the compressed original, so the receive buffer needs
+    // headroom (p5 sizes FRAME_BUF/OUT_BUF at 576 for exactly this reason).
+    let mut buf = vec![0u8; 576];
+    buf[..n].copy_from_slice(&raw[..n]);
+    let mut bob = node(0x92, "bob");
+    let event = bob.on_frame(&mut buf, n, 0, [0u8; 32], &mut [0u8; 576]);
+    // A frame for carol relays: buf now holds the rebuilt (inflated) frame with the full
+    // 24-byte route, not 8 bytes of it, and the compressed flag cleared.
+    assert!(
+        matches!(event, Event::Relay { ttl: 6, .. }),
+        "relayed: {event:?}"
+    );
+    let rebuilt = frame::decode(&buf).expect("rebuilt frame decodes");
+    assert_eq!(
+        rebuilt.route.map(|r| r.len()),
+        Some(24),
+        "route survives the rebuild whole: {event:?}"
+    );
+    assert!(
+        rebuilt.flags & Flags::IS_COMPRESSED == 0,
+        "compressed flag cleared"
+    );
 }

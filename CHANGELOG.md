@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) for the **firmware
+binaries** (`firmware/src/bin/*`) as described in [`docs/releases.md`](docs/releases.md).
+The project is in **beta**: versions are `0.x.y`, where a MINOR bump covers new features *and*
+any wire-format change (semver allows anything in `0.x`), and a PATCH bump is a fix that
+changes nothing on the air. `1.0.0` starts when the wire format is stable against the stock
+app.
+
+Host crates (`crates/*`) are versioned independently in their own `Cargo.toml`; the firmware
+version is the version of the flashed image, recorded in the boot banner and in git tags
+(`vX.Y.Z`).
+
+## [Unreleased]
+
+### Fixed
+
+- Boot halt on both bench boards: `group_store_load()` no longer runs inside `node_init()`
+  (that frame holds the 12 KiB `Node` temporary), and the group-store buffer is sized to its
+  used prefix (324 B, word-aligned, `read_nor`/`write_nor` direct path) instead of a 4 KiB
+  static that shrank the main stack to 30,688 bytes and overflowed it inside `Node::new`.
+- c2 never completing Noise XX with the phone ("reachable on mesh" but unverified): a
+  *relayed* announce (c1's, riding the phone's link) no longer condemns the link it arrived
+  on — duplicate-link detection now requires the announce sender to be the link's own
+  authenticated session peer.
+- Incoming message in the open chat repainted the whole log band (~84% of the panel); it now
+  draws only the new bottom row when the log does not scroll.
+- A message sent from the touchscreen was displayed twice in the sender's log (double local
+  echo: `ui_send` pushed to `UI_LOG` and the `console_*` send path echoed again).
+
+### Added
+
+- Group-store persistence across reflash uses a word-aligned sector buffer sized
+  `GROUP_STORE_USED` = 324 bytes.
+
+### Fixed
+
+- Audit fixes that need no hardware (commit 5a19045): `UI_LOG` is read in insertion order
+  (messages no longer scramble after the 12-line ring wraps), peer expiry uses the same
+  wall clock as the rest of the node, `SEEN_DM` is cleared when a stale session is dropped,
+  and the flash group-store validates the stored `name_len` before slicing (a torn sector
+  can no longer panic boot).
+
+### Documentation
+
+- This changelog and the release process in `docs/releases.md` (beta versioning: `0.x.y`,
+  MINOR covers wire changes until 1.0.0).
+- 39 audit issues filed on GitHub and labelled by category (ui/p5/node/mesh/proto/noise/
+  security/performance/size/docs/release).
+
+## [0.1.0] - 2026-12-13
+
+First working node release: `p5` links to the stock bitchat app and to a second board,
+completes Noise XX, exchanges encrypted DMs with delivered receipts, relays announces and
+public digests, group chats (0x25) board-to-board, and the P7 touch UI on the CYD2USB boards.
+Hardware-verified on `ec:64:c9:90:f9:28` (c1) and `c0:cd:d6:85:75:9c` (c2).
+
+[Unreleased]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/MadOrkestra/bitchat-cyd/releases/tag/v0.1.0

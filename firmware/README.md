@@ -267,8 +267,18 @@ order, its logging helpers and its 10-second status line, and adds exactly three
   `limit − 43` per chunk (research/03 §7 point 10).
 
 ```sh
+# from the sandbox/host with the boards attached (ports /dev/ttyUSB0, /dev/ttyUSB1):
+BITCHAT_UI=1 cargo +esp build --release --locked --bin p5
+espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/p5   # then USB1 for c2
+# the container/host split workflow still works too:
 ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh
 ```
+
+**Build flags for `p5` (load-bearing, 2026-12-14):** `BITCHAT_UI=1` compiles in the P7 touch
+UI — without it the board boots and logs a perfectly healthy radio but the glass stays dark.
+The panel init is chosen per MAC from the `BOARDS` table, so `BITCHAT_PANEL` is *not* needed
+for `p5` (it remains only for `ui_demo`, which still reads it). `BITCHAT_DEV=1` enables
+bench-only behaviour such as the automatic `ack:` reply.
 
 What to read in the log (every line starts with `P5 `):
 
@@ -404,13 +414,15 @@ P1 and P2 passed on the same board the same day (§2, §3).
 
 `p5`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
 reports **596,640 / 4,128,768 bytes (14.45 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
-the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition. DRAM is the
-tight resource on this chip, not flash: `dram_seg` is 128 KB and holds `.data`, `.bss` **and**
-the main stack, and the node's static tables (22,936 bytes) plus the larger `#[esp_hal::main]`
-future (11,424) overflowed it at `p3`'s 72 KiB heap — the `p5` heap is 48 KiB, which leaves
-23,968 bytes of main stack (`llvm-size -A`), 48 bytes of region spare, and 3.3× `p3`'s
-measured live heap use. Nothing about `p5`'s BLE behaviour is verified: it has never been
-flashed.
+the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition (the P7 build is
+729,408 / 4,128,768 bytes, 17.67 %). DRAM is the tight resource on this chip, not flash:
+`dram_seg` holds `.data`, `.bss` **and** the main stack. The current `p5` build has a 32 KiB
+heap and a **34,464-byte main stack**; a 4 KiB static (the group-store sector buffer) once
+shrank that stack to 30,688 bytes and both boards died at the stack guard inside `Node::new`
+(2026-12-14) — the buffer is now 324 bytes (`GROUP_STORE_USED`), and the boot-halt fix plus
+its hardware verification are in `docs/bringup-log.md` §6ze. `p5`'s BLE behaviour **is**
+hardware-verified since 2026-12-13 on the two bench boards (XX with the stock app,
+board-to-board DMs, two simultaneous links, group chats, touch UI — `docs/STATUS.md`).
 
-Not verified: `p4` on target (host-green only), `p3` and `p5` on anything at all, and the
+Not verified: three-hop relays (no third board), and the
 panel *controller* model — no ID register has been read and nothing needs it.
