@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "bitchat-cyd firmware: ESP32 CYD port of bitchat (Phase P0 skeleton)"
 
 # The binary name is not cosmetic: dev.sh / flash-host.sh default to

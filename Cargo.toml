@@ -23,6 +23,9 @@ opt-level = "s"
 
 [profile.release]
 codegen-units = 1
-debug = 2
+# The flashed image must be small: debug=2 put 6.4 MB of .debug_* into the ELF (#39).
+# defmt/RTT logging does not need them.
+debug = 0
+strip = "symbols"
 lto = "fat"
 opt-level = "s"

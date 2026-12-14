@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "The node: identity, Noise sessions and the frames that carry them, joining bitchat-proto, bitchat-noise and bitchat-mesh. no_std, host-tested."
 
 [dependencies]
