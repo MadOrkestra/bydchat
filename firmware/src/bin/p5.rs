@@ -2855,7 +2855,14 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 }
                 _ => ("", ascii(&text[..n])),
             };
-            ui_push(Target::Public, from, &out[..len]);
+            // Our own public post comes back via relay as its digest (the wire carries only
+            // the hash — public rule); the plaintext was already echoed locally by
+            // console_echo, so showing the relayed copy would draw the 64-hex digest as a
+            // second, "hashed" line on the sender's own screen (bench, 2026-12-14).
+            let own = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+            if from != own {
+                ui_push(Target::Public, from, &out[..len]);
+            }
             if channel.is_empty() {
                 p5!(
                     "public: from={:02x?} ts={} len={} text=\"{}\"",

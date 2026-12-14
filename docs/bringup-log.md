@@ -1484,6 +1484,26 @@ STATUS.md.
   channel tag is `text[1..end]` (end-1 bytes) but was copied into `[..end]`. Off-by-one also
   made duplicate detection compare mismatched slices. Fixed in `ui_push`.
 
+## 6zj. Header/compose centering, dropdown seam, own-post echo (2026-12-14)
+
+- Header room name: baseline was hardcoded `header.y + 16` in a 22 px band with a 9 px glyph
+  (ascent 7) — visibly low once the 1 px frame landed. Now centred:
+  `y + (HEADER_H - BODY_H)/2 + BODY_ASCENT` (= y+13), and the left edge moved from 4 to
+  `DROPDOWN_PAD + 6` (= 8), the same left padding as dropdown entries. Compose strip and the
+  settings header use the same formula.
+- Dropdown moved up 1 px (`dropdown_rect` y = HEADER_H - 1), so its frame line coincides with
+  the header's bottom frame line: one 1 px separator when open, not two. Layout tests updated
+  (panel may start 1 px into the header; the covered log rows are unaffected — that pixel is
+  the header's, not a log row's).
+- Own public post shown hashed on the sender: the wire carries only the SHA-256 digest
+  (public rule), and the relayed copy of our own frame was pushed to the chat log as a 64-hex
+  line next to the plaintext echo. The `Event::Public` handler now skips frames whose sender
+  is our own peer id. Verified on c1+c2: `pub hello-plain-test` on c1 shows the plaintext echo
+  only; the only digest in c1's log is the console send line; c2 receives the digest frame as
+  designed. NOTE: the air payload stays a digest per the standing public-traffic rule
+  (AGENTS.md §4) — "real posts unhashed" would be a deliberate change to that rule, not made
+  here.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

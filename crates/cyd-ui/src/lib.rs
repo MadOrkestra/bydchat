@@ -397,8 +397,10 @@ pub fn tap(layout: &Layout, x: i32, y: i32) -> Tap {
 pub fn dropdown_rect(items: usize) -> R {
     let h = items as i32 * DROPDOWN_ROW + 2 * DROPDOWN_PAD;
     // Full width: a panel narrower than the screen reads as a dialog floating over the
-    // conversation, and the rows are the same width as the messages they cover.
-    R::new(0, HEADER_H, PANEL_W, h)
+    // conversation, and the rows are the same width as the messages they cover. One pixel up
+    // from the header's bottom edge, so the panel's frame line *is* the header's frame line —
+    // a single 1 px separator when the dropdown is open, not two adjacent frame lines.
+    R::new(0, HEADER_H - 1, PANEL_W, h)
 }
 
 /// How many dropdown rows fit above the input line in this layout. With the keyboard up the
@@ -751,11 +753,14 @@ impl Screen {
         unread: bool,
     ) {
         Self::frame(d, layout.header, HEADER);
-        let baseline = layout.header.y + 16;
+        // Vertically centred in the 22 px band (glyph box 9 px, ascent 7): baseline y+13, not
+        // y+16 — with the 1 px frame the text sat visibly low. Left edge matches the dropdown
+        // entries (row.x + 6 == DROPDOWN_PAD + 6 == 8).
+        let baseline = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
         // The name owns everything up to the marker, and is elided to fit rather than running
         // under it: mesh group names are user-supplied and unbounded.
         let avail = layout.header.w - HEADER_MARK_W - 8;
-        Self::text_elided(d, &title(), 4, baseline, room, avail, FG);
+        Self::text_elided(d, &title(), DROPDOWN_PAD + 6, baseline, room, avail, FG);
         // The marker's slot is the way into the conversation list: a filled dot when some
         // other conversation has messages waiting, empty otherwise. The header is still
         // tappable across its whole width — the dot is the hint, not the target.
@@ -852,7 +857,7 @@ impl Screen {
         ttl: u8,
     ) {
         Self::frame(d, layout.header, HEADER);
-        let hbase = layout.header.y + 16;
+        let hbase = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
         text_at(d, 4, hbase, "< SETTINGS", FG);
         Self::fill(d, layout.log, BG);
 
@@ -934,7 +939,7 @@ impl Screen {
         caret: bool,
     ) {
         Self::frame(d, layout.compose, HEADER);
-        let baseline = layout.compose.y + 15;
+        let baseline = layout.compose.y + (COMPOSE_H - BODY_H) / 2 + BODY_ASCENT;
         let shown = compose_shown(text);
         text_at(d, 5, baseline, shown, FG);
         if caret {
@@ -1401,7 +1406,10 @@ mod tests {
         for n in 1..=6usize {
             let panel = dropdown_rect(n);
             assert!(panel.x >= 0 && panel.right() <= PANEL_W, "{panel:?}");
-            assert!(panel.y >= CHAT.header.bottom(), "overlaps the header");
+            assert!(
+                panel.y >= CHAT.header.bottom() - 1,
+                "overlaps the header beyond the shared frame line"
+            );
             assert!(panel.bottom() <= PANEL_H, "runs off the panel");
             for i in 0..n {
                 let r = dropdown_row(n, i);
@@ -1426,8 +1434,8 @@ mod tests {
                 let panel = dropdown_rect(n);
                 assert_eq!(
                     panel.y,
-                    layout.header.bottom(),
-                    "anchored on the header edge"
+                    layout.header.bottom() - 1,
+                    "anchored on the header's frame line (1 px separator when open)"
                 );
                 assert!(
                     panel.bottom() <= layout.log.y + layout.log_lines() * LINE,
@@ -1451,8 +1459,9 @@ mod tests {
                     );
                 }
                 // The covered rows are the whole of it: the first starts at or before the
-                // panel, the last ends at or after it.
-                assert!(layout.log_row(first).y <= panel.y);
+                // panel (the panel's top pixel is the header's frame line, not a log row),
+                // the last ends at or after it.
+                assert!(layout.log_row(first).y <= panel.y + 1);
                 assert!(layout.log_row(last - 1).bottom() >= panel.bottom());
             }
         }
