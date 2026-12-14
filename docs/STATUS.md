@@ -2,13 +2,21 @@
 
 # STATUS — read this first
 
-**Last updated:** 2026-12-14 (NVS identity persistence, #22). **The identity is no longer
-compiled in**: Noise static key, Ed25519 seed and nickname live in two sectors of the `nvs`
-partition via `cyd_board::store`'s host-tested append-only log over esp-storage 0.11; first
-boot generates them from the TRNG and persists them (permanent #23 fix — dev seeds only with
-`ALLOW_DEV_IDENTITY=1` and an empty store, and gated). Nickname edits persist on the status
-tick. Host tests + fmt + clippy `-D warnings` + `cargo +esp build --release --locked` green;
-**on-hardware reboot check still owed** (owner's desk). Group store still at 0xE000 (#24).
+**Last updated:** 2026-12-14 (NVS identity persistence, #22 — hardware-verified). **The
+identity is no longer compiled in**: Noise static key, Ed25519 seed and nickname live in two
+sectors of the `nvs` partition (0xC000–0xDFFF) via `cyd_board::store`'s host-tested
+append-only log over esp-storage 0.11; first boot generates them from the TRNG and persists
+them (permanent #23 fix — dev seeds only with `ALLOW_DEV_IDENTITY=1` and an empty store, and
+gated). Nickname edits persist on the status tick. **Proven on hardware 2026-12-14:** c1
+flashed twice + rebooted → `nvs: identity loaded from flash at 0xc000` and the same peer ID
+(`ed13dfd8ce30ca6c`) every boot; c2 → `cb521c9d98e1dd6c`; c1↔c2 announce + Noise XX
+`established=yes sessions=1` both ways with the persisted identities; both paint
+(`ui: panel init Cyd2Usb`, `BITCHAT_UI=1`). esp-storage note: without its `bytewise-read`
+feature, `read_nor`/`write_nor` refuse unaligned offsets/lengths, so the adapter works word
+by word (read-modify-write, `current & new`); the log's sector erases are already aligned.
+Layout note: nvs sectors 0x9000–0xC000 hold vendor WiFi data, 0xE000 is the group store — the
+log treats 0xC000 as a dirty sector and appends/compacts on the 0xD000 side. Still owed:
+favourites/history record keys, group store onto this log (#24).
 
 **Last updated:** 2026-12-14 (group-state verification). **Creator-signed group invites/key
 updates (inner `0x06`/`0x07`) are now verified before the key table is touched — issues #17/#18

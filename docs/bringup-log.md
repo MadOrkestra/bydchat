@@ -1400,6 +1400,29 @@ All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6
   `pm: … text="hello-from-c1"` → c2 delivered receipt → c1 `pm: delivered receipt …`, and c2's
   screen repainted immediately (`ui: repaint 109 ms` after the `pm:` line).
 
+## 6zf. NVS identity store on hardware (2026-12-14, #22)
+
+`p5` built with `BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1` flashed to both CYD2USB boards
+(`espflash flash --chip esp32 --port /dev/ttyUSB0|1 …/release/p5`):
+
+- First boot on each board: the store at 0xC000–0xDFFF was empty, so the dev-seed branch ran
+  (flag set) and **persisted** the generation-3/4 dev identity — verified by dumping the
+  region: records at 0xD000 (c1) / 0xC000 (c2), key 1 payload starting with the ASCII
+  `p5/cyd-noise-static-dev-seed…` constant, all CRC-valid, nickname records `c1`/`c2`.
+- Reflash + reboot (c1 flashed twice): every boot logs `nvs: identity loaded from flash at
+  0xc000` + `nickname loaded from flash`, and the peer ID is **stable across reflashes**
+  (c1 `ed13dfd8ce30ca6c`, c2 `cb521c9d98e1dd6c`) — NVS survives the app reflash, which is the
+  point. c1↔c2 then announce and complete XX (`established=yes sessions=1` both ways).
+- Both paint with `BITCHAT_UI=1` (`ui: panel init Cyd2Usb`, repaint 109 ms).
+- esp-storage 0.11 gotcha found the hard way: without its `bytewise-read` feature,
+  `read_nor`/`write_nor` return `NotAligned` for unaligned offsets/lengths — the first build's
+  mount failed (`nvs: identity store mount failed (Flash)`) and fell back to a non-persisted
+  TRNG identity. Fixed by a word-wise read-modify-write adapter (`RawFlash` in p5.rs;
+  `current & new` per word, NOR clears bits only). Sector erases were already aligned.
+- nvs partition map on c1 (read 2026-12-14): 0x9000–0xBFFF vendor WiFi NVS data, 0xC000 vendor
+  tail (310 non-FF bytes), 0xD000 identity log (99 B), 0xE000 group store (magic only).
+  The log treats 0xC000 as dirty and appends on the 0xD000 side; phy_init (0xF000) untouched.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

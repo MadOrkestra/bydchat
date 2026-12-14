@@ -1098,22 +1098,61 @@ const IDENTITY_STORE_OFFSET: u32 = 0xC000;
 /// Two 4 KiB sectors — what `cyd_board::store::Store` wants (`SECTORS = 2`).
 const IDENTITY_STORE_LEN: u32 = 2 * cyd_board::store::SECTOR_LEN as u32;
 
+/// A word-aligned 4-byte buffer, so `read_nor`/`write_nor` take their direct path
+/// (esp-storage 0.11 without `bytewise-read` refuses unaligned offsets *and* lengths).
+#[repr(align(4))]
+struct Word([u8; 4]);
+
 /// `cyd_board::store::Flash` over the whole internal flash at absolute offsets, via
-/// esp-storage 0.11. Bounds are the device's business; the *region* bounds live in
-/// [`cyd_board::store::Region`] (host-tested), so this adapter stays trivial.
+/// esp-storage 0.11. The store reads and writes *records* at arbitrary offsets, so this
+/// adapter works word by word: reads pull the containing aligned words, writes do a
+/// read-modify-write per word (`current & new` — NOR programming can only clear bits).
+/// Erase is sector-granular already, which is what the store asks for. Bounds of the
+/// *region* live in [`cyd_board::store::Region`] (host-tested), not here.
 struct RawFlash(esp_storage::FlashStorage<'static>);
 
 impl cyd_board::store::Flash for RawFlash {
     fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), cyd_board::store::Error> {
-        self.0
-            .read_nor(offset as u32, buf)
-            .map_err(|_| cyd_board::store::Error::Flash)
+        let mut at = offset;
+        let mut done = 0;
+        while done < buf.len() {
+            let word_off = (at & !3) as u32;
+            let mut word = Word([0u8; 4]);
+            self.0
+                .read_nor(word_off, &mut word.0)
+                .map_err(|_| cyd_board::store::Error::Flash)?;
+            let skip = at & 3;
+            let take = core::cmp::min(4 - skip, buf.len() - done);
+            buf[done..done + take].copy_from_slice(&word.0[skip..skip + take]);
+            at += take;
+            done += take;
+        }
+        Ok(())
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), cyd_board::store::Error> {
-        self.0
-            .write_nor(offset as u32, data)
-            .map_err(|_| cyd_board::store::Error::Flash)
+        let mut at = offset;
+        let mut done = 0;
+        while done < data.len() {
+            let word_off = (at & !3) as u32;
+            let mut word = Word([0xFF; 4]);
+            self.0
+                .read_nor(word_off, &mut word.0)
+                .map_err(|_| cyd_board::store::Error::Flash)?;
+            let skip = at & 3;
+            let take = core::cmp::min(4 - skip, data.len() - done);
+            for i in 0..take {
+                // NOR rule: programming clears bits only, so the byte that lands is
+                // `current & new`.
+                word.0[skip + i] &= data[done + i];
+            }
+            self.0
+                .write_nor(word_off, &word.0)
+                .map_err(|_| cyd_board::store::Error::Flash)?;
+            at += take;
+            done += take;
+        }
+        Ok(())
     }
 
     fn erase(&mut self, offset: usize, len: usize) -> Result<(), cyd_board::store::Error> {
