@@ -247,9 +247,12 @@ const FRAME_BUF: usize = OUT_BUF;
 /// buffer and rebuilds the frame), so it has to hold the *expanded* payload, not the compressed
 /// one: a stock peer compresses its fragments (`docs/bringup-log.md` §6f) at a 469-byte chunk,
 /// which expands to 13 + 469 = 482 of fragment payload — and a whole compressed frame can expand
-/// to `MAX_FRAME`. 1088 is that ceiling plus a header, and an expansion beyond it is refused as
-/// `Event::Unusable` rather than truncated.
-const OUT_BUF: usize = 1088;
+/// to `MAX_FRAME`. The absolute worst case is a v2 frame with recipient, a 7-hop route, a
+/// signature and a full 512-byte payload: 16 + 8 + 8 + 65 + 64 + 512 = 673 bytes, measured by
+/// `bitchat-proto/tests/maxframe.rs`. 680 is that ceiling plus a little slack, and an expansion
+/// beyond it is refused as `Event::Unusable` rather than truncated. (It was 1088 before
+/// 2026-12-14; the tighter bound saves ~400 B of task stack per link, see issue #37.)
+const OUT_BUF: usize = 680;
 
 /// Our signed announce is put together here before it is sent: a v1 header (22 bytes) +
 /// announce TLVs (~83) + a 64-byte Ed25519 signature ≈ 169 bytes, which is exactly what the
@@ -1350,8 +1353,8 @@ static RELAY: NonReentrantMutex<RelaySlot> = NonReentrantMutex::new(RelaySlot::n
 
 /// Park `bytes` for `for_link`, replacing anything already there.
 ///
-/// One 1088-byte buffer, keyed by destination link rather than by destination role. Two peripheral
-/// slots make a *table* of those buffers sound tidier, but it would put 3.3 KB of `.bss` on a
+/// One [`OUT_BUF`]-sized buffer, keyed by destination link rather than by destination role. Two peripheral
+/// slots make a *table* of those buffers sound tidier, but it would put ~2 KB of `.bss` on a
 /// board where `.bss` and the 46,624-byte main stack share one DRAM region, for a path that has
 /// never carried a frame in anger — so the slot stays single and says out loud when it has to
 /// choose. The destination link drains it on its next [`POLL_PERIOD`] tick (200 ms), which is
@@ -4747,12 +4750,12 @@ async fn accept_peripheral<'d>(
 /// share is keyed by `link` — the linked-peer table, the session peer, the relay destination and the
 /// MTU in [`Stats`].
 ///
-/// Stack, because it is the scarce resource on this board: about 2.5 KB per link, being `FRAME_BUF`
-/// (1088) plus `OUT_BUF` (1088) plus `ANNOUNCE_BUF` (320), and a future here is storage on the
+/// Stack, because it is the scarce resource on this board: about 1.7 KB per link, being `FRAME_BUF`
+/// (680) plus `OUT_BUF` (680) plus `ANNOUNCE_BUF` (320), and a future here is storage on the
 /// executor's stack,
 /// which `esp-rtos` puts on the 46,624-byte `.stack` (see [`HEAP_BYTES`]). Two peripheral links plus
-/// the central one is therefore about 7.5 KB of that region, where one peripheral link plus the
-/// central one was about 5 KB. That added 2.5 KB is the price of the second slot and is why these
+/// the central one is therefore about 5 KB of that region, where one peripheral link plus the
+/// central one was about 3.3 KB. That added 1.7 KB is the price of the second slot and is why these
 /// buffers were not made larger. If the guard ever trips (the panic line reads `write to the stack
 /// guard value on ProCpu`), the next lever is a `Box` for `frame`/`out` — the heap holds ~15 KB free
 /// and `STASH`/`OUTBOUND` already live there — and not a larger `HEAP_BYTES`, which would take the

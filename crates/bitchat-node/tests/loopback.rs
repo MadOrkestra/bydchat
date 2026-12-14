@@ -1506,6 +1506,39 @@ fn a_group_message_round_trips_between_two_nodes() {
     ));
 }
 
+/// The TTL decrement for a group fanout is written in place into the receive buffer
+/// (header byte 2), so a transport that relays the same buffer sends the decremented
+/// TTL without re-encoding — and the payload is borrowed, not copied, to get there.
+#[test]
+fn a_group_relay_decrements_the_ttl_byte_in_the_receive_buffer() {
+    let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
+    let mut bob = Node::new(Identity::new([2u8; 32], &[2u8 ^ 0x5A; 32], "bob"));
+    let group = bitchat_node::Group::unnamed([0xAB; 16], [0xCD; 32], 0);
+    assert!(alice.join_group(group));
+    assert!(bob.join_group(group));
+
+    let mut out = [0u8; 2048];
+    let n = alice
+        .send_group(
+            &group.id,
+            b"relay me",
+            7,
+            1_766_000_000_000,
+            &[9u8; 12],
+            &mut out,
+        )
+        .unwrap();
+    let mut buf = [0u8; 576];
+    buf[..n].copy_from_slice(&out[..n]);
+    assert_eq!(buf[2], 7);
+    let event = bob.on_frame(&mut buf, n, 0, [0xB4; 32], &mut out);
+    assert!(
+        matches!(event, Event::Group { relay: Some(6), .. }),
+        "group messages fan out at TTL-1: {event:?}"
+    );
+    assert_eq!(buf[2], 6, "the decremented TTL is in the buffer itself");
+}
+
 /// A directed `0x11` addressed to a *third* peer is relayed, not consumed — multi-hop DMs
 /// depend on it. A second copy of the same envelope is a dedup duplicate, not a second relay.
 #[test]

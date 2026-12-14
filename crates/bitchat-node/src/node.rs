@@ -645,22 +645,25 @@ impl Node {
                 };
             }
         };
-        // The payload is copied out so the TTL decrement below can mutate `buf`.
-        let payload_start = received - payload_len;
-        let mut payload = [0u8; 1280];
-        if payload_len > payload.len() || payload_len > received {
+        // Fanout like a public message: decrement the TTL in place (byte 2 of the header) and
+        // relay unless it has reached 1. This happens *before* the payload is borrowed so the
+        // borrow checker is happy and so the payload is never copied out of `buf` — the header
+        // (byte 2 included) never overlaps the payload, which `frame::decode` guarantees starts
+        // after it.
+        if payload_len > received {
             return Event::Unusable;
         }
-        payload[..payload_len].copy_from_slice(&buf[payload_start..received]);
-        let payload = &payload[..payload_len];
-        // Fanout like a public message: decrement the TTL in place (byte 2 of the header) and
-        // relay unless it has reached 1.
+        let payload_start = received - payload_len;
         let relay = if ttl > 1 {
             buf[2] = ttl - 1;
             Some(ttl - 1)
         } else {
             None
         };
+        if payload_start < 3 {
+            return Event::Unusable;
+        }
+        let payload = &buf[payload_start..received];
         let envelope = match group::decode_envelope(payload) {
             Ok(e) => e,
             Err(_) => {
