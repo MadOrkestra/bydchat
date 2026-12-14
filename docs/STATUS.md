@@ -2,8 +2,15 @@
 
 # STATUS — read this first
 
-**Last updated:** 2026-12-14 (night session). **Displays, board-to-board link and DMs all work
-on the bench.** The white screens were a build-flag mistake, now structural: the panel init is
+**Last updated:** 2026-12-14 (night session, late). **The boot halt is fixed.** The group-flash
+persistence had put `group_store_load()` inside `node_init()` (12 KiB `Node` temporary in that
+frame) on top of esp-storage 0.11's always-on-stack 4 KiB sector buffer — both boards died at
+the stack guard right after `boot: esp-hal init ok`. The load now runs from `main` after
+`node_init` returns, and the sector buffer is a word-aligned static read/written via
+`read_nor`/`write_nor`, which take the direct path with no stack buffer (`bringup-log.md` §6ze).
+Build, clippy `-D warnings`, fmt and all host suites verified in the sandbox 2026-12-14; the
+next flash should boot both boards past the `node:` line. **Displays, board-to-board link and
+DMs all work on the bench.** The white screens were a build-flag mistake, now structural: the panel init is
 in the per-MAC `BOARDS` table (`Panel::Cyd2Usb` for green and black, `Ili9341` for yellow), so
 one binary cannot be built with the wrong panel any more — measured on the glass with
 `ui_demo`, both CYD2USB boards paint with the `Cyd2Usb` start-up and stay white under the

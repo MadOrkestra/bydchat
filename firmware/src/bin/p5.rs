@@ -927,10 +927,16 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// The one sector buffer, in DRAM rather than on a stack: `group_store_load` runs inside
-/// `node_init` on the main task, and a 4 KiB stack array there wrote past the stack guard and
-/// halted both boards (2026-12-14).
-static GROUP_SECTOR: NonReentrantMutex<[u8; 4096]> = NonReentrantMutex::new([0xFF; 4096]);
+/// The one sector buffer, in DRAM rather than on a stack: `group_store_load`/`_save` run on task
+/// stacks that are already tight, and a 4 KiB stack array there wrote past the stack guard and
+/// halted both boards (2026-12-14). Word-aligned on purpose — esp-storage's `read_nor`/`write_nor`
+/// fall back to a 4 KiB *stack* buffer when the destination is not word-aligned, which is the
+/// same overflow by another door.
+#[repr(align(4))]
+struct AlignedSector([u8; 4096]);
+
+static GROUP_SECTOR: NonReentrantMutex<AlignedSector> =
+    NonReentrantMutex::new(AlignedSector([0xFF; 4096]));
 
 /// Read the stored groups into the node and the name table. Called once at boot; a missing or
 /// corrupt sector just means "no groups yet", which is what a fresh board has anyway.
@@ -941,7 +947,8 @@ fn group_store_load() {
     let mut flash =
         esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
     GROUP_SECTOR.with(|sector| {
-        if flash.read(GROUP_STORE_OFFSET, sector).is_err() {
+        let sector: &mut [u8; 4096] = &mut sector.0;
+        if flash.read_nor(GROUP_STORE_OFFSET, sector).is_err() {
             p5!("group store: read failed — groups start empty");
             return;
         }
@@ -997,6 +1004,7 @@ fn group_store_save() {
     })
     .unwrap_or_default();
     GROUP_SECTOR.with(|image| {
+        let image: &mut [u8; 4096] = &mut image.0;
         image.fill(0xFF);
         image[..8].copy_from_slice(GROUP_STORE_MAGIC);
         let count = core::cmp::min(groups.len(), GROUP_STORE_MAX);
@@ -1020,7 +1028,7 @@ fn group_store_save() {
             .erase(GROUP_STORE_OFFSET, GROUP_STORE_OFFSET + 4096)
             .is_ok()
         {
-            if flash.write(GROUP_STORE_OFFSET, image).is_ok() {
+            if flash.write_nor(GROUP_STORE_OFFSET, image).is_ok() {
                 p5!("group store: wrote {} group(s) to flash", count);
             } else {
                 p5!("group store: write failed — the table lives until the next reboot");
@@ -1388,9 +1396,11 @@ fn node_init() {
     let signing_seed = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
     let identity = Identity::new(noise_static, &signing_seed, nickname());
     NODE.with(|slot| *slot = Some(Node::new(identity)));
-    // Groups the phone invited us to last run, so a reflash does not cost the group its name or
-    // key (bench, 2026-12-14: after every flash the dropdown went back to #341C).
-    group_store_load();
+    // NOTE: the flash load is deliberately NOT here. `Node::new` returns the whole node by value,
+    // so this frame holds a 12 KiB temporary for the duration of the call; running the flash read
+    // inside `node_init` put its own call chain on top of that temporary and wrote past the main
+    // stack guard, halting both boards right after `boot: esp-hal init ok` (2026-12-14). Called
+    // from `main` instead, after this frame has been popped.
 }
 
 /// Run `f` against the node, or `None` if it was never initialised (only possible if `main`
@@ -3235,6 +3245,10 @@ async fn main(_spawner: Spawner) {
     //    the stack bottom, i.e. one node-sized temporary). Nothing in it touches the radio,
     //    the heap or the scheduler, so the order is free.
     node_init();
+    // Groups the phone invited us to last run, so a reflash does not cost the group its name or
+    // key (bench, 2026-12-14: after every flash the dropdown went back to #341C). Here, not inside
+    // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
+    group_store_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
         core::mem::size_of::<Node>()

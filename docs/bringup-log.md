@@ -1309,6 +1309,17 @@ stays unreadable until the invite is decoded.
 All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6:85:75:9c`
 (/dev/ttyUSB1, c2), phone `e0:ab:b1:95:b8:fc:21:9b`, logs `/tmp/p5gD.log` + `/tmp/p5bD.log`.
 
+* **Both boards halted right after `boot: esp-hal init ok` (2026-12-14, night).** Root cause was
+  the new group persistence: `group_store_load()` ran *inside* `node_init()`, whose frame still
+  holds the 12 KiB `Node` temporary (`Node::new` returns by value), and esp-storage 0.11's
+  `FlashStorage::read`/`write` always allocate a 4 KiB `FlashSectorBuffer` **on the stack** —
+  the two together wrote past the main stack guard. Fix in `p5.rs`: the sector buffer is a
+  `#[repr(align(4))]` static so `read_nor`/`write_nor` read and write it directly (no stack
+  buffer — the alignment requirement is why the wrapper exists), and `group_store_load()` is
+  called from `main` *after* `node_init()` has returned and its frame is popped. Verified in the
+  sandbox 2026-12-14: `cargo +esp build --release --locked`, clippy `-D warnings`, fmt and all
+  host suites green; on hardware the owner should see the boot continue past the `node:` line.
+
 * **White screens were the panel build flag, not the panel.** `BITCHAT_PANEL` was a compile-time
   choice and the daily builds forgot it, so both boards ran the generic ILI9341 start-up on ST7789
   panels: backlight on, no image, while the firmware happily logged `ui: repaint 108 ms` and
