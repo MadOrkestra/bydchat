@@ -1094,6 +1094,35 @@ fn a_frame_that_expands_past_the_buffers_is_unusable() {
     assert_eq!(phone.inflated_count(), 0);
 }
 
+/// The inflate path retains nothing per frame (issue #15): the node is `no_std` and
+/// allocator-free by construction, so the only state a repeated compressed frame can touch is
+/// the dedup ring — the first copy is delivered, every later copy is `Duplicate`, and the
+/// `inflated` counter simply counts expansions. On the board the heap creep observed alongside
+/// `inflated` was traced to the BLE stack's transient buffers, not to this path (see
+/// `docs/STATUS.md`).
+#[test]
+fn repeated_compressed_frames_are_inflated_but_delivered_once() {
+    let mut phone = node(0x34, "phone");
+    let mut out = [0u8; 576];
+    let (first, text) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut out);
+    assert!(matches!(first, Event::Public { .. }), "{first:?}");
+    assert_eq!(&text[..], b"compressed hello");
+    for _ in 0..2 {
+        let (event, _) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut out);
+        assert!(
+            matches!(
+                event,
+                Event::Ignored {
+                    reason: Ignored::Duplicate,
+                    ..
+                }
+            ),
+            "a repeated compressed frame is a duplicate, got {event:?}"
+        );
+    }
+    assert_eq!(phone.inflated_count(), 3, "every copy was expanded");
+}
+
 /// A peer that begins XX a second time while we still hold the first half-open state must be
 /// answered again, not dropped. This is the failure the sixth `p5` flash showed: the stock app
 /// gave up on a handshake and started a new one, our responder slot was still occupied, so the

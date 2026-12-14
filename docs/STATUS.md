@@ -95,8 +95,21 @@ unread dot was a visible flash (`UI_FULL` vs `UI_GEN`, log line `ui: mark-only r
 
 Open: the phone's own link to a board still drops within ~30 s when both boards are in the room
 (the app reports the board "reachable on mesh" but unverified until an XX with it completes);
-`inflated` frames grow the heap a little per frame on the board that relays them (unexplained);
 long messages elide instead of wrapping; unread counts are marks, not numbers.
+
+**The per-`inflated`-frame heap growth is root-caused (2026-12-14, #15):** not a leak in our
+code. `bitchat-node`/`bitchat-mesh`/`bitchat-proto` are `#![no_std]` and allocator-free, so
+`Node::inflate_frame` physically cannot allocate; the p5 rx → relay → send path uses only task
+stack arrays and single static slots (`RELAY`, `STASH`, `OUTBOUND`), and trouble-host 0.8 takes
+its packets from a static pool. The log data agrees: `heap_used` steps up 32–380 B per burst and
+*decreases* again sometimes (`logs/fix-c1-20261214T024107Z.log`: 17,440 → 17,060 at t=140 s), i.e.
+high-water creep of transient allocations, not monotonic growth — +224 B over 133 rx frames on
+c1, +96 B on c2, flat 14,784 B in the idle `hw-*` runs. The transient allocator is the classic
+ESP32 BT binary blob inside esp-radio 1.0.0-rc.0, which mallocs HCI buffers from the same DRAM
+heap; it is outside this repo. Peak observed 17,440 of 32,768 B — ~15 KiB headroom — so the
+practical risk is low; watch `heap_used` in the status line and revisit if esp-radio ships a
+fixed RC. Host guard: `repeated_compressed_frames_are_inflated_but_delivered_once` pins that
+the inflate path retains nothing per frame.
 
 **Last updated:** 2026-12-14 (late session). **The P7 UI is rebuilt and in the live client.**
 `crates/cyd-ui` now owns the whole screen — layout table, hit-testing, drawing — on
