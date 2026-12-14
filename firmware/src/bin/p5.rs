@@ -2509,22 +2509,31 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // serves. The phone reconnects under a fresh resolvable-random address, so the
             // address-keyed `linked` table cannot see that; the second link then holds one of the
             // controller's two links for nothing (bench, 2026-12-14 — see [`PEER_ADDR`]).
+            //
+            // Only *authenticated* evidence may condemn a link: the announce's sender must be the
+            // peer of the session on *this* link. An announce can also arrive relayed — c1's
+            // announce riding the phone's link names c1, not the phone — and hanging up that link
+            // on the strength of it killed the phone's XX mid-handshake, which is why c2 showed
+            // "reachable on mesh" but never verified (bench, 2026-12-14, logs/inv-c2-*).
             let index = link.index();
-            if let Some(addr) = stats(|s| s.slot_addr[index]) {
-                remember_peer_addr(peer, addr);
-            }
-            let duplicate = SESSION_PEERS.with(|served| {
-                served
-                    .iter()
-                    .enumerate()
-                    .any(|(slot, served)| slot != index && *served == Some(peer))
-            });
-            if duplicate {
-                mark_duplicate_link(link);
-                p5!(
-                    "peer: {:02x?} is already served on another link — hanging this duplicate link up (its frames stop here)",
-                    peer
-                );
+            let mut duplicate = false;
+            if SESSION_PEERS.with(|slots| slots[index]) == Some(peer) {
+                if let Some(addr) = stats(|s| s.slot_addr[index]) {
+                    remember_peer_addr(peer, addr);
+                }
+                duplicate = SESSION_PEERS.with(|served| {
+                    served
+                        .iter()
+                        .enumerate()
+                        .any(|(slot, served)| slot != index && *served == Some(peer))
+                });
+                if duplicate {
+                    mark_duplicate_link(link);
+                    p5!(
+                        "peer: {:02x?} is already served on another link — hanging this duplicate link up (its frames stop here)",
+                        peer
+                    );
+                }
             }
             // Start an XX with a peer we have just met, and only then: a session is what a
             // private message needs, the handshake is symmetric by design (research/03 §7
@@ -4272,12 +4281,10 @@ fn ui_send() -> bool {
     COMPOSE.with(|c| c.1 = 0);
     let target = SELECTED.with(|s| *s);
 
-    // Local echo first: the log then reads as both halves of a conversation. This is what we
-    // *typed*, drawn on our own screen; what leaves the board is unchanged below — a digest
-    // for anything public.
-    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
-    ui_push(target, ours, text.as_bytes());
-
+    // No local echo here: every send path below (console_dm_to/console_pub/console_gdm) already
+    // echoes through console_echo -> ui_push, exactly like a console `dm` does. Pushing here as
+    // well showed a UI-sent message twice on the sender's own screen (bench, 2026-12-14: "OP"
+    // drawn twice on c2).
     match target {
         Target::Public => {
             p5!("ui: posting digest of: {}", text);
