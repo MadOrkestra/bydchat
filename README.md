@@ -57,7 +57,9 @@ string says nothing about the device, so confirm the MAC with `espflash board-in
 
 The pin map is measured, not copied. [`docs/bringup-log.md`](docs/bringup-log.md) §4b is the
 only authority; `crates/cyd-board/src/pins.rs` repeats it as constants so the code and the log
-cannot drift apart silently:
+cannot drift apart silently. For the display driver, the per-board panel variants and **every
+build flag** (`BITCHAT_UI`, `BITCHAT_PANEL`, `BITCHAT_CAL`, `ALLOW_DEV_IDENTITY`, …) see
+[`docs/display-and-pins.md`](docs/display-and-pins.md):
 
 - **LCD** on SPI: SCLK 14 / MOSI 13 / CS 15 / DC 2, no reset line (software reset is enough).
   Backlight **21**, active high — the one pin still *inferred*: the sweep showed the panel is
@@ -193,6 +195,7 @@ docs/research/            01 hardware · 02 rust · 03 protocol · 04 repo analy
                           05 plan · 06 dev env · 07 sources · 08 classic-ESP32 retarget
 docs/STATUS.md            the handoff: state, open decisions, next actions
 docs/bringup-log.md       the board: identity, confirmed pin map, measurements
+docs/display-and-pins.md  display driver, board variants, pin map + all build flags
 firmware/                 binary crate: P0 skeleton + one binary per phase
   src/main.rs             P0: banner, 500 ms tick, GPIO4 heartbeat
   src/bin/probe.rs        P0.5: the one-shot pin-map probe
