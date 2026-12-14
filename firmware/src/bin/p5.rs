@@ -915,6 +915,11 @@ const GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
 /// One stored group: id(16) + key(32) + epoch(4) + name length(1) + name(24).
 const GROUP_RECORD: usize = 16 + 32 + 4 + 1 + bitchat_node::group::MAX_GROUP_NAME;
 const GROUP_STORE_MAX: usize = 4;
+/// Bytes actually used in the sector: magic(8) + count(1) + crc(4) + records, rounded up to a
+/// multiple of 4 so `read_nor`/`write_nor` stay on their word-aligned direct path. The full 4 KiB
+/// sector is only erased, never buffered — a 4 KiB `.bss` buffer cost the main stack its last
+/// 4 KiB and the boot died in `Node::new` (2026-12-14).
+const GROUP_STORE_USED: usize = (13 + GROUP_STORE_MAX * GROUP_RECORD + 3) & !3;
 
 /// FNV-1a, 32-bit: enough to notice a torn write, not a security boundary (the sector is not
 /// secret — the group key inside it is, and it is exactly as protected as it was in RAM).
@@ -927,16 +932,17 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// The one sector buffer, in DRAM rather than on a stack: `group_store_load`/`_save` run on task
-/// stacks that are already tight, and a 4 KiB stack array there wrote past the stack guard and
+/// The one store buffer, sized to the used prefix of the sector (not the whole 4 KiB — see
+/// [`GROUP_STORE_USED`]) and in DRAM rather than on a stack: `group_store_load`/`_save` run on
+/// task stacks that are already tight, and a stack array there wrote past the stack guard and
 /// halted both boards (2026-12-14). Word-aligned on purpose — esp-storage's `read_nor`/`write_nor`
 /// fall back to a 4 KiB *stack* buffer when the destination is not word-aligned, which is the
 /// same overflow by another door.
 #[repr(align(4))]
-struct AlignedSector([u8; 4096]);
+struct AlignedSector([u8; GROUP_STORE_USED]);
 
 static GROUP_SECTOR: NonReentrantMutex<AlignedSector> =
-    NonReentrantMutex::new(AlignedSector([0xFF; 4096]));
+    NonReentrantMutex::new(AlignedSector([0xFF; GROUP_STORE_USED]));
 
 /// Read the stored groups into the node and the name table. Called once at boot; a missing or
 /// corrupt sector just means "no groups yet", which is what a fresh board has anyway.
@@ -947,7 +953,7 @@ fn group_store_load() {
     let mut flash =
         esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
     GROUP_SECTOR.with(|sector| {
-        let sector: &mut [u8; 4096] = &mut sector.0;
+        let sector: &mut [u8; GROUP_STORE_USED] = &mut sector.0;
         if flash.read_nor(GROUP_STORE_OFFSET, sector).is_err() {
             p5!("group store: read failed — groups start empty");
             return;
@@ -1004,7 +1010,7 @@ fn group_store_save() {
     })
     .unwrap_or_default();
     GROUP_SECTOR.with(|image| {
-        let image: &mut [u8; 4096] = &mut image.0;
+        let image: &mut [u8; GROUP_STORE_USED] = &mut image.0;
         image.fill(0xFF);
         image[..8].copy_from_slice(GROUP_STORE_MAGIC);
         let count = core::cmp::min(groups.len(), GROUP_STORE_MAX);

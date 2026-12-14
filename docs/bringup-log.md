@@ -1319,6 +1319,19 @@ All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6
   called from `main` *after* `node_init()` has returned and its frame is popped. Verified in the
   sandbox 2026-12-14: `cargo +esp build --release --locked`, clippy `-D warnings`, fmt and all
   host suites green; on hardware the owner should see the boot continue past the `node:` line.
+* **The first fix was not enough — the sector buffer itself was the stack cost (2026-12-14,
+  night).** After moving the load out of `node_init`, both boards *still* died at the stack guard,
+  this time inside `curve25519_dalek` during `Node::new` (panic PC resolved with addr2line): the
+  4 KiB `GROUP_SECTOR` static had shrunk the main stack from 34,464 to 30,688 bytes
+  (`_stack_start_cpu0`/`_stack_end_cpu0` from the ELF symbols), and `Node::new`'s by-value
+  temporary no longer fit. Fix: the buffer is now `GROUP_STORE_USED` = 324 bytes
+  (magic+count+crc+4 records, rounded to a word); only the *erase* still covers the full sector —
+  stack back to 34,464 bytes. Verified on hardware 2026-12-14: both boards flash, boot past
+  `node:`, bring the radio up, link to each other (`sessions=1` each way) and table the phone's
+  announce; built with `BITCHAT_UI=1` both log `ui: panel init Cyd2Usb` + `ui: repaint 168 ms`
+  (logs `logs/p5ui-c1-…`, `logs/p5ui-c2-…`). Build note: `p5` only drives the display when compiled
+  with `BITCHAT_UI=1` — without it the boot log is healthy and the glass stays dark; that is a
+  build flag, not a fault.
 
 * **White screens were the panel build flag, not the panel.** `BITCHAT_PANEL` was a compile-time
   choice and the daily builds forgot it, so both boards ran the generic ILI9341 start-up on ST7789
