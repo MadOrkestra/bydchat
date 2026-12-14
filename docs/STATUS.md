@@ -10,8 +10,14 @@ tapped; SPACE/SEND on the bottom row. Full repaint 108–140 ms, keypress one ke
 line, caret 58–72 µs. Two bugs died on the way: `fill_contiguous` wrote pixels without
 opening a window (that is what "still scrambled" was), and the old bottom row was *computed*
 instead of tabulated. See `bringup-log.md` §6zd. Both bench boards run this build.
-Open in P7: no word-wrap (long messages elide), no unread counts in the dropdown detail,
-and a new message repaints the screen instead of shifting the log by one row.
+The design system is written down in [`design-ui.md`](design-ui.md). Follow-ups landed the same
+day: the dropdown now repaints only itself (open) or the log rows it covered (close) instead of
+the frame; groups are *discovered* from the cleartext ID in a `0x25` envelope, so a room we hold
+no key for is listed as `no key` rather than hidden (`Node::seen_group_ids`); and bench-only
+behaviour such as the automatic `ack:` reply moved behind `BITCHAT_DEV=1`.
+Open in P7: no word-wrap (long messages elide), no unread counts in the dropdown detail, a new
+message repaints the screen instead of shifting the log by one row, and a discovered group stays
+unreadable until the inner `0x06` invite is decoded.
 
 **Last updated:** 2026-12-14 (late session). **Display solved for all three boards**: the
 green (`ec:64:c9:90:f9:28`) and black (`c0:cd:d6:85:75:9c`) boards are the **CYD2USB**

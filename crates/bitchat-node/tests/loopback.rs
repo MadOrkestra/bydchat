@@ -1301,6 +1301,59 @@ fn an_encrypted_frame_rejected_with_no_session_decrypts_when_replayed_after_hand
     assert_eq!(&body, b"queued while offline");
 }
 
+/// A group we hold no key for is still a group we know exists: the id travels in the clear in
+/// a `0x25` envelope, so a board can list the room it can hear but not read. Joining it later
+/// lists it once, with the key.
+#[test]
+fn a_group_we_cannot_open_is_still_discovered() {
+    let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
+    let mut bob = Node::new(Identity::new([2u8; 32], &[2u8 ^ 0x5A; 32], "bob"));
+    let group = bitchat_node::Group {
+        id: [0x5C; 16],
+        key: [0x11; 32],
+        epoch: 0,
+    };
+    assert!(alice.join_group(group));
+    assert_eq!(
+        bob.seen_group_ids().count(),
+        0,
+        "bob starts knowing nothing"
+    );
+
+    let mut out = [0u8; 2048];
+    let mut buf = [0u8; 2048];
+    let n = alice
+        .send_group(
+            &group.id,
+            b"secret",
+            7,
+            1_766_000_000_000,
+            &[7u8; 12],
+            &mut out,
+        )
+        .unwrap();
+    let frame = &out[..n];
+
+    // Bob cannot open it — and that is exactly the point: he still learns the room exists.
+    let mut sink = [0u8; 2048];
+    let (event, _) = deliver(&mut bob, frame, 0xB4, &mut sink);
+    assert!(
+        matches!(event, Event::Ignored { .. }),
+        "an unkeyed group frame must be ignored, got {event:?}"
+    );
+    let seen: Vec<_> = bob.seen_group_ids().collect();
+    assert_eq!(seen.len(), 1, "the room was discovered");
+    assert_eq!(*seen[0].0, group.id);
+    assert!(!seen[0].1, "no key yet");
+
+    // Joining turns it into a readable room, listed once.
+    assert!(bob.join_group(group));
+    let seen: Vec<_> = bob.seen_group_ids().collect();
+    assert_eq!(seen.len(), 1, "not listed twice once the key is there");
+    assert_eq!(*seen[0].0, group.id);
+    assert!(seen[0].1, "readable now");
+}
+
 /// Two nodes that share a group key exchange a 0x25 message: A seals it, B opens it, verifies
 /// the inner signature, and is told to relay it onward (fanout) with the TTL decremented.
 #[test]

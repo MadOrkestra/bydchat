@@ -369,12 +369,27 @@ pub fn tap(layout: &Layout, x: i32, y: i32) -> Tap {
 /// switching rooms is one tap each way instead of a round trip through a list screen.
 pub fn dropdown_rect(items: usize) -> R {
     let h = items as i32 * DROPDOWN_ROW + 2 * DROPDOWN_PAD;
-    R::new(
-        DROPDOWN_MARGIN,
-        HEADER_H + 1,
-        PANEL_W - 2 * DROPDOWN_MARGIN,
-        h,
-    )
+    R::new(DROPDOWN_MARGIN, HEADER_H, PANEL_W - 2 * DROPDOWN_MARGIN, h)
+}
+
+/// How many dropdown rows fit above the input line in this layout. With the keyboard up the
+/// log band is short, so a caller that needs every row should drop the keyboard first — which
+/// is what tapping the header does.
+pub fn dropdown_capacity(layout: &Layout) -> usize {
+    // Against the rows, not the band: the band's last few pixels have no row of their own, and
+    // a panel hanging into them could not be restored by repainting rows.
+    let rows_px = layout.log_lines() * LINE;
+    (((rows_px - 2 * DROPDOWN_PAD) / DROPDOWN_ROW).max(1)) as usize
+}
+
+/// The log rows a dropdown of `items` covers. Restoring the screen after closing it means
+/// repainting exactly these rows — not the panel. The panel is anchored at the header's bottom
+/// edge for this reason: a one-pixel offset would drag the header into every restore.
+pub fn dropdown_covered_rows(items: usize, layout: &Layout) -> core::ops::Range<i32> {
+    let panel = dropdown_rect(items.min(dropdown_capacity(layout)));
+    let first = ((panel.y - layout.log.y) / LINE).max(0);
+    let last = ((panel.bottom() - layout.log.y + LINE - 1) / LINE).min(layout.log_lines());
+    first..last
 }
 
 /// One row of the dropdown.
@@ -647,19 +662,16 @@ impl Screen {
             return;
         }
         let panel = dropdown_rect(items.len());
-        // A one-pixel outline separates the panel from the conversation it covers.
-        EgRect::new(
-            Point::new(panel.x - 1, panel.y - 1),
-            Size::new(panel.w as u32 + 2, panel.h as u32 + 2),
-        )
-        .into_styled(PrimitiveStyle::with_fill(ACCENT))
-        .draw(d)
-        .ok();
-        Self::fill(d, panel, HEADER);
+        // The outline is drawn *inside* the panel's rect: anything outside it would have to be
+        // restored separately after closing, and one pixel is not worth a second repaint path.
+        Self::fill(d, panel, ACCENT);
+        Self::fill(d, panel.inset(1), HEADER);
         for (i, item) in items.iter().enumerate() {
             let row = dropdown_row(items.len(), i);
             if i as i32 == selected {
                 Self::fill(d, row.inset(1), ACCENT);
+            } else {
+                Self::fill(d, row, HEADER);
             }
             let baseline = row.y + 15;
             let detail_w = if item.detail.is_empty() {
@@ -1188,6 +1200,47 @@ mod tests {
                 }
             }
             assert_eq!(dropdown_hit(n, 120, panel.bottom() + 4), None);
+        }
+    }
+
+    /// The rows a dropdown covers are inside the log band and gapless, so closing it repaints
+    /// a row range and nothing else.
+    #[test]
+    fn dropdown_covers_whole_log_rows() {
+        for layout in [&CHAT, &TYPING] {
+            for n in 1..=dropdown_capacity(layout) {
+                let panel = dropdown_rect(n);
+                assert_eq!(
+                    panel.y,
+                    layout.header.bottom(),
+                    "anchored on the header edge"
+                );
+                assert!(
+                    panel.bottom() <= layout.log.y + layout.log_lines() * LINE,
+                    "{n} rows in this mode would hang below the last drawn row"
+                );
+                let rows = dropdown_covered_rows(n, layout);
+                let (first, last) = (rows.start, rows.end);
+                assert!(last > first);
+                assert!(first >= 0);
+                assert!(last <= layout.log_lines());
+                // Every covered row must overlap the panel, and the row before must not.
+                for r in first..last {
+                    let row = layout.log_row(r);
+                    assert!(row.bottom() > panel.y && row.y < panel.bottom());
+                }
+                if first > 0 {
+                    let before = layout.log_row(first - 1);
+                    assert!(
+                        before.bottom() <= panel.y,
+                        "restore would touch a clean row"
+                    );
+                }
+                // The covered rows are the whole of it: the first starts at or before the
+                // panel, the last ends at or after it.
+                assert!(layout.log_row(first).y <= panel.y);
+                assert!(layout.log_row(last - 1).bottom() >= panel.bottom());
+            }
         }
     }
 

@@ -550,6 +550,16 @@ fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
 
 /// P7: run the touch UI instead of (only) the serial console. Build-time, like the identity:
 /// `BITCHAT_UI=1 cargo +esp build --bin p5`.
+///
+/// Bench features live behind `BITCHAT_DEV=1` (`--dev`): the automatic `ack:` reply to a text
+/// DM exists so the send path is exercised over the air, and a shipped build must never answer
+/// on its own. Off unless the build asks for it.
+/// Bench-only behaviour, off in anything that ships: `BITCHAT_DEV=1 cargo +esp build --bin p5`.
+const DEV: bool = match option_env!("BITCHAT_DEV") {
+    Some(v) => matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on"),
+    None => false,
+};
+
 const UI_ENABLED: bool = match option_env!("BITCHAT_UI") {
     Some(v) => matches!(v.as_bytes(), b"1"),
     None => false,
@@ -1815,8 +1825,9 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 len,
                 ascii(&text[..n])
             );
-            // Answer a text DM with a text DM, so the send path is exercised over the air and
-            // the phone's chat shows a message from us (it cannot reply to what it never got).
+            // Answer a text DM with a text DM — a **bench** feature, behind `BITCHAT_DEV=1`.
+            // It exists so the send path is exercised over the air and the phone's chat shows a
+            // message from us; a shipped build stays silent and only acknowledges delivery.
             // The reply is its own PrivateMessagePacket: TLV 0x00 = message id (fresh, from the
             // boot counter), TLV 0x01 = content ("ack: <their text>", capped at 255 bytes).
             let prefix = b"ack: ";
@@ -1835,7 +1846,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // do this ping-pong "ack: ack: ack: …" forever (observed on the first two-slot
             // run, 2026-12-13), so a text that already carries our prefix gets the receipt
             // only.
-            if !text[..n].starts_with(prefix) {
+            if DEV && !text[..n].starts_with(prefix) {
                 match seal_text(&from, &content[..prefix.len() + echo_len], out) {
                     Ok(echo_len) => {
                         if queue_outbound(link, from, &out[..echo_len]) {
@@ -3333,7 +3344,7 @@ fn compose_text() -> alloc::string::String {
 /// Only called when a band moved: a mode change, a room switch, a new message, the dropdown
 /// opening or closing. Typing a key redraws that key and the input line instead.
 fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout, dropdown: bool) {
-    use cyd_ui::{Item, Screen};
+    use cyd_ui::Screen;
 
     let selected = SELECTED.with(|s| *s);
     let name = room_name(selected);
@@ -3341,19 +3352,7 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layou
     Screen::draw_header(display, layout, &name);
 
     // Messages of *this* conversation, newest at the bottom, tail that fits.
-    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
-    let lines: alloc::vec::Vec<(bool, alloc::string::String)> = UI_LOG.with(|log| {
-        let mut v = alloc::vec::Vec::new();
-        for slot in log.lines.iter().flatten() {
-            if slot.target == selected {
-                v.push((
-                    slot.peer == ours,
-                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
-                ));
-            }
-        }
-        v
-    });
+    let lines = conversation();
     let rows = layout.log_lines() as usize;
     let shown = lines.len().min(rows);
     let start = lines.len() - shown;
@@ -3366,17 +3365,64 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layou
     Screen::draw_keyboard(display, layout);
 
     if dropdown {
-        let list = rooms();
-        let items: alloc::vec::Vec<Item> = list
-            .iter()
-            .map(|(_, label, detail)| Item::new(label.as_str(), detail.as_str()))
-            .collect();
-        let open = list
-            .iter()
-            .position(|(t, _, _)| *t == selected)
-            .unwrap_or(0) as i32;
-        Screen::draw_dropdown(display, &items, open);
+        ui_draw_dropdown(display);
     }
+}
+
+/// Draw the conversation dropdown over whatever is on screen. Never paints the whole screen:
+/// the panel is opaque, so only its own rect has to be written.
+fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
+    use cyd_ui::{Item, Screen};
+    let selected = SELECTED.with(|s| *s);
+    let list = rooms();
+    let items: alloc::vec::Vec<Item> = list
+        .iter()
+        .map(|(_, label, detail)| Item::new(label.as_str(), detail.as_str()))
+        .collect();
+    let open = list
+        .iter()
+        .position(|(t, _, _)| *t == selected)
+        .unwrap_or(0) as i32;
+    Screen::draw_dropdown(display, &items, open);
+}
+
+/// Repaint the log rows the dropdown covered — the whole of closing it. Everything the panel
+/// did not touch is left alone, which is what makes open/close two small writes instead of a
+/// full screen.
+fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
+    use cyd_ui::Screen;
+    let rows = cyd_ui::dropdown_covered_rows(rooms().len(), layout);
+    let lines = conversation();
+    let visible = layout.log_lines() as usize;
+    let shown = lines.len().min(visible);
+    let start = lines.len() - shown;
+    for row in rows {
+        match start.checked_add(row as usize).and_then(|i| lines.get(i)) {
+            Some((mine, text)) => Screen::draw_log_line(display, layout, row, text, *mine),
+            None => Screen::clear_log_line(display, layout, row),
+        }
+    }
+}
+
+/// The selected conversation's messages, oldest first, with "was it us" beside each.
+///
+/// One builder for the three places that draw them (full paint, dropdown restore) so a
+/// partial repaint cannot disagree with the frame it lands in.
+fn conversation() -> alloc::vec::Vec<(bool, alloc::string::String)> {
+    let selected = SELECTED.with(|s| *s);
+    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+    UI_LOG.with(|log| {
+        let mut v = alloc::vec::Vec::new();
+        for slot in log.lines.iter().flatten() {
+            if slot.target == selected {
+                v.push((
+                    slot.peer == ours,
+                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
+                ));
+            }
+        }
+        v
+    })
 }
 
 /// Handle one tap. Returns true when a band moved and the whole screen must be repainted; a
@@ -3395,19 +3441,45 @@ fn ui_tap(
     // anything else closes it, and nothing leaks through to the keys underneath.
     if *dropdown {
         let list = rooms();
+        let before = SELECTED.with(|s| *s);
         if let Some(i) = dropdown_hit(list.len(), x, y) {
             let target = list[i].0;
             SELECTED.with(|s| *s = target);
             p5!("ui: conversation selected: {:?}", target);
         }
+        let changed = SELECTED.with(|s| *s) != before;
+        if changed {
+            // A different conversation: every band says something new, so repaint the frame.
+            *dropdown = false;
+            return true;
+        }
+        // Same conversation: erase the panel by repainting the rows it covered, and nothing
+        // else — the header, the input line and every row below were never written over.
+        // Returns false so the caller does *not* order a full repaint.
         *dropdown = false;
-        return true;
+        let rows = cyd_ui::dropdown_covered_rows(list.len(), layout);
+        let t = Instant::now();
+        ui_restore_dropdown(display, layout);
+        p5!(
+            "ui: dropdown closed, {} rows restored in {} ms",
+            rows.end - rows.start,
+            t.elapsed().as_millis()
+        );
+        return false;
     }
 
     match tap(layout, x, y) {
         Tap::Header => {
+            // Opening the keyboard's dropdown would cover the keys, so the list always opens
+            // with the keyboard down; the layout change is handled by the caller.
             *dropdown = true;
-            true
+            *typing = false;
+            let t = Instant::now();
+            ui_draw_dropdown(display);
+            p5!("ui: dropdown opened in {} ms", t.elapsed().as_millis());
+            // No frame repaint from this either: the panel is opaque, and dropping the
+            // keyboard is the caller's business (it compares `typing`).
+            false
         }
         Tap::Compose => {
             if *typing {

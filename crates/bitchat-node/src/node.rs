@@ -56,6 +56,13 @@ pub const DEFAULT_TTL: u8 = 7;
 pub const MAX_INNER: usize = 512;
 /// How many private groups (shared keys) a node holds.
 pub const MAX_GROUPS: usize = 4;
+/// Group IDs remembered from traffic we saw but could not open. The id travels in the clear in
+/// a `0x25` envelope, so a group we hold no key for is still a group we know exists — that is
+/// what makes it discoverable instead of invisible.
+/// Four, not more: `Node` is a stack temporary on the ESP32 and the budget test in
+/// `tests/loopback.rs` has only ~96 bytes of headroom (`docs/bringup-log.md` §6l — a 22.9 KB
+/// node once walked the stack 21 KB past the bottom and panicked before the radio was up).
+pub const MAX_SEEN_GROUPS: usize = 4;
 
 /// What [`Node::on_frame`] or one of the `send_*` methods did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,6 +159,9 @@ pub struct Node {
     sessions: [Option<Session>; MAX_SESSIONS],
     /// Private groups we hold the shared key for (frame 0x25).
     groups: [Option<group::Group>; MAX_GROUPS],
+    /// Group IDs seen on the wire, key or no key (`docs/research/03` §6: the id is cleartext).
+    seen_groups: [[u8; group::GROUP_ID_LEN]; MAX_SEEN_GROUPS],
+    seen_count: usize,
     outgoing: Option<Pending>,
     incoming: Option<Pending>,
     /// Compressed frames expanded since construction. Not mesh policy — the mesh never learns a
@@ -167,6 +177,8 @@ impl Node {
             mesh: mesh::Node::new(id),
             sessions: [const { None }; MAX_SESSIONS],
             groups: [const { None }; MAX_GROUPS],
+            seen_groups: [[0u8; group::GROUP_ID_LEN]; MAX_SEEN_GROUPS],
+            seen_count: 0,
             outgoing: None,
             incoming: None,
             inflated: 0,
@@ -472,6 +484,34 @@ impl Node {
         self.groups.iter().flatten().map(|g| &g.id)
     }
 
+    /// Every group ID seen on the wire, whether or not we can open its traffic: readable
+    /// groups first (with `true`), then ones we only know exist (with `false`). This is group
+    /// *discovery* — a board that cannot decrypt a group still knows the room exists.
+    pub fn seen_group_ids(&self) -> impl Iterator<Item = (&[u8; group::GROUP_ID_LEN], bool)> {
+        self.group_ids().map(|id| (id, true)).chain(
+            self.seen_groups[..self.seen_count]
+                .iter()
+                .filter_map(|id| match self.group_key(id) {
+                    // Already listed above: the key table is the first half of this list.
+                    Some(_) => None,
+                    None => Some((id, false)),
+                }),
+        )
+    }
+
+    /// Note a group ID seen in a `0x25` envelope, key or no key. The envelope carries the id
+    /// in the clear, so seeing a group is not the same as being able to read it.
+    fn remember_group(&mut self, id: &[u8; group::GROUP_ID_LEN]) {
+        if self.group_key(id).is_some()
+            || self.seen_groups[..self.seen_count].iter().any(|g| g == id)
+            || self.seen_count >= MAX_SEEN_GROUPS
+        {
+            return;
+        }
+        self.seen_groups[self.seen_count] = *id;
+        self.seen_count += 1;
+    }
+
     /// The peers we have tabled from announces: (peer id, nickname bytes).
     pub fn peers(&self) -> impl Iterator<Item = ([u8; PEER_ID_LEN], &[u8])> {
         self.mesh.peers.iter().map(|p| (p.id, p.nickname()))
@@ -576,6 +616,8 @@ impl Node {
         };
         let mut id = [0u8; group::GROUP_ID_LEN];
         id.copy_from_slice(envelope.group_id);
+        // Discovery first: this id is a group that exists, whether or not we can open it.
+        self.remember_group(&id);
         let Some(g) = self.group_key(&id).copied() else {
             return Event::Ignored {
                 kind: Some(group::TYPE_GROUP_MESSAGE),

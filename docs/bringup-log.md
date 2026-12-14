@@ -1247,9 +1247,30 @@ taps match drawn rects per mode, bubbles mirror and are inset, padding is symmet
 caret stays in the strip however long the line, dropdown rows are tappable where drawn, and
 elision never reaches the chevron.
 
+**Follow-ups, same day (second pass).**
+
+* **The dropdown no longer repaints the frame.** The panel is opaque, so opening it writes its
+  own rect and closing it repaints exactly the log rows it covered (`dropdown_covered_rows`,
+  `ui_restore_dropdown`). The panel is anchored on the header's bottom edge and its outline is
+  drawn *inside* that rect, which is what makes the restore a row range instead of a frame.
+  Opening also drops the keyboard first — with the keys up the list would cover the input line.
+* **Group discovery.** A `0x25` envelope carries the group ID in the clear, so a group the
+  board cannot decrypt is still a group it knows exists: `Node::seen_group_ids()` lists readable
+  groups (with a key) and discovered ones (without), and the dropdown shows the latter as
+  `no key`, refusing to send instead of failing silently. `MAX_SEEN_GROUPS = 4` because `Node`
+  is a stack temporary with ~96 bytes of budget headroom (`the_node_fits_the_stack…`).
+  **Still missing:** decoding the inner `0x06` invite so a discovered group becomes readable —
+  the key path, not the discovery path.
+* **Bench behaviour is behind `BITCHAT_DEV=1`.** The automatic `ack:` reply to a text DM
+  exists to exercise the send path over the air; a shipped build no longer answers on its own
+  and only sends the delivered receipt.
+* **[`design-ui.md`](design-ui.md)** is the design system: bands, typography, colour tokens,
+  bubbles, dropdown, redraw strategy, and which host test guards each rule.
+
 **Still open in P7.** Long messages are elided, not wrapped (a 64-hex digest is cut); unread
 counts have a slot in the dropdown detail but nothing feeds it yet; the redraw after a new
-message repaints the whole screen rather than shifting the log by one row.
+message repaints the whole screen rather than shifting the log by one row; a discovered group
+stays unreadable until the invite is decoded.
 
 ## 7. Notes and vendor claims (not yet verified)
 
