@@ -1590,6 +1590,21 @@ for long power-off; this closes the reboot case.
 - Harness note: after `espflash flash` the CH340 leaves the board in reset — a DTR low→high
   pulse boots it reliably (uart2.py updated).
 
+## 6zq. Panel controller ID read (RDDID) — garbage on both boards; identified functionally as ST7789 (2026-12-14, #31)
+
+`read_id()` now asserts CS low/high around the RDDID (0x04) exchange — the first attempt
+omitted the CS toggling and read zeros. With CS handled, both boards still return
+nonsense, never ST7789's expected `85 85 52`:
+
+- c1: pre-init `00 0c 03`, post-init `02 01 c0`
+- c2: `02 02 00`
+
+MISO on these CYD clones is unreliable for the display, so the panel is identified
+**functionally as ST7789** (the CYD2USB init sequence drives it correctly — P1 proved
+RGB order, MADCTL and inversion behaviour). The `p5` boot log says this honestly instead
+of printing a bogus ID. Panel selection for new boards stays a two-candidate sweep
+(`05` R6); no panel-specific init is hard-coded from an ID read.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

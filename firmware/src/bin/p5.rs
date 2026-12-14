@@ -4116,7 +4116,13 @@ async fn main(_spawner: Spawner) {
         .with_miso(peripherals.GPIO12);
         let mut display = Display::new(lcd_spi, dc, cs);
         let id = display.read_id();
-        p5!("ui: panel RDDID id={:02x?} (85 85 52 = ST7789)", id);
+        // RDDID (0x04) on these CYD boards returns garbage (MISO is unreliable/unwired:
+        // c1 read 00 0c 03 pre-init and 02 01 c0 post-init; c2 read 02 02 00 — never the
+        // ST7789's 85 85 52), so the panel is identified functionally, not by ID (#31).
+        p5!(
+            "ui: panel RDDID id={:02x?} (unreliable on this board; ST7789 = 85 85 52)",
+            id
+        );
         let panel = panel();
         p5!(
             "ui: panel init {:?} for mac={:02x?}",
