@@ -1538,6 +1538,18 @@ Hardware-verified: c2 adopted a 1.79e12 ms offset mid-run and its count stayed 2
 mass expiry; c1 climbed 1/1 → 2/2 → 3/3 and stayed. Related: the status tick now bumps
 UI_GEN so the header repaints every 10 s (§6zl) — without that the count froze at boot.
 
+## 6zn. Stash replay ordering fixed via arrival sequence (2026-12-14, #3)
+
+Parked (no-session) 0x11 frames were replayed after newer frames that arrived meanwhile, so
+an older message could draw below a newer one. Fix: every frame gets a monotonic arrival seq
+when it enters `node_on_frame`; the stash stores that seq with the parked frame and the drain
+replays under it (`PENDING_ARRIVAL` → `CURRENT_ARRIVAL`), and `conversation()` sorts the log
+by seq instead of ring order. Local console echoes (no frame in progress) take a fresh seq.
+Hardware check on c1+c2: DMs `first-dm`, `second-dm` from c2 arrived in order
+(`pm: … text="first-dm"` before `second-dm`, sessions=1, no panic); the stash path itself
+needs a mid-flight session drop (the phone's ~25–30 s drops, #16) to trigger — seq carriage
+through push/drain is code-reviewed, display order on the bench confirms the sort.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

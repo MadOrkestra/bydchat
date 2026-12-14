@@ -741,7 +741,18 @@ struct UiLine {
     peer: [u8; 8],
     len: usize,
     text: [u8; 64],
+    /// Arrival sequence of the frame that produced this line, so the log can be ordered by
+    /// first arrival rather than by when a stashed frame was finally replayed (#3).
+    seq: u32,
 }
+
+/// Monotonic arrival counter: one seq per frame entering [`node_on_frame`].
+static ARRIVAL_SEQ: AtomicU32 = AtomicU32::new(0);
+/// The seq of the frame currently being processed (0 = none); [`ui_push`] stamps lines with it.
+static CURRENT_ARRIVAL: AtomicU32 = AtomicU32::new(0);
+/// Set by the stash drain to a parked frame's original seq, so a replayed frame keeps its
+/// true position in the conversation instead of sorting after newer frames (#3).
+static PENDING_ARRIVAL: AtomicU32 = AtomicU32::new(0);
 
 struct UiLog {
     lines: [Option<UiLine>; 12],
@@ -890,11 +901,20 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
     let text = body;
     note_activity(target);
     let len = core::cmp::min(text.len(), 64);
+    // Arrival order, not processing order: a frame replayed from the stash carries its
+    // original seq via CURRENT_ARRIVAL; a local echo (no frame in progress) takes a fresh one.
+    let current = CURRENT_ARRIVAL.load(Ordering::SeqCst);
+    let seq = if current != 0 {
+        current
+    } else {
+        ARRIVAL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    };
     let mut line = UiLine {
         target,
         peer,
         len,
         text: [0u8; 64],
+        seq,
     };
     // Shown exactly as it arrived: the old screen uppercased everything because cyd-board's
     // 5×7 font had no lowercase glyphs. The U8g2 face has them (measured: "hello" 26 px,
@@ -1941,6 +1961,8 @@ struct Stash {
     buf: [[u8; STASH_FRAME]; STASH_SLOTS],
     len: [usize; STASH_SLOTS],
     tag: [[u8; 4]; STASH_SLOTS],
+    /// Original arrival seq of each parked frame, so replay keeps send order (#3).
+    seq: [u32; STASH_SLOTS],
     cursor: usize,
 }
 
@@ -1950,6 +1972,7 @@ impl Stash {
             buf: [[0u8; STASH_FRAME]; STASH_SLOTS],
             len: [0; STASH_SLOTS],
             tag: [[0u8; 4]; STASH_SLOTS],
+            seq: [0; STASH_SLOTS],
             cursor: 0,
         }
     }
@@ -1957,7 +1980,7 @@ impl Stash {
     /// Park one whole 0x11 frame. `frame` must be the frame itself (for a reassembled set
     /// that is the rebuilt frame, which the node has already moved to the front of the receive
     /// buffer), not the fragment envelope.
-    fn push(&mut self, frame: &[u8]) {
+    fn push(&mut self, frame: &[u8], seq: u32) {
         if frame.len() > STASH_FRAME {
             return;
         }
@@ -1981,12 +2004,13 @@ impl Stash {
         self.buf[at][..frame.len()].copy_from_slice(frame);
         self.len[at] = frame.len();
         self.tag[at] = tag;
+        self.seq[at] = seq;
         self.cursor = (at + 1) % STASH_SLOTS;
     }
 
     /// Take the oldest parked frame out (a single 512-byte copy, not the whole table — the
     /// drain runs on a role-task stack), or `None` when the stash is empty.
-    fn take_one(&mut self) -> Option<([u8; STASH_FRAME], usize, [u8; 4])> {
+    fn take_one(&mut self) -> Option<([u8; STASH_FRAME], usize, [u8; 4], u32)> {
         let slot = if self.len.iter().all(|l| *l > 0) {
             self.cursor % STASH_SLOTS
         } else {
@@ -1994,9 +2018,10 @@ impl Stash {
         };
         let len = self.len[slot];
         let tag = self.tag[slot];
+        let seq = self.seq[slot];
         let buf = self.buf[slot];
         self.len[slot] = 0;
-        Some((buf, len, tag))
+        Some((buf, len, tag, seq))
     }
 }
 
@@ -2318,10 +2343,13 @@ macro_rules! drain_stash_here {
         // the task stack, so `take_one` hands over a single 512-byte frame.
         loop {
             let taken = STASH.with(|s| s.as_mut().and_then(|stash| stash.take_one()));
-            let (mut buf, len, tag) = match taken {
+            let (mut buf, len, tag, seq) = match taken {
                 Some(t) => t,
                 None => break,
             };
+            // Replay under the frame's original arrival seq, so the UI log orders it where
+            // it was first received, not where the drain happened (#3).
+            PENDING_ARRIVAL.store(seq, Ordering::SeqCst);
             p5!(
                 "stash: retrying a {} byte encrypted frame (nonce {:02x?}) now that a session is up",
                 len,
@@ -2587,11 +2615,28 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
     // run for this frame, so the offset is fresh. Mesh expiry keeps `boot_ms()` — monotonic
     // is all it needs.
     let now_ms = wall_ms();
-    let mono_ms = boot_ms();
     // The mesh gets both clocks: wall for the ±120 s freshness check, monotonic uptime for
     // every lifetime it keeps (dedup, reassembly, peer last_seen) — a clock re-sync must not
     // age the whole peer table out at once (bench: header count flapped to 0/0, 2026-12-14).
     let mono_ms = boot_ms();
+    // Arrival stamp for this frame: a parked frame being replayed keeps its original seq
+    // (PENDING_ARRIVAL, set by the stash drain), anything else gets a fresh one. The guard
+    // clears CURRENT_ARRIVAL on every return path, so ui_push outside frame processing
+    // (console echo) takes a fresh seq instead of reusing the last frame's.
+    struct ArrivalGuard;
+    impl Drop for ArrivalGuard {
+        fn drop(&mut self) {
+            CURRENT_ARRIVAL.store(0, Ordering::SeqCst);
+        }
+    }
+    let _arrival_guard = ArrivalGuard;
+    let pending = PENDING_ARRIVAL.swap(0, Ordering::SeqCst);
+    let arrival = if pending != 0 {
+        pending
+    } else {
+        ARRIVAL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    };
+    CURRENT_ARRIVAL.store(arrival, Ordering::SeqCst);
 
     // Learn the peer's clock from its stamp before the node reads the frame, so anything we
     // send in this wake-up (a handshake reply, our next announce) is already stamped in its
@@ -3171,7 +3216,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 {
                     STASH.with(|s| {
                         s.get_or_insert_with(|| alloc::boxed::Box::new(Stash::new()))
-                            .push(&frame[..f.consumed]);
+                            .push(&frame[..f.consumed], CURRENT_ARRIVAL.load(Ordering::SeqCst));
                     });
                 }
                 let sender = sender_id;
@@ -4677,7 +4722,7 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
     // is stable).
     if out.len() > 1 {
         let mut tail = out.split_off(1);
-        tail.sort_by(|a, b| activity_of(b.0).cmp(&activity_of(a.0)));
+        tail.sort_by_key(|(t, _, _)| core::cmp::Reverse(activity_of(*t)));
         out.extend(tail);
     }
     out
@@ -4834,16 +4879,18 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string
         // entry is at `next`. Slot order scrambles the conversation once the ring wraps
         // (12 lines), newest message first.
         let n = log.lines.len();
-        for i in 0..n {
-            if let Some(slot) = &log.lines[(log.next + i) % n]
-                && slot.target == selected
-            {
-                let text =
-                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
-                // Word-wrap: a long message takes several rows instead of eliding (#30).
-                for chunk in layout.wrap(&text) {
-                    v.push((slot.peer == ours, alloc::borrow::ToOwned::to_owned(chunk)));
-                }
+        // Arrival order (seq), not ring order: a stashed frame replayed late must still sort
+        // where it was first received (#3).
+        let mut matching: alloc::vec::Vec<&UiLine> = (0..n)
+            .filter_map(|i| log.lines[(log.next + i) % n].as_ref())
+            .filter(|slot| slot.target == selected)
+            .collect();
+        matching.sort_by_key(|slot| slot.seq);
+        for slot in matching {
+            let text = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
+            // Word-wrap: a long message takes several rows instead of eliding (#30).
+            for chunk in layout.wrap(&text) {
+                v.push((slot.peer == ours, alloc::borrow::ToOwned::to_owned(chunk)));
             }
         }
         v
@@ -6436,7 +6483,6 @@ fn log_central_event(event: ConnectionEvent) {
 fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
     let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
     let now_ms = wall_ms();
-    let mono_ms = boot_ms();
     match node(|n| n.announce_rsr(now_ms, &mut preimage, out)) {
         Some(Ok(len)) => Some(len),
         Some(Err(e)) => {
@@ -6461,7 +6507,6 @@ fn announce_frame(out: &mut [u8]) -> Option<usize> {
     // more than 120 s from its own clock, so an uptime-stamped announce is invisible to the
     // brand-new peer that has not stamped a frame for us yet — and once it has, this is right.
     let now_ms = wall_ms();
-    let mono_ms = boot_ms();
     match node(|n| n.announce(now_ms, &mut preimage, out)) {
         Some(Ok(len)) => Some(len),
         Some(Err(e)) => {
