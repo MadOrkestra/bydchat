@@ -921,27 +921,26 @@ macro_rules! p5 {
 }
 
 // ---------------------------------------------------------------------------
-// Group table in flash. A reflash used to wipe every group key and name (they lived in RAM
-// only), so after each flash a board showed #341C again and could not read #yolo until the phone
-// re-sent the invite. esp-hal 1.3 has no NVS API, so the table lives in the last 4 KiB sector of
-// the `nvs` partition (0xE000), which nothing else in this firmware uses. One sector, one magic,
-// a checksum, at most four records — a bench room never has more groups than that.
+// Group table in the NVS log — the same append-only store as the identity (sectors
+// 0xC000–0xDFFF), one [`cyd_board::store::Key::GroupN`] record per group, CRC-checked and
+// torn-write-safe by construction (#24). Before this the table was a hand-rolled raw sector
+// at 0xE000 with an FNV-1a checksum and an unchecked name_len; that sector is migrated once
+// on the first boot that finds no group records in the log, then erased.
+//
+// Record layout, [`cyd_board::store::GROUP_RECORD_LEN`] bytes:
+// id(16) + key(32) + epoch(4, LE) + name_len(1) + name(24, zero-padded).
 // ---------------------------------------------------------------------------
 
-/// Offset of the group-store sector: the tail of the `nvs` partition (0x9000 + 0x6000 - 0x1000).
-const GROUP_STORE_OFFSET: u32 = 0xE000;
-const GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
-/// One stored group: id(16) + key(32) + epoch(4) + name length(1) + name(24).
-const GROUP_RECORD: usize = 16 + 32 + 4 + 1 + bitchat_node::group::MAX_GROUP_NAME;
-const GROUP_STORE_MAX: usize = 4;
-/// Bytes actually used in the sector: magic(8) + count(1) + crc(4) + records, rounded up to a
-/// multiple of 4 so `read_nor`/`write_nor` stay on their word-aligned direct path. The full 4 KiB
-/// sector is only erased, never buffered — a 4 KiB `.bss` buffer cost the main stack its last
-/// 4 KiB and the boot died in `Node::new` (2026-12-14).
-const GROUP_STORE_USED: usize = (13 + GROUP_STORE_MAX * GROUP_RECORD + 3) & !3;
+/// Set when the group table changed since the last flash write; the status loop flushes it.
+static GROUP_STORE_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// FNV-1a, 32-bit: enough to notice a torn write, not a security boundary (the sector is not
-/// secret — the group key inside it is, and it is exactly as protected as it was in RAM).
+/// The legacy group sector (pre-#24), read once for migration and then erased.
+const LEGACY_GROUP_STORE_OFFSET: u32 = 0xE000;
+const LEGACY_GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
+const LEGACY_GROUP_STORE_USED: usize =
+    (13 + cyd_board::store::GROUP_SLOTS * cyd_board::store::GROUP_RECORD_LEN + 3) & !3;
+
+/// FNV-1a, 32-bit — only used to validate the legacy sector during the one-time migration.
 fn fnv1a(bytes: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     for b in bytes {
@@ -951,63 +950,48 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// The one store buffer, sized to the used prefix of the sector (not the whole 4 KiB — see
-/// [`GROUP_STORE_USED`]) and in DRAM rather than on a stack: `group_store_load`/`_save` run on
-/// task stacks that are already tight, and a stack array there wrote past the stack guard and
-/// halted both boards (2026-12-14). Word-aligned on purpose — esp-storage's `read_nor`/`write_nor`
-/// fall back to a 4 KiB *stack* buffer when the destination is not word-aligned, which is the
-/// same overflow by another door.
-#[repr(align(4))]
-struct AlignedSector([u8; GROUP_STORE_USED]);
+/// Encode one group as a fixed-width record.
+fn group_record_encode(
+    id: &[u8; 16],
+    key: &[u8; 32],
+    epoch: u32,
+    name: &[u8],
+) -> [u8; cyd_board::store::GROUP_RECORD_LEN] {
+    let mut rec = [0u8; cyd_board::store::GROUP_RECORD_LEN];
+    rec[..16].copy_from_slice(id);
+    rec[16..48].copy_from_slice(key);
+    rec[48..52].copy_from_slice(&epoch.to_le_bytes());
+    let len = core::cmp::min(name.len(), cyd_board::store::MAX_GROUP_NAME);
+    rec[52] = len as u8;
+    rec[53..53 + len].copy_from_slice(&name[..len]);
+    rec
+}
 
-static GROUP_SECTOR: NonReentrantMutex<AlignedSector> =
-    NonReentrantMutex::new(AlignedSector([0xFF; GROUP_STORE_USED]));
-/// Set when the group table changed since the last flash write; the status loop flushes it.
-static GROUP_STORE_DIRTY: AtomicBool = AtomicBool::new(false);
+/// One decoded group record.
+type GroupRecord<'a> = ([u8; 16], [u8; 32], u32, &'a [u8]);
 
-/// Read the stored groups into the node and the name table. Called once at boot; a missing or
-/// corrupt sector just means "no groups yet", which is what a fresh board has anyway.
-fn group_store_load() {
-    // `Peripherals::steal()` because the peripheral is otherwise taken by `esp_hal::init`; the
-    // documented "panics if called more than once" is `Flash::new`'s singleton check, which the
-    // steal bypasses, so load and save can each build their own handle.
-    let mut flash =
-        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
-    GROUP_SECTOR.with(|sector| {
-        let sector: &mut [u8; GROUP_STORE_USED] = &mut sector.0;
-        if flash.read_nor(GROUP_STORE_OFFSET, sector).is_err() {
-            p5!("group store: read failed — groups start empty");
-            return;
-        }
-        if &sector[..8] != GROUP_STORE_MAGIC {
-            return; // never written
-        }
-        let count = sector[8] as usize;
-        if count > GROUP_STORE_MAX {
-            return;
-        }
-        let crc_stored = u32::from_le_bytes(sector[9..13].try_into().unwrap_or([0; 4]));
-        if fnv1a(&sector[13..13 + count * GROUP_RECORD]) != crc_stored {
-            p5!("group store: checksum mismatch — groups start empty");
-            return;
-        }
-        for record in sector[13..13 + count * GROUP_RECORD].chunks(GROUP_RECORD) {
-            let mut id = [0u8; 16];
-            id.copy_from_slice(&record[..16]);
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&record[16..48]);
-            let epoch = u32::from_le_bytes(record[48..52].try_into().unwrap_or([0; 4]));
-            let name_len = record[52] as usize;
-            // A flash byte is untrusted input: a torn or corrupt sector must not panic the
-            // boot path (this exact class of bug halted both boards on 2026-12-14).
-            if name_len > GROUP_RECORD - 53 {
-                p5!(
-                    "group store: record name length {} out of bounds — groups start empty",
-                    name_len
-                );
-                return;
-            }
-            let name = &record[53..53 + name_len];
+/// Decode one group record. Every byte is untrusted flash: `name_len` is bounds-checked
+/// before any slice is taken, so a corrupt record is skipped, never a panic (#24).
+fn group_record_decode(rec: &[u8]) -> Option<GroupRecord<'_>> {
+    if rec.len() != cyd_board::store::GROUP_RECORD_LEN {
+        return None;
+    }
+    let name_len = rec[52] as usize;
+    if name_len > cyd_board::store::MAX_GROUP_NAME {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&rec[..16]);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&rec[16..48]);
+    let epoch = u32::from_le_bytes([rec[48], rec[49], rec[50], rec[51]]);
+    Some((id, key, epoch, &rec[53..53 + name_len]))
+}
+
+/// Load one group record from the log into the node and the name table.
+fn load_group_record(rec: &[u8]) -> bool {
+    match group_record_decode(rec) {
+        Some((id, key, epoch, name)) => {
             let group = bitchat_node::Group::unnamed(id, key, epoch);
             if node(|n| n.join_group(group)).unwrap_or(false) {
                 remember_group_name(id, name);
@@ -1017,72 +1001,146 @@ fn group_store_load() {
                     epoch,
                     ascii(name)
                 );
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            p5!("group store: a record failed validation — skipped, not panicked on (#24)");
+            false
+        }
+    }
+}
+
+/// Read the stored groups into the node and the name table. Called once at boot, after
+/// [`identity_init`] (the log is mounted there). If the log has no group records but the
+/// legacy 0xE000 sector does, it is imported once and erased.
+fn group_store_load() {
+    use cyd_board::store::Key;
+    let mut loaded = 0usize;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        for key in Key::GROUPS {
+            let mut rec = [0u8; cyd_board::store::GROUP_RECORD_LEN];
+            if store.read_into(key, &mut rec) == Ok(cyd_board::store::GROUP_RECORD_LEN)
+                && load_group_record(&rec)
+            {
+                loaded += 1;
             }
         }
     });
+    if loaded == 0 {
+        legacy_group_store_migrate();
+    }
+    if loaded > 0 {
+        p5!("group store: {} group(s) from the NVS log", loaded);
+    }
 }
 
-/// Write the current group table (node keys + names) back to the sector.
-fn group_store_save() {
+/// One-time migration: if the log has no groups but the legacy 0xE000 sector does, import its
+/// records into the log and erase the sector, so the raw-sector format is gone for good.
+fn legacy_group_store_migrate() {
+    use cyd_board::store::Key;
+    #[repr(align(4))]
+    struct Aligned([u8; LEGACY_GROUP_STORE_USED]);
+    let mut image = Aligned([0xFF; LEGACY_GROUP_STORE_USED]);
     let mut flash =
         esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    // 0xE000 and LEGACY_GROUP_STORE_USED are both multiples of 4, so this stays on
+    // read_nor's word-aligned direct path (no 4 KiB stack buffer).
+    if flash
+        .read_nor(LEGACY_GROUP_STORE_OFFSET, &mut image.0)
+        .is_err()
+        || &image.0[..8] != LEGACY_GROUP_STORE_MAGIC
+    {
+        return; // never written, or unreadable: nothing to migrate
+    }
+    let count = image.0[8] as usize;
+    if count > cyd_board::store::GROUP_SLOTS {
+        return;
+    }
+    let crc_stored = u32::from_le_bytes([image.0[9], image.0[10], image.0[11], image.0[12]]);
+    let end = 13 + count * cyd_board::store::GROUP_RECORD_LEN;
+    if fnv1a(&image.0[13..end]) != crc_stored {
+        p5!("group store: legacy sector checksum mismatch — not migrated");
+        return;
+    }
+    let mut imported = 0usize;
+    for (slot, record) in image.0[13..end]
+        .chunks(cyd_board::store::GROUP_RECORD_LEN)
+        .enumerate()
+    {
+        // load_group_record validates name_len; anything bad is skipped, not panicked on.
+        if let Some((id, key, epoch, name)) = group_record_decode(record)
+            && IDENTITY_STORE.with(|s| {
+                s.as_mut().map(|store| {
+                    store.write(
+                        Key::GROUPS[slot],
+                        &group_record_encode(&id, &key, epoch, name),
+                    )
+                })
+            }) == Some(Ok(()))
+        {
+            let group = bitchat_node::Group::unnamed(id, key, epoch);
+            if node(|n| n.join_group(group)).unwrap_or(false) {
+                remember_group_name(id, name);
+                imported += 1;
+            }
+        }
+    }
+    if imported > 0 {
+        let _ = flash.erase(LEGACY_GROUP_STORE_OFFSET, LEGACY_GROUP_STORE_OFFSET + 4096);
+        p5!(
+            "group store: migrated {} group(s) from the legacy 0xE000 sector into the NVS log, sector erased (#24)",
+            imported
+        );
+    }
+}
+
+/// Write the current group table (node keys + names) back to the log: one record per group
+/// slot in use, tombstones for the slots that are now free.
+fn group_store_save() {
+    use cyd_board::store::Key;
     // Snapshot what is stored: the node's groups and the names beside them.
+    // NB: `node()` is a NonReentrantMutex — read the key inside this one
+    // closure instead of calling n_group(), which would lock it again.
     let groups: alloc::vec::Vec<([u8; 16], [u8; 32], u32)> = node(|n| {
         n.group_ids()
             .copied()
-            .collect::<alloc::vec::Vec<_>>()
-            .into_iter()
             .map(|id| {
-                let g = n_group(&id);
-                (id, g.0, g.1)
+                let (key, epoch) = n
+                    .group_key(&id)
+                    .map(|g| (g.key, g.epoch))
+                    .unwrap_or(([0u8; 32], 0));
+                (id, key, epoch)
             })
             .collect()
     })
     .unwrap_or_default();
-    GROUP_SECTOR.with(|image| {
-        let image: &mut [u8; GROUP_STORE_USED] = &mut image.0;
-        image.fill(0xFF);
-        image[..8].copy_from_slice(GROUP_STORE_MAGIC);
-        let count = core::cmp::min(groups.len(), GROUP_STORE_MAX);
-        image[8] = count as u8;
-        let mut at = 13;
-        for (id, key, epoch) in groups.iter().take(count) {
-            let record = &mut image[at..at + GROUP_RECORD];
-            record[..16].copy_from_slice(id);
-            record[16..48].copy_from_slice(key);
-            record[48..52].copy_from_slice(&epoch.to_le_bytes());
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let count = core::cmp::min(groups.len(), cyd_board::store::GROUP_SLOTS);
+        for (slot, (id, key, epoch)) in groups.iter().take(count).enumerate() {
             let name = group_name(*id).unwrap_or_default();
-            let bytes = name.as_bytes();
-            let len = core::cmp::min(bytes.len(), bitchat_node::group::MAX_GROUP_NAME);
-            record[52] = len as u8;
-            record[53..53 + len].copy_from_slice(&bytes[..len]);
-            at += GROUP_RECORD;
-        }
-        let crc = fnv1a(&image[13..at]);
-        image[9..13].copy_from_slice(&crc.to_le_bytes());
-        if flash
-            .erase(GROUP_STORE_OFFSET, GROUP_STORE_OFFSET + 4096)
-            .is_ok()
-        {
-            if flash.write_nor(GROUP_STORE_OFFSET, image).is_ok() {
-                p5!("group store: wrote {} group(s) to flash", count);
-            } else {
-                p5!("group store: write failed — the table lives until the next reboot");
+            let rec = group_record_encode(id, key, *epoch, name.as_bytes());
+            if store.write(Key::GROUPS[slot], &rec).is_err() {
+                p5!(
+                    "group store: write of slot {} failed — lives until the next reboot",
+                    slot
+                );
             }
-        } else {
-            p5!("group store: erase failed — the table lives until the next reboot");
         }
+        // Slots beyond the current count are tombstoned so a removed group does not come back.
+        for slot in count..cyd_board::store::GROUP_SLOTS {
+            let _ = store.erase_key(Key::GROUPS[slot]);
+        }
+        p5!("group store: wrote {} group(s) to the NVS log", count);
     });
-}
-
-/// One group's key and epoch out of the node, for the store's snapshot.
-fn n_group(id: &[u8; 16]) -> ([u8; 32], u32) {
-    node(|n| {
-        n.group_key(id)
-            .map(|g| (g.key, g.epoch))
-            .unwrap_or(([0u8; 32], 0))
-    })
-    .unwrap_or(([0u8; 32], 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -3942,13 +4000,15 @@ fn console_gnew() {
     Rng::new().read(&mut key);
     let g = bitchat_node::Group::unnamed(id, key, 0);
     if node(|n| n.join_group(g)).unwrap_or(false) {
+        // Persist on the next status tick — without this the group lived only in RAM (#24).
+        GROUP_STORE_DIRTY.store(true, Ordering::SeqCst);
         p5!(
             "console: new group id={:02x?} key={:02x?} — share both with a peer's gjoin",
             id,
             key
         );
     } else {
-        p5!("console: the group table is full (4) — groups are not persisted yet");
+        p5!("console: the group table is full (4)");
     }
 }
 
@@ -3973,6 +4033,7 @@ fn console_gjoin(rest: &str) {
     }
     let g = bitchat_node::Group::unnamed(id, key, 0);
     if node(|n| n.join_group(g)).unwrap_or(false) {
+        GROUP_STORE_DIRTY.store(true, Ordering::SeqCst);
         p5!("console: joined group {:02x?} (key stored, epoch 0)", id);
     } else {
         p5!("console: the group table is full (4)");
