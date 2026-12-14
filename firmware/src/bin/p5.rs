@@ -688,11 +688,10 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         len,
         text: [0u8; 64],
     };
-    // Uppercased for the screen only (the font has no lowercase glyphs); the wire message is
-    // untouched.
-    for (i, b) in text[..len].iter().enumerate() {
-        line.text[i] = b.to_ascii_uppercase();
-    }
+    // Shown exactly as it arrived: the old screen uppercased everything because cyd-board's
+    // 5×7 font had no lowercase glyphs. The U8g2 face has them (measured: "hello" 26 px,
+    // "HELLO" 30 px), so mangling what someone typed is no longer necessary.
+    line.text[..len].copy_from_slice(&text[..len]);
     UI_LOG.with(|log| {
         log.lines[log.next] = Some(line);
         log.next = (log.next + 1) % log.lines.len();
@@ -3288,7 +3287,7 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
     });
     let peers: alloc::vec::Vec<([u8; 8], String)> = node(|n| {
         n.peers()
-            .map(|(id, nick)| (id, String::from_utf8_lossy(nick).to_uppercase()))
+            .map(|(id, nick)| (id, String::from_utf8_lossy(nick).into_owned()))
             .collect()
     })
     .unwrap_or_default();
