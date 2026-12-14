@@ -206,7 +206,7 @@ fn paint_all(
     let log = &logs[current];
     for row in 0..layout.log_lines() {
         if let Some(i) = log.at(row, layout.log_lines()) {
-            Screen::draw_log_line(display, layout, row, log.lines[i].as_str(), log.mine[i]);
+            Screen::draw_log_line(display, layout, row, log.lines[i].as_str(), log.mine[i], 0);
         }
     }
     // The caret blinks in both modes: it is the only cue that the strip is an input.
