@@ -66,6 +66,10 @@ version is the version of the flashed image, recorded in the boot banner and in 
 - Chat log word-wraps long messages instead of eliding them (PR #48).
 - Display SPI bus 26 -> 40 MHz: full repaint 168 -> 106 ms measured on hardware (PR #49).
 - The boot log now prints the panel RDDID (PR #50).
+- Every SHA-256 in the firmware (dedup tags, peer IDs, public digests, Noise
+  HKDF) now runs on the ESP32's hardware SHA accelerator; the software `sha2`
+  code is no longer linked (ELF −11 KB). A NIST known-answer self-test runs at
+  boot before the radio starts (PR #52, #35).
 - Per-link task stacks right-sized: `OUT_BUF`/`FRAME_BUF` 1088 -> 680 (worst-case
   frame is 673 bytes, pinned by a proto test) and the group-message payload is
   borrowed instead of copied to a 1280 B stack scratch (PR #51, #37).

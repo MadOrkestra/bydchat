@@ -9,7 +9,9 @@ relayed-announce link hang-up), #41 (audit fixes #4/#6/#7/#12), #42 (changelog/r
 #20), #48 (word-wrap #30), #49 (display SPI 40 MHz, repaint 168->106 ms #38),
 #50 (panel RDDID boot log #31), #51 (stack buffers right-sized #37:
 on_group payload copy gone, OUT_BUF 1088->680 pinned to the 673 B worst
-case). 39 audit issues filed and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
+case), #52 (all SHA-256 on the ESP32 hw accelerator #35, sha2 unlinked,
+ELF -11 KB, boot KAT + c1<->c2 XX session verified). 39 audit issues filed
+and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
 duplicate-link hang-up and double-echo all fixed and hardware-verified.** The relayed-announce
 bug: an announce *relayed* by the phone (c1's, arriving on the phone's link to c2) condemned
 that link as a "duplicate" and hung it up mid-XX, so c2 never verified with the phone —
