@@ -2,6 +2,19 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 (#20/#31/#36 session, host-verified). **Fuzz-lite landed**
+(`bitchat-proto/tests/fuzz_lite.rs` + the earlier router-level `bitchat-node` suite): every
+truncation, every single-byte flip and 256 seeded random mutations per seed across
+`frame::decode`, `fragment`, `inner`, `private_message`, `tlv` readers, capabilities and
+inflate — 2,390 cases, no panic, runs in CI as an ordinary test (#20). **Panel identified
+functionally as ST7789** (#31): RDDID (0x04) with CS properly toggled returns garbage on
+both boards (never `85 85 52`; MISO unreliable on these clones), so the boot log says so
+honestly — `docs/bringup-log.md` §6zq. **Ed25519 basepoint table decision** (#36): the
+`fast` feature's 30,720 B table stays — dropping it saves only 39,824 B of ELF (~1 % of
+the 4 MB part) and host verify is just ~13 % slower without it; confirmed in `.rodata`,
+not DRAM. All host suites (20 test binaries, 6 crates), fmt, host clippy, esp clippy
+`-D warnings` and the `--locked` p5 build are green.
+
 **Last updated:** 2026-12-14 (NVS identity persistence, #22 — hardware-verified). **The
 identity is no longer compiled in**: Noise static key, Ed25519 seed and nickname live in two
 sectors of the `nvs` partition (0xC000–0xDFFF) via `cyd_board::store`'s host-tested
