@@ -27,6 +27,7 @@ their own dates.
 | [`research/06-dev-environment-docker-rust.md`](research/06-dev-environment-docker-rust.md) | Containerised toolchain: images, caches, udev, USB passthrough, failure modes, and the one-command flow (`./dev.sh`) |
 | [`research/07-sources-and-verification.md`](research/07-sources-and-verification.md) | How the sources were checked, what failed, and what is still unverified |
 | [`research/08-classic-esp32-retarget.md`](research/08-classic-esp32-retarget.md) | **The board is a classic ESP32, not an S3**: what that retires, the no-PSRAM memory budget, BLE 4.2 dual-role risk, toolchain deltas, phase-by-phase changes |
+| [`research/09-threat-model.md`](research/09-threat-model.md) | Dev-seed bench identities are publicly derivable (#23): the attack, the `ALLOW_DEV_IDENTITY` runtime gate, and the NVS fix plan |
 
 There is no other document here. A new file means a new row in the table above
 (`AGENTS.md` §5).
