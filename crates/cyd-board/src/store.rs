@@ -275,6 +275,56 @@ impl<T: Flash + ?Sized> Flash for &mut T {
     }
 }
 
+/// A bounds-checked window onto a larger flash device.
+///
+/// The store's offsets are relative to `base`; anything whose end runs past `len` is refused
+/// with [`Error::Flash`] *before* the device is touched, so a log that lives in two sectors of
+/// a partition the firmware does not own outright (the tail of the `nvs` partition) can never
+/// read, write or erase outside its window — a bug in the log's offset arithmetic becomes a
+/// refused call, not a write into a neighbouring partition.
+pub struct Region<F> {
+    inner: F,
+    base: usize,
+    len: usize,
+}
+
+impl<F> Region<F> {
+    /// Wrap `inner`, exposing `len` bytes starting at absolute offset `base`.
+    pub fn new(inner: F, base: usize, len: usize) -> Self {
+        Self { inner, base, len }
+    }
+}
+
+impl<F: Flash> Flash for Region<F> {
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset.checked_add(buf.len()).ok_or(Error::Flash)?;
+        if end > self.len {
+            return Err(Error::Flash);
+        }
+        self.inner.read(self.base + offset, buf)
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), Error> {
+        let end = offset.checked_add(data.len()).ok_or(Error::Flash)?;
+        if end > self.len {
+            return Err(Error::Flash);
+        }
+        self.inner.write(self.base + offset, data)
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), Error> {
+        let end = offset.checked_add(len).ok_or(Error::Flash)?;
+        if end > self.len {
+            return Err(Error::Flash);
+        }
+        self.inner.erase(self.base + offset, len)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
 /// One key's newest record, as found at mount.
 #[derive(Clone, Copy)]
 struct Slot {
@@ -848,7 +898,7 @@ mod tests {
         flash.write(offset, &record[..len]).expect("plant");
     }
 
-    fn read32<const N: usize>(store: &mut Store<MemFlash<N>>, key: Key) -> Result<[u8; 32], Error> {
+    fn read32<F: Flash>(store: &mut Store<F>, key: Key) -> Result<[u8; 32], Error> {
         let mut buf = [0u8; 32];
         let len = store.read_into(key, &mut buf)?;
         buf[..len].try_into().map_err(|_| Error::Absent)
@@ -1303,5 +1353,53 @@ mod tests {
         let mut nick = [0u8; MAX_NICKNAME];
         assert_eq!(store.read_into(Key::Nickname, &mut nick), Ok(3));
         assert_eq!(&nick[..3], b"cyd");
+    }
+
+    #[test]
+    fn a_region_maps_offsets_and_refuses_anything_past_its_end() {
+        // A window at base 0x1000 over an 8 KiB device, as the identity log sits at 0xC000 in
+        // the `nvs` partition: every access must land at base+offset, and anything whose end
+        // passes the window's len must be refused without touching the device.
+        let mut region = Region::new(MemFlash::<0x4000>::erased(), 0x1000, 0x2000);
+        assert_eq!(region.len(), 0x2000);
+
+        region.write(0x10, &[0xAB; 4]).expect("in-window write");
+        let mut back = [0u8; 4];
+        region.read(0x10, &mut back).expect("in-window read");
+        // NOR rule: writing 0xAB over erased 0xFF reads back 0xAB.
+        assert_eq!(back, [0xAB; 4]);
+
+        // The bytes really landed at the absolute offset 0x1010, not 0x10.
+        let mut raw = [0u8; 4];
+        region.inner.read(0x1010, &mut raw).unwrap();
+        assert_eq!(raw, [0xAB; 4]);
+        let mut before = [0u8; 4];
+        region.inner.read(0x10, &mut before).unwrap();
+        assert_eq!(before, [ERASED; 4], "nothing leaked below the window");
+
+        // Past the end: refused, and the device is untouched past the window.
+        assert_eq!(region.read(0x2000, &mut back), Err(Error::Flash));
+        assert_eq!(region.write(0x1FFF, &[0x00; 2]), Err(Error::Flash));
+        assert_eq!(region.erase(0x1FF0, 0x20), Err(Error::Flash));
+        // An offset that overflows usize arithmetic is refused too, not wrapped.
+        assert_eq!(region.read(usize::MAX, &mut back), Err(Error::Flash));
+        let mut past = [0u8; 4];
+        region.inner.read(0x3000, &mut past).unwrap();
+        assert_eq!(past, [ERASED; 4], "the refusal wrote nothing");
+    }
+
+    #[test]
+    fn a_store_runs_inside_a_region_without_escaping_it() {
+        // The firmware use case: the log lives in the window, and a compaction's erase stays
+        // inside it as well.
+        let region = Region::new(MemFlash::<0x4000>::erased(), 0x1000, 2 * SECTOR_LEN);
+        let mut store = Store::mount(region).expect("mount in the window");
+        store.write(Key::NoiseStatic, &NOISE_A).expect("write");
+        store.write(Key::Nickname, b"cyd").expect("write");
+        let mut buf = [0u8; 32];
+        assert_eq!(store.read_into(Key::NoiseStatic, &mut buf), Ok(32));
+        assert_eq!(&buf, &NOISE_A);
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(read32(&mut store, Key::NoiseStatic), Ok(NOISE_A));
     }
 }

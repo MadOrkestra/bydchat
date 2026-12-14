@@ -69,11 +69,13 @@
 //!   compiled in and overridden per build, which on 2026-12-14 flashed both boards with one
 //!   identity — one contact in the app, each board listing the other as itself.
 //!   The historical note below still applies to the seed material:
-//! * **Identity was compiled in.** `NOISE_STATIC` and `SIGNING_SEED` were constants, so every
-//!   flash of this binary is the same peer and the secret is in the image. NVS
-//!   (`docs/STATUS.md` §4 decision 2) is the next step. The generation and the nickname can be
-//!   overridden per build (`BITCHAT_IDENTITY_GEN`, `BITCHAT_NICKNAME`) because two boards on one
-//!   bench must not share a peer ID — see [`IDENTITY_GEN`].
+//! * **Identity was compiled in** — historically. Since 2026-12-14 (`#22`) the Noise static
+//!   key, the Ed25519 seed and the nickname live in two sectors of the `nvs` partition via
+//!   `cyd_board::store`'s append-only log: a persisted identity survives reboot *and*
+//!   reflash, and first boot generates one from the TRNG. The dev seeds are used only when
+//!   the store is empty AND the build sets `ALLOW_DEV_IDENTITY=1` (bench reproducibility);
+//!   those identities stay publicly derivable and gated (#23). `BITCHAT_IDENTITY_GEN` /
+//!   `BITCHAT_NICKNAME` remain as the dev-seed/default overrides — see [`IDENTITY_GEN`].
 //! * **The announce timestamp is boot-relative milliseconds.** There is no RTC and no SNTP
 //!   yet, so a stock peer's `±120 s` freshness window (research/03 §7 point 9) will likely
 //!   discard our frames. Nothing here fakes a clock.
@@ -283,14 +285,12 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 // Identity. DEVELOPMENT CONSTANTS — see the module docs.
 // ---------------------------------------------------------------------------
 
-/// X25519 static secret (Noise `s`).
-///
-/// **This is a development constant and it is in the binary.** Every flash of `p5` is the
-/// same bitchat peer, and anyone holding the ELF can impersonate it. The next step is
-/// persistence: generate both secrets from the TRNG on first boot, store them in NVS and
-/// never log them (`docs/STATUS.md` §4 decision 2, and `crates/bitchat-node/src/identity.rs`
-/// says the same). Until then a fixed seed is what makes a run repeatable — the peer ID the
-/// log prints stays the same across flashes, which is what makes two runs comparable.
+/// X25519 static secret (Noise `s`) — **dev-seed material only**. Since #22 the real identity
+/// is loaded from NVS (`identity_init`); these constants are used only when the store is empty
+/// AND the build sets `ALLOW_DEV_IDENTITY=1`, and anyone holding the repo can derive them —
+/// such a binary refuses sessions/DMs (see [`dev_seed_identity`], #23). The historical reason
+/// for a fixed seed was repeatable runs; a persisted identity now provides that, because NVS
+/// survives a reflash.
 /// Identity generation: bump this to present a **different peer**.
 ///
 /// The peer ID is `SHA-256(noise public)[0..8]`, so a different seed is a different peer as far
@@ -1085,6 +1085,180 @@ fn n_group(id: &[u8; 16]) -> ([u8; 32], u32) {
     .unwrap_or(([0u8; 32], 0))
 }
 
+// ---------------------------------------------------------------------------
+// NVS identity store: the Noise static key, the Ed25519 seed and the nickname,
+// in two sectors of the otherwise-unused `nvs` partition, via the host-tested
+// append-only log in `cyd_board::store` (issue #22). The group store keeps the
+// last sector (0xE000) for now; moving it onto this log is a follow-up.
+// ---------------------------------------------------------------------------
+
+/// Offset of the identity log: sectors 0xC000 and 0xD000 of the `nvs` partition
+/// (0x9000..0xF000), which nothing else in this firmware uses.
+const IDENTITY_STORE_OFFSET: u32 = 0xC000;
+/// Two 4 KiB sectors — what `cyd_board::store::Store` wants (`SECTORS = 2`).
+const IDENTITY_STORE_LEN: u32 = 2 * cyd_board::store::SECTOR_LEN as u32;
+
+/// `cyd_board::store::Flash` over the whole internal flash at absolute offsets, via
+/// esp-storage 0.11. Bounds are the device's business; the *region* bounds live in
+/// [`cyd_board::store::Region`] (host-tested), so this adapter stays trivial.
+struct RawFlash(esp_storage::FlashStorage<'static>);
+
+impl cyd_board::store::Flash for RawFlash {
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), cyd_board::store::Error> {
+        self.0
+            .read_nor(offset as u32, buf)
+            .map_err(|_| cyd_board::store::Error::Flash)
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), cyd_board::store::Error> {
+        self.0
+            .write_nor(offset as u32, data)
+            .map_err(|_| cyd_board::store::Error::Flash)
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), cyd_board::store::Error> {
+        self.0
+            .erase(offset as u32, (offset + len) as u32)
+            .map_err(|_| cyd_board::store::Error::Flash)
+    }
+
+    fn len(&self) -> usize {
+        // 4 MB flash; only ever used through a `Region` window, which is what bounds-checks.
+        4 * 1024 * 1024
+    }
+}
+
+type IdentityStore = cyd_board::store::Store<cyd_board::store::Region<RawFlash>>;
+
+static IDENTITY_STORE: NonReentrantMutex<Option<IdentityStore>> = NonReentrantMutex::new(None);
+/// The identity secrets for this boot, filled by [`identity_init`] before [`node_init`].
+static IDENTITY_SECRETS: NonReentrantMutex<([u8; 32], [u8; 32])> =
+    NonReentrantMutex::new(([0u8; 32], [0u8; 32]));
+/// A nickname read from NVS, applied to the node right after [`node_init`].
+static STORED_NICKNAME: NonReentrantMutex<([u8; cyd_board::store::MAX_NICKNAME], usize)> =
+    NonReentrantMutex::new(([0u8; cyd_board::store::MAX_NICKNAME], 0));
+/// True when this boot's identity is the public dev seed — only possible with
+/// `ALLOW_DEV_IDENTITY=1` and an empty store. The #23 session gate keys off this, not off
+/// the build flag alone, so a persisted or TRNG identity is never refused.
+static DEV_SEED_IN_USE: AtomicBool = AtomicBool::new(false);
+/// Set when the nickname changed since the last flash write; flushed on the status tick.
+static NICKNAME_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// The #23 gate: refuse sessions/DMs on a dev-seed identity in a build that did not opt in.
+fn dev_seed_identity() -> bool {
+    DEV_SEED_IN_USE.load(Ordering::SeqCst) && !ALLOW_DEV_IDENTITY
+}
+
+/// Load the identity from NVS, or create and persist one on first boot (#22).
+///
+/// Called from `main` before [`node_init`] — not inside it, for the same stack reason as the
+/// group store: `node_init`'s frame holds the node-sized temporary, and the flash read's call
+/// chain must not sit on top of it. Secrets land in [`IDENTITY_SECRETS`]; a stored nickname in
+/// [`STORED_NICKNAME`].
+fn identity_init() {
+    use cyd_board::store::{Key, Store};
+    let storage =
+        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    let region = cyd_board::store::Region::new(
+        RawFlash(storage),
+        IDENTITY_STORE_OFFSET as usize,
+        IDENTITY_STORE_LEN as usize,
+    );
+    let mut store = match Store::mount(region) {
+        Ok(store) => store,
+        Err(e) => {
+            // Unreadable store: fall back to a fresh TRNG identity in RAM. It is not
+            // persisted, so the next boot tries again — the failure is logged loudly.
+            p5!(
+                "nvs: identity store mount failed ({:?}) — using a non-persisted TRNG identity",
+                e
+            );
+            let rng = Rng::new();
+            let mut noise = [0u8; 32];
+            let mut signing = [0u8; 32];
+            rng.read(&mut noise);
+            rng.read(&mut signing);
+            IDENTITY_SECRETS.with(|s| *s = (noise, signing));
+            return;
+        }
+    };
+    let mut noise = [0u8; 32];
+    let mut signing = [0u8; 32];
+    let have_noise = store.read_into(Key::NoiseStatic, &mut noise).is_ok();
+    let have_signing = store.read_into(Key::SigningSeed, &mut signing).is_ok();
+    if have_noise && have_signing {
+        p5!(
+            "nvs: identity loaded from flash at 0x{:x} (survives reboot and reflash)",
+            IDENTITY_STORE_OFFSET
+        );
+    } else {
+        // First boot, or a torn first write (only one of the two keys present): make a pair.
+        // Dev seeds only when the build explicitly opted in (bench reproducibility across
+        // reflashes — NVS survives a reflash, so they are persisted too); anything else gets
+        // a TRNG identity, which is the permanent fix for #23.
+        if ALLOW_DEV_IDENTITY {
+            let generation = identity_generation();
+            noise = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", generation);
+            signing = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
+            DEV_SEED_IN_USE.store(true, Ordering::SeqCst);
+            p5!(
+                "nvs: empty store — dev-seed identity in use (ALLOW_DEV_IDENTITY=1), persisted (#23); \
+                 the keys are derivable from this public repo"
+            );
+        } else {
+            let rng = Rng::new();
+            rng.read(&mut noise);
+            rng.read(&mut signing);
+            p5!("nvs: empty store — generated a fresh TRNG identity, persisting it (#22)");
+        }
+        if store.write(Key::NoiseStatic, &noise).is_err() {
+            p5!("nvs: could not persist the noise key — the identity resets on reboot");
+        }
+        if store.write(Key::SigningSeed, &signing).is_err() {
+            p5!("nvs: could not persist the signing seed — the identity resets on reboot");
+        }
+    }
+    IDENTITY_SECRETS.with(|s| *s = (noise, signing));
+    // Nickname: the stored value wins over the table/build default; persist the default if
+    // the store has none.
+    let mut nick = [0u8; cyd_board::store::MAX_NICKNAME];
+    match store.read_into(Key::Nickname, &mut nick) {
+        Ok(len) => {
+            STORED_NICKNAME.with(|s| *s = (nick, len));
+            p5!("nvs: nickname loaded from flash");
+        }
+        Err(_) => {
+            if store.write(Key::Nickname, nickname().as_bytes()).is_err() {
+                p5!("nvs: could not persist the nickname");
+            }
+        }
+    }
+    IDENTITY_STORE.with(|slot| *slot = Some(store));
+}
+
+/// Persist the node's current nickname, if it changed (called on the status tick).
+fn nickname_save() {
+    use cyd_board::store::Key;
+    let mut buf = [0u8; cyd_board::store::MAX_NICKNAME];
+    let len = node(|n| {
+        let nick = n.nickname();
+        let len = core::cmp::min(nick.len(), buf.len());
+        buf[..len].copy_from_slice(&nick.as_bytes()[..len]);
+        len
+    })
+    .unwrap_or(0);
+    if len == 0 {
+        return;
+    }
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Nickname, &buf[..len]).is_err()
+        {
+            p5!("nvs: could not persist the nickname");
+        }
+    });
+}
+
 /// The two BLE roles. A role is a *direction*, not a link: the console's `dmc`/`dmp` name it,
 /// and each role owns [`SLOTS`] links.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1427,11 +1601,22 @@ static NODE: NonReentrantMutex<Option<Node>> = NonReentrantMutex::new(None);
 /// Build the node from the development constants. Called once, from `main`, before the role
 /// tasks exist.
 fn node_init() {
-    let generation = identity_generation();
-    let noise_static = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", generation);
-    let signing_seed = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
+    // The secrets came from NVS (`identity_init`, run just before this from `main`) — a
+    // persisted identity, or a fresh TRNG one on first boot; the compiled-in dev seeds are
+    // used only when the build opted in and the store is empty (#22/#23).
+    let (noise_static, signing_seed) = IDENTITY_SECRETS.with(|s| *s);
     let identity = Identity::new(noise_static, &signing_seed, nickname());
     NODE.with(|slot| *slot = Some(Node::new(identity)));
+    // A nickname persisted in NVS (the settings screen's edits survive a reboot) wins over
+    // the table/build default. No flash access here — the value was read in `identity_init`.
+    let (nick, len) = STORED_NICKNAME.with(|s| *s);
+    if len > 0
+        && let Ok(stored) = core::str::from_utf8(&nick[..len])
+        && stored != nickname()
+    {
+        node(|n| n.set_nickname(stored));
+        p5!("nvs: applied the stored nickname {:?}", stored);
+    }
     // NOTE: the flash load is deliberately NOT here. `Node::new` returns the whole node by value,
     // so this frame holds a 12 KiB temporary for the duration of the call; running the flash read
     // inside `node_init` put its own call chain on top of that temporary and wrote past the main
@@ -2270,7 +2455,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             in_len,
             in_head,
         } => {
-            if !ALLOW_DEV_IDENTITY {
+            if dev_seed_identity() {
                 p5!(
                     "noise: dev-seed identity — refusing XX with {:02x?} (build with ALLOW_DEV_IDENTITY=1 to allow; #23)",
                     peer
@@ -2610,7 +2795,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
                 // ±120 s of its own clock (research/03 §7 point 9), which is why the previous
                 // run's well-formed XX message 1 went unanswered.
-                if !ALLOW_DEV_IDENTITY {
+                if dev_seed_identity() {
                     p5!("noise: dev-seed identity — not dialing {:02x?} (#23)", peer);
                     return Action::Nothing;
                 }
@@ -2830,7 +3015,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 {
                     let mut ephemeral = [0u8; 32];
                     Rng::new().read(&mut ephemeral);
-                    if !ALLOW_DEV_IDENTITY {
+                    if dev_seed_identity() {
                         p5!(
                             "noise: dev-seed identity — not dialing {:02x?} after its 0x11 (#23)",
                             peer
@@ -3329,19 +3514,20 @@ async fn main(_spawner: Spawner) {
             p5!("boot: hw sha256 self-test FAILED — hashes are wrong, dedup/peer ids unsafe");
         }
     }
-    if !ALLOW_DEV_IDENTITY {
-        p5!(
-            "boot: WARNING — dev-seed identity in use: the keys are derivable from this public repo, sessions/DMs are refused (#23). Build with ALLOW_DEV_IDENTITY=1 for bench use."
-        );
-    }
-
     // 0. The node first, and for a stack reason rather than a hardware one: `Node::new` returns
     //    the whole node by value, so it exists as a temporary before it is written into the
     //    static, and that temporary is as large as the node. Built here it sits on a `main`
     //    frame that holds nothing else yet; built after `HostResources` and the GATT tables it
     //    overflows the main stack (which is what the first `p5` boot did: sp 21,856 bytes below
     //    the stack bottom, i.e. one node-sized temporary). Nothing in it touches the radio,
-    //    the heap or the scheduler, so the order is free.
+    //    the heap or the scheduler, so the order is free. The identity comes from NVS first
+    //    (#22): `identity_init` only does flash reads through esp-storage, no node temporary.
+    identity_init();
+    if DEV_SEED_IN_USE.load(Ordering::SeqCst) {
+        p5!(
+            "boot: WARNING — dev-seed identity in use: the keys are derivable from this public repo, sessions/DMs are refused without ALLOW_DEV_IDENTITY=1 (#23)."
+        );
+    }
     node_init();
     // Groups the phone invited us to last run, so a reflash does not cost the group its name or
     // key (bench, 2026-12-14: after every flash the dropdown went back to #341C). Here, not inside
@@ -4501,6 +4687,8 @@ fn ui_apply_nick(editing_nick: &mut bool) {
         alloc::string::ToString::to_string(n.nickname())
     })
     .unwrap_or_default();
+    // Persist the new nickname on the next status tick, so a reboot keeps it (#22).
+    NICKNAME_DIRTY.store(true, Ordering::SeqCst);
     ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
     p5!("ui: nickname set to {:?} — re-announcing", applied);
 }
@@ -6024,6 +6212,10 @@ async fn status_loop() {
         // One flash write per status tick at most, no matter how many invites arrived.
         if GROUP_STORE_DIRTY.swap(false, Ordering::SeqCst) {
             group_store_save();
+        }
+        // Same debounce for the nickname (settings screen edits).
+        if NICKNAME_DIRTY.swap(false, Ordering::SeqCst) {
+            nickname_save();
         }
         let s = snapshot();
         let heap = esp_alloc::HEAP.stats();
