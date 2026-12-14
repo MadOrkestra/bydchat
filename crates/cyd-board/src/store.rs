@@ -49,9 +49,9 @@
 //!
 //! [`SECTOR_LEN`] is 4096 bytes, the ESP32 erase block and the size of an ESP-IDF NVS sector.
 //! The log uses [`SECTORS`] = 2 of them, because compaction needs somewhere to write. The
-//! whole record set is 11 + 32 (Noise) + 11 + 32 (signing) + 11 + 24 (nickname) = 121 bytes,
-//! so a sector is ~97 % free for updates when the log is mounted, and compaction happens
-//! roughly every 3.7 KB of appends.
+//! whole record set is 11+32 (Noise) + 11+32 (signing) + 11+24 (nickname) + 4×(11+77) (group
+//! slots) = 473 bytes, so a sector is ~88 % free for updates when the log is mounted, and
+//! compaction happens roughly every 3.6 KB of appends.
 //!
 //! Compaction, in order:
 //!
@@ -120,8 +120,18 @@ pub const SIGNING_SEED_LEN: usize = 32;
 /// repeated here and a test in `bitchat-node` is the place to keep them honest.
 pub const MAX_NICKNAME: usize = 24;
 
-/// Largest payload any key stores: the longest of the three.
-const MAX_PAYLOAD: usize = NOISE_STATIC_LEN;
+/// Longest group name stored with a group, in bytes. Matches
+/// `bitchat_node::group::MAX_GROUP_NAME` (same reason as above).
+pub const MAX_GROUP_NAME: usize = 24;
+
+/// How many group slots the log carries. A bench room never has more groups than that.
+pub const GROUP_SLOTS: usize = 4;
+
+/// One stored group record: id(16) + key(32) + epoch(4, LE) + name_len(1) + name(24).
+pub const GROUP_RECORD_LEN: usize = 16 + 32 + 4 + 1 + MAX_GROUP_NAME;
+
+/// Largest payload any key stores: the longest of the identity keys and a group record.
+const MAX_PAYLOAD: usize = GROUP_RECORD_LEN;
 
 const KEY_LEN: usize = 1;
 const LEN_LEN: usize = 1;
@@ -172,7 +182,8 @@ pub enum Error {
     RegionTooSmall,
 }
 
-/// The three things worth keeping across a power cycle.
+/// The things worth keeping across a power cycle: the identity triple plus one slot per group
+/// (a group record is fixed-width, [`GROUP_RECORD_LEN`], with the name length inside it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Key {
@@ -182,14 +193,33 @@ pub enum Key {
     SigningSeed = 2,
     /// Nickname shown in the announce, UTF-8, at most [`MAX_NICKNAME`] bytes.
     Nickname = 3,
+    /// Group slot 0: id(16) + key(32) + epoch(4 LE) + name_len(1) + name(24).
+    Group0 = 4,
+    /// Group slot 1.
+    Group1 = 5,
+    /// Group slot 2.
+    Group2 = 6,
+    /// Group slot 3.
+    Group3 = 7,
 }
 
 impl Key {
     /// Every key, in a fixed order so a scan or a compaction is deterministic.
-    pub const ALL: [Key; 3] = [Key::NoiseStatic, Key::SigningSeed, Key::Nickname];
+    pub const ALL: [Key; 7] = [
+        Key::NoiseStatic,
+        Key::SigningSeed,
+        Key::Nickname,
+        Key::Group0,
+        Key::Group1,
+        Key::Group2,
+        Key::Group3,
+    ];
 
     /// How many keys there are; the size of the in-RAM index.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 7;
+
+    /// The group slots, in order — what a group-store migration iterates.
+    pub const GROUPS: [Key; GROUP_SLOTS] = [Key::Group0, Key::Group1, Key::Group2, Key::Group3];
 
     /// The byte this key is stored as. Never `0xFF`, which is how a blank slot reads.
     pub const fn as_u8(self) -> u8 {
@@ -203,6 +233,10 @@ impl Key {
             1 => Some(Key::NoiseStatic),
             2 => Some(Key::SigningSeed),
             3 => Some(Key::Nickname),
+            4 => Some(Key::Group0),
+            5 => Some(Key::Group1),
+            6 => Some(Key::Group2),
+            7 => Some(Key::Group3),
             _ => None,
         }
     }
@@ -218,6 +252,10 @@ impl Key {
             Key::NoiseStatic => "noise_static",
             Key::SigningSeed => "signing_seed",
             Key::Nickname => "nickname",
+            Key::Group0 => "group0",
+            Key::Group1 => "group1",
+            Key::Group2 => "group2",
+            Key::Group3 => "group3",
         }
     }
 
@@ -237,6 +275,7 @@ impl Key {
             Key::NoiseStatic => len == NOISE_STATIC_LEN,
             Key::SigningSeed => len == SIGNING_SEED_LEN,
             Key::Nickname => len <= MAX_NICKNAME,
+            Key::Group0 | Key::Group1 | Key::Group2 | Key::Group3 => len == GROUP_RECORD_LEN,
         }
     }
 }
@@ -1386,6 +1425,43 @@ mod tests {
         let mut past = [0u8; 4];
         region.inner.read(0x3000, &mut past).unwrap();
         assert_eq!(past, [ERASED; 4], "the refusal wrote nothing");
+    }
+
+    #[test]
+    fn group_records_round_trip_and_tombstone() {
+        let mut store = Store::mount(MemFlash::<0x4000>::erased()).expect("mount");
+        // One group record: id(16) + key(32) + epoch(4 LE) + name_len(1) + name(24).
+        let mut rec = [0u8; GROUP_RECORD_LEN];
+        rec[..16].copy_from_slice(&[0x7A; 16]);
+        rec[16..48].copy_from_slice(&[0x42; 32]);
+        rec[48..52].copy_from_slice(&7u32.to_le_bytes());
+        rec[52] = 4;
+        rec[53..57].copy_from_slice(b"yolo");
+        store.write(Key::Group0, &rec).expect("write group");
+        store.write(Key::Group2, &rec).expect("write group");
+        // A wrong length is refused, not truncated.
+        assert_eq!(store.write(Key::Group1, &rec[..70]), Err(Error::BadLength));
+
+        let mut back = [0u8; GROUP_RECORD_LEN];
+        assert_eq!(
+            store.read_into(Key::Group0, &mut back),
+            Ok(GROUP_RECORD_LEN)
+        );
+        assert_eq!(&back, &rec);
+        assert_eq!(store.read_into(Key::Group1, &mut back), Err(Error::Absent));
+        assert_eq!(
+            store.read_into(Key::Group2, &mut back),
+            Ok(GROUP_RECORD_LEN)
+        );
+
+        // Tombstone the slot, remount, and it stays gone.
+        store.erase_key(Key::Group2).expect("erase");
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(store.read_into(Key::Group2, &mut back), Err(Error::Absent));
+        assert_eq!(
+            store.read_into(Key::Group0, &mut back),
+            Ok(GROUP_RECORD_LEN)
+        );
     }
 
     #[test]

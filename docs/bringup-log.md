@@ -1423,6 +1423,33 @@ All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6
   tail (310 non-FF bytes), 0xD000 identity log (99 B), 0xE000 group store (magic only).
   The log treats 0xC000 as dirty and appends on the 0xD000 side; phy_init (0xF000) untouched.
 
+## 6zg. Group store on the NVS log (2026-12-14, #24)
+
+The raw 0xE000 sector store is replaced by 77-byte records (id 16 + key 32 + epoch 4 +
+name_len 1 + name 24) under log keys 4–7 in the same 0xC000–0xDFFF region. Verified on both
+boards (`BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1`, espflash 4.7.0):
+
+- c1 `gnew` over UART0 → next status tick logs `group store: wrote 1 group(s) to the NVS
+  log`; flash dump of 0xD000 shows the key=4 record; **reflash + boot logs
+  `group store: loaded [d2,80,…] epoch=0`** — the group survives an app reflash.
+- c2 `gjoin <id> <key>` → `wrote 3 group(s)`; reboot reloads all of them from the log.
+- Legacy migration: a hand-built `CYDGRP01` sector written to c2's 0xE000 booted as
+  `group store: migrated 1 group(s) from the legacy 0xE000 sector into the NVS log, sector
+  erased`; next boot loads it from the log (`name="test"`) and a 0xE000 dump is all 0xFF.
+- Group-name display: a temporary boot log of the room list on c2 showed
+  `("#PUBLIC","public"), ("#test","group"), ("#D280","group")` — invite names render as
+  `#name`, unnamed groups as `#<id prefix>` (debug line removed after the check).
+- Bug found by this test: `group_store_save` originally called `n_group()` inside a `node()`
+  closure, but `NODE` is a `NonReentrantMutex` → `panic: lock is not reentrant` on the first
+  tick after `gnew`. Fixed by reading the key inside the single closure.
+- Test-harness note: on these CH340 boards DTR **high** = EN high = run; dropping DTR holds
+  the board in reset (a python logger that cleared DTR recorded 0 bytes from a healthy
+  board). Keep DTR asserted while logging.
+- Wire-side name propagation (invite `0x06` → `Event::GroupState` name) is host-proven by
+  `a_group_invite_inside_a_session_tables_the_group_by_name` in bitchat-node's loopback
+  tests; boards cannot originate a named invite (pairwise session with the phone app), so
+  board-to-board name propagation is not exercisable with only c1+c2.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

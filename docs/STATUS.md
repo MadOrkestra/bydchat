@@ -14,11 +14,13 @@ flashed twice + rebooted → `nvs: identity loaded from flash at 0xc000` and the
 (`ui: panel init Cyd2Usb`, `BITCHAT_UI=1`). esp-storage note: without its `bytewise-read`
 feature, `read_nor`/`write_nor` refuse unaligned offsets/lengths, so the adapter works word
 by word (read-modify-write, `current & new`); the log's sector erases are already aligned.
-Layout note: nvs sectors 0x9000–0xC000 hold vendor WiFi data, 0xE000 is the group store — the
-log treats 0xC000 as a dirty sector and appends/compacts on the 0xD000 side. Still owed:
-favourites/history record keys, group store onto this log (#24).
+Layout note: nvs sectors 0x9000–0xC000 hold vendor WiFi data — the
+log treats 0xC000 as a dirty sector and appends/compacts on the 0xD000 side. **Proven on
+hardware 2026-12-14 (#24):** the group store also lives on this log now (keys 4–7, 77-byte
+records: id+key+epoch+name), the legacy raw sector at 0xE000 is migrated once and erased.
+Still owed: favourites/history record keys.
 
-**Last updated:** 2026-12-14 (group-state verification). **Creator-signed group invites/key
+**Last updated:** 2026-12-14 (group store on the NVS log, #24, hardware-verified). **Creator-signed group invites/key
 updates (inner `0x06`/`0x07`) are now verified before the key table is touched — issues #17/#18
 closed** (session peer must be the named signer; stored-admin + pinned-key rules for held
 groups; Ed25519 over the v1/v2(/v3) content; creator pin and no epoch regression; `0x25` senders
@@ -369,9 +371,10 @@ peer, and the only reference implementation we can talk to. Plan of record:
    dev seeds are used only when the store is empty AND `ALLOW_DEV_IDENTITY=1`, and such a
    boot is gated (`dev_seed_identity`) and warned about. A persisted identity survives reboot
    *and* reflash. The nickname (settings screen) is persisted the same way, debounced on the
-   status tick. Still owed: favourites/history record keys, moving the group store (0xE000)
-   onto the same log (part of #24), and on-hardware verification that a reboot keeps the peer
-   ID.
+   status tick. **Proven on hardware 2026-12-14 (#24):** `gnew`/`gjoin`/invites persist on the
+   status tick to the NVS log and reload on boot (incl. across reflash); the legacy 0xE000
+   sector is migrated once, then erased. Group names from invites display as `#name` in the
+   room list and survive reboot. Still owed: favourites/history record keys.
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
 4. **Compressed payloads — answered (2026-12-13), by the wire rather than by preference.**
