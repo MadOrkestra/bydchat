@@ -495,6 +495,12 @@ peer, and the only reference implementation we can talk to. Plan of record:
       does not scan for us).
    2. `P5 clock: adopted the peer's time, offset … ms` — the phone stamped a frame and our
       timestamps are now inside its ±120 s window (`clock=synced` in the status line).
+      **2026-12-14 (#28):** the clock is also persisted to the NVS log (`Key::Clock`, saved on
+      the status tick, restored at boot), so a reboot starts synced instead of at ~1970;
+      announces and XX initiation are gated on `clock=synced`. Hardware-verified: reflash
+      boots with `nvs: clock restored from the log … — synced`. Long power-off still needs
+      RTC/SNTP (no RTC on this board) — the residual downtime error is corrected by the first
+      peer sample.
    3. `P5 noise: starting XX with …` then `P5 noise: handshake role=central step=2 …
       established=yes sessions=1` — **XX completed and a session exists.** `step=3` is the
       same thing when the *app* opens the handshake and we answer; `step=1` means we answered

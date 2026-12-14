@@ -1237,6 +1237,49 @@ fn favourite_load() {
     });
 }
 
+/// Restore the last-known wall clock from the NVS log at boot (#28): the offset becomes
+/// `wall - boot_at_save`, so frames we send right after a reboot are stamped in real time
+/// instead of ~1970. Power-off time is not counted (no RTC) — the estimate is stale by the
+/// downtime and the first peer sample beyond jitter corrects it.
+fn clock_load() {
+    use cyd_board::store::Key;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::CLOCK_RECORD_LEN];
+        if store.read_into(Key::Clock, &mut rec) == Ok(cyd_board::store::CLOCK_RECORD_LEN) {
+            let wall = u64::from_le_bytes(rec[..8].try_into().unwrap_or([0; 8]));
+            let boot_at_save = u64::from_le_bytes(rec[8..].try_into().unwrap_or([0; 8]));
+            if wall > 0 && CLOCK.with(|c| c.restore(wall, boot_at_save)) {
+                p5!(
+                    "nvs: clock restored from the log (wall={}, saved at uptime {} ms) — synced",
+                    wall,
+                    boot_at_save
+                );
+            }
+        }
+    });
+}
+
+/// Persist (wall_ms, boot_ms) on the status tick, only while synced (#28).
+fn clock_save() {
+    use cyd_board::store::Key;
+    if !CLOCK.with(|c| c.synced()) {
+        return;
+    }
+    let mut rec = [0u8; cyd_board::store::CLOCK_RECORD_LEN];
+    rec[..8].copy_from_slice(&wall_ms().to_le_bytes());
+    rec[8..].copy_from_slice(&boot_ms().to_le_bytes());
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Clock, &rec).is_err()
+        {
+            p5!("nvs: could not persist the clock");
+        }
+    });
+}
+
 /// Is this peer pinned as a favourite?
 fn is_favourite(id: [u8; 8]) -> bool {
     FAVOURITES.with(|f| f.0[..f.1].contains(&id))
@@ -3032,6 +3075,15 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     p5!("noise: dev-seed identity — not dialing {:02x?} (#23)", peer);
                     return Action::Nothing;
                 }
+                // Unsynced our msg1 would carry a ~1970 stamp and be silently dropped (#28);
+                // the peer's next announce syncs us and then we initiate.
+                if !CLOCK.with(|c| c.synced()) {
+                    p5!(
+                        "noise: clock not synced yet — not starting XX with {:02x?}",
+                        peer
+                    );
+                    return Action::Nothing;
+                }
                 match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
                     Some(Ok(len)) => {
                         HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
@@ -3251,6 +3303,13 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     if dev_seed_identity() {
                         p5!(
                             "noise: dev-seed identity — not dialing {:02x?} after its 0x11 (#23)",
+                            peer
+                        );
+                        return Action::Nothing;
+                    }
+                    if !CLOCK.with(|c| c.synced()) {
+                        p5!(
+                            "noise: clock not synced yet — not answering 0x11 from {:02x?} with XX msg1",
                             peer
                         );
                         return Action::Nothing;
@@ -3767,6 +3826,7 @@ async fn main(_spawner: Spawner) {
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
     group_store_load();
     favourite_load();
+    clock_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
         core::mem::size_of::<Node>()
@@ -6497,6 +6557,12 @@ fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
 }
 
 fn announce_frame(out: &mut [u8]) -> Option<usize> {
+    // Unsynced, our stamp is raw uptime (~1970) and stock peers drop the frame silently
+    // (±120 s window, research/03 §7 point 9). The clock comes from a persisted record
+    // (clock_load, #28) or the first peer announce — until then we listen but stay quiet.
+    if !CLOCK.with(|c| c.synced()) {
+        return None;
+    }
     if STEALTH.load(Ordering::Relaxed) {
         // Stealth mode (settings screen, #21): we still receive and relay, but we do not
         // put our own name on the air.
@@ -6621,6 +6687,9 @@ async fn status_loop() {
         if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
             favourite_save();
         }
+        // Persist the wall clock every tick while synced, so a reboot resumes the real-time
+        // line (#28).
+        clock_save();
         // Same debounce for the nickname (settings screen edits).
         if NICKNAME_DIRTY.swap(false, Ordering::SeqCst) {
             nickname_save();

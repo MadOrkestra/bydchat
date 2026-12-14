@@ -1550,6 +1550,28 @@ Hardware check on c1+c2: DMs `first-dm`, `second-dm` from c2 arrived in order
 needs a mid-flight session drop (the phone's ~25–30 s drops, #16) to trigger — seq carriage
 through push/drain is code-reviewed, display order on the bench confirms the sort.
 
+## 6zo. Clock persisted to the NVS log + sends gated on synced clock (2026-12-14, #28)
+
+The announce/frame timestamp was boot-relative until a peer clock was adopted, so frames
+sent in that window were silently dropped by stock peers (±120 s freshness, research/03 §7
+point 9 — the §6t handshake failure and likely contributor to #16). Fix, two parts:
+
+- `Key::Clock` (9) in the log: wall_ms(8 LE) + boot_ms-at-save(8 LE), saved on every status
+  tick while synced, restored at boot via the new `Clock::restore` (offset = wall −
+  boot_at_save). Power-off time is not counted (no RTC): the estimate is stale by exactly the
+  downtime, and the first peer sample beyond the 5 s jitter threshold corrects it. Host test
+  `restore_reestablishes_the_real_time_line_after_a_reboot`; store test
+  `clock_record_round_trips` (45 cyd-board tests green).
+- Announces (`announce_frame`) and XX initiation (both `begin_handshake` sites) are now
+  gated on `clock synced` — unsynced we listen but stay quiet, instead of sending frames the
+  peer must drop.
+
+Hardware-verified on c1: after one synced run, a reflash boots with
+`nvs: clock restored from the log (wall=1797271325006, saved at uptime 50965 ms) — synced`
+*before* any peer frame, and the next peer sample only trimmed the ~24 s of downtime
+(offset 1797271274041 → 1797271349526). Long-term (RTC/SNTP over WiFi) remains the real fix
+for long power-off; this closes the reboot case.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
