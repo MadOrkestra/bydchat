@@ -50,8 +50,8 @@
 //! [`SECTOR_LEN`] is 4096 bytes, the ESP32 erase block and the size of an ESP-IDF NVS sector.
 //! The log uses [`SECTORS`] = 2 of them, because compaction needs somewhere to write. The
 //! whole record set is 11+32 (Noise) + 11+32 (signing) + 11+24 (nickname) + 4×(11+77) (group
-//! slots) = 473 bytes, so a sector is ~88 % free for updates when the log is mounted, and
-//! compaction happens roughly every 3.6 KB of appends.
+//! slots) + 11+33 (favourites) = 517 bytes, so a sector is ~87 % free for updates when the log
+//! is mounted, and compaction happens roughly every 3.6 KB of appends.
 //!
 //! Compaction, in order:
 //!
@@ -130,6 +130,13 @@ pub const GROUP_SLOTS: usize = 4;
 /// One stored group record: id(16) + key(32) + epoch(4, LE) + name_len(1) + name(24).
 pub const GROUP_RECORD_LEN: usize = 16 + 32 + 4 + 1 + MAX_GROUP_NAME;
 
+/// How many favourite peer slots the log carries. A favourite is a peer id (8 bytes) the user
+/// pinned; upstream uses favourites to decide who gets store-and-forward mail.
+pub const FAVOURITE_SLOTS: usize = 4;
+
+/// One stored favourites record: count(1) + up to [`FAVOURITE_SLOTS`] peer ids (8 each).
+pub const FAVOURITE_RECORD_LEN: usize = 1 + FAVOURITE_SLOTS * 8;
+
 /// Largest payload any key stores: the longest of the identity keys and a group record.
 const MAX_PAYLOAD: usize = GROUP_RECORD_LEN;
 
@@ -201,11 +208,13 @@ pub enum Key {
     Group2 = 6,
     /// Group slot 3.
     Group3 = 7,
+    /// Favourites: count(1) + up to [`FAVOURITE_SLOTS`] peer ids (8 bytes each).
+    Favourites = 8,
 }
 
 impl Key {
     /// Every key, in a fixed order so a scan or a compaction is deterministic.
-    pub const ALL: [Key; 7] = [
+    pub const ALL: [Key; 8] = [
         Key::NoiseStatic,
         Key::SigningSeed,
         Key::Nickname,
@@ -213,10 +222,11 @@ impl Key {
         Key::Group1,
         Key::Group2,
         Key::Group3,
+        Key::Favourites,
     ];
 
     /// How many keys there are; the size of the in-RAM index.
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     /// The group slots, in order — what a group-store migration iterates.
     pub const GROUPS: [Key; GROUP_SLOTS] = [Key::Group0, Key::Group1, Key::Group2, Key::Group3];
@@ -237,6 +247,7 @@ impl Key {
             5 => Some(Key::Group1),
             6 => Some(Key::Group2),
             7 => Some(Key::Group3),
+            8 => Some(Key::Favourites),
             _ => None,
         }
     }
@@ -256,6 +267,7 @@ impl Key {
             Key::Group1 => "group1",
             Key::Group2 => "group2",
             Key::Group3 => "group3",
+            Key::Favourites => "favourites",
         }
     }
 
@@ -276,6 +288,7 @@ impl Key {
             Key::SigningSeed => len == SIGNING_SEED_LEN,
             Key::Nickname => len <= MAX_NICKNAME,
             Key::Group0 | Key::Group1 | Key::Group2 | Key::Group3 => len == GROUP_RECORD_LEN,
+            Key::Favourites => len == FAVOURITE_RECORD_LEN,
         }
     }
 }
@@ -1461,6 +1474,37 @@ mod tests {
         assert_eq!(
             store.read_into(Key::Group0, &mut back),
             Ok(GROUP_RECORD_LEN)
+        );
+    }
+
+    #[test]
+    fn favourites_round_trip_and_tombstone() {
+        let mut store = Store::mount(MemFlash::<0x4000>::erased()).expect("mount");
+        // count(1) + 4 peer ids (8 each); a short count means the tail is unused zeros.
+        let mut rec = [0u8; FAVOURITE_RECORD_LEN];
+        rec[0] = 2;
+        rec[1..9].copy_from_slice(&[0x11; 8]);
+        rec[9..17].copy_from_slice(&[0x22; 8]);
+        store.write(Key::Favourites, &rec).expect("write favs");
+        // A wrong length is refused, not truncated.
+        assert_eq!(
+            store.write(Key::Favourites, &rec[..20]),
+            Err(Error::BadLength)
+        );
+
+        let mut back = [0u8; FAVOURITE_RECORD_LEN];
+        assert_eq!(
+            store.read_into(Key::Favourites, &mut back),
+            Ok(FAVOURITE_RECORD_LEN)
+        );
+        assert_eq!(&back, &rec);
+
+        // Tombstone, remount, and it stays gone.
+        store.erase_key(Key::Favourites).expect("erase");
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(
+            store.read_into(Key::Favourites, &mut back),
+            Err(Error::Absent)
         );
     }
 

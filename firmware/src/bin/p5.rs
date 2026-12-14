@@ -934,6 +934,13 @@ macro_rules! p5 {
 /// Set when the group table changed since the last flash write; the status loop flushes it.
 static GROUP_STORE_DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// The favourite peer ids, in the order they were pinned: count in `.1`, ids in `.0[..count]`.
+static FAVOURITES: NonReentrantMutex<([[u8; 8]; cyd_board::store::FAVOURITE_SLOTS], usize)> =
+    NonReentrantMutex::new(([[0u8; 8]; cyd_board::store::FAVOURITE_SLOTS], 0));
+
+/// Set when the favourites changed since the last flash write; the status loop flushes it.
+static FAVOURITES_DIRTY: AtomicBool = AtomicBool::new(false);
+
 /// The legacy group sector (pre-#24), read once for migration and then erased.
 const LEGACY_GROUP_STORE_OFFSET: u32 = 0xE000;
 const LEGACY_GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
@@ -1141,6 +1148,74 @@ fn group_store_save() {
         }
         p5!("group store: wrote {} group(s) to the NVS log", count);
     });
+}
+
+/// Encode the favourites table as its fixed-width record: count(1) + ids(8 each).
+fn favourite_record_encode(ids: &[[u8; 8]]) -> [u8; cyd_board::store::FAVOURITE_RECORD_LEN] {
+    let mut rec = [0u8; cyd_board::store::FAVOURITE_RECORD_LEN];
+    let count = core::cmp::min(ids.len(), cyd_board::store::FAVOURITE_SLOTS);
+    rec[0] = count as u8;
+    for (i, id) in ids.iter().take(count).enumerate() {
+        rec[1 + i * 8..1 + (i + 1) * 8].copy_from_slice(id);
+    }
+    rec
+}
+
+/// Decode a favourites record into (ids, count). Every byte is untrusted flash: `count` is
+/// bounds-checked before any id is copied, so a corrupt record is skipped, never a panic.
+fn favourite_record_decode(
+    rec: &[u8],
+) -> Option<([[u8; 8]; cyd_board::store::FAVOURITE_SLOTS], usize)> {
+    if rec.len() != cyd_board::store::FAVOURITE_RECORD_LEN {
+        return None;
+    }
+    let count = rec[0] as usize;
+    if count > cyd_board::store::FAVOURITE_SLOTS {
+        return None;
+    }
+    let mut ids = [[0u8; 8]; cyd_board::store::FAVOURITE_SLOTS];
+    for (i, id) in ids.iter_mut().enumerate().take(count) {
+        id.copy_from_slice(&rec[1 + i * 8..1 + (i + 1) * 8]);
+    }
+    Some((ids, count))
+}
+
+/// Persist the favourites table on the status tick, one record for the whole set.
+fn favourite_save() {
+    use cyd_board::store::Key;
+    let rec = FAVOURITES.with(|f| favourite_record_encode(&f.0[..f.1]));
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Favourites, &rec).is_err()
+        {
+            p5!("favourites: could not persist to the NVS log — lives until the next reboot");
+        }
+    });
+}
+
+/// Load the favourites table from the log at boot (#22).
+fn favourite_load() {
+    use cyd_board::store::Key;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::FAVOURITE_RECORD_LEN];
+        if store.read_into(Key::Favourites, &mut rec) == Ok(cyd_board::store::FAVOURITE_RECORD_LEN)
+            && let Some((ids, count)) = favourite_record_decode(&rec)
+        {
+            FAVOURITES.with(|f| {
+                f.0 = ids;
+                f.1 = count;
+            });
+            p5!("favourites: loaded {} from the NVS log", count);
+        }
+    });
+}
+
+/// Is this peer pinned as a favourite?
+fn is_favourite(id: [u8; 8]) -> bool {
+    FAVOURITES.with(|f| f.0[..f.1].contains(&id))
 }
 
 // ---------------------------------------------------------------------------
@@ -3630,6 +3705,7 @@ async fn main(_spawner: Spawner) {
     // key (bench, 2026-12-14: after every flash the dropdown went back to #341C). Here, not inside
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
     group_store_load();
+    favourite_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
         core::mem::size_of::<Node>()
@@ -3870,7 +3946,7 @@ fn console_command(text: &str) {
     match command {
         "" => {}
         "help" => p5!(
-            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | status | announce | help"
+            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | fav <peer-id-hex> | unfav <peer-id-hex> | favs | status | announce | help"
         ),
         "status" => console_status(),
         "announce" => {
@@ -3892,6 +3968,18 @@ fn console_command(text: &str) {
             }
             if let Some(rest) = command.strip_prefix("gdm ") {
                 console_gdm(rest);
+                return;
+            }
+            if command == "favs" {
+                console_favs();
+                return;
+            }
+            if let Some(rest) = command.strip_prefix("fav ") {
+                console_fav(rest, true);
+                return;
+            }
+            if let Some(rest) = command.strip_prefix("unfav ") {
+                console_fav(rest, false);
                 return;
             }
             if let Some(rest) = command.strip_prefix("dmto ") {
@@ -4038,6 +4126,73 @@ fn console_gjoin(rest: &str) {
     } else {
         p5!("console: the group table is full (4)");
     }
+}
+
+/// `fav <16-hex peer id>` / `unfav <16-hex peer id>`: pin or unpin a peer as a favourite. The
+/// set persists in the NVS log on the next status tick (#22) and the room list marks it.
+fn console_fav(rest: &str, add: bool) {
+    let Some(peer) = parse_peer_id(rest.trim()) else {
+        p5!(
+            "console: {:?} is not a peer id (16 hex chars, e.g. e0abb195b8fc219b)",
+            rest.trim()
+        );
+        return;
+    };
+    let changed = FAVOURITES.with(|f| {
+        let count = f.1;
+        if add {
+            if f.0[..count].contains(&peer) {
+                return false;
+            }
+            if count >= cyd_board::store::FAVOURITE_SLOTS {
+                return false;
+            }
+            f.0[count] = peer;
+            f.1 = count + 1;
+            true
+        } else {
+            match f.0[..count].iter().position(|id| *id == peer) {
+                Some(i) => {
+                    f.0.copy_within(i + 1..count, i);
+                    f.1 = count - 1;
+                    true
+                }
+                None => false,
+            }
+        }
+    });
+    if !changed {
+        p5!(
+            "console: {} {:02x?} {}",
+            if add {
+                "favourites full (4) —"
+            } else {
+                "not a favourite —"
+            },
+            peer,
+            "nothing changed"
+        );
+        return;
+    }
+    FAVOURITES_DIRTY.store(true, Ordering::SeqCst);
+    p5!(
+        "console: {} favourite {:02x?} — persisted on the next status tick",
+        if add { "pinned" } else { "unpinned" },
+        peer
+    );
+}
+
+/// `favs`: list the pinned peers.
+fn console_favs() {
+    FAVOURITES.with(|f| {
+        if f.1 == 0 {
+            p5!("console: no favourites (fav <peer-id-hex> to pin one)");
+        } else {
+            for id in &f.0[..f.1] {
+                p5!("console: favourite {:02x?}", id);
+            }
+        }
+    });
 }
 
 /// `gdm <32-hex id> <text>`: seal a group message (frame 0x25) and broadcast it on every live
@@ -4425,7 +4580,12 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
         } else {
             alloc::format!("@{}", nick)
         };
-        out.push((Target::Dm(id), label, String::from("direct")));
+        let detail = if is_favourite(id) {
+            String::from("favourite")
+        } else {
+            String::from("direct")
+        };
+        out.push((Target::Dm(id), label, detail));
     }
     // Groups we can read, then groups we only heard of (their id travels in the clear in a `0x25`
     // envelope). A room is named by its invite; without one it is shown by id, and a room we have no
@@ -6312,6 +6472,10 @@ async fn status_loop() {
         // One flash write per status tick at most, no matter how many invites arrived.
         if GROUP_STORE_DIRTY.swap(false, Ordering::SeqCst) {
             group_store_save();
+        }
+        // Same debounce for the favourites (console `fav`/`unfav`).
+        if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
+            favourite_save();
         }
         // Same debounce for the nickname (settings screen edits).
         if NICKNAME_DIRTY.swap(false, Ordering::SeqCst) {
