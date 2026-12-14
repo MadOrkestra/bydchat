@@ -1525,6 +1525,19 @@ value until a message arrived. Fix: the status tick now bumps `UI_GEN` (`ui_wake
 mark-only repaint of header + open dropdown every 10 s — verified on c1: `ui: mark-only
 repaint` now fires once per status tick (4 ticks / 4 repaints in a 45 s capture).
 
+## 6zm. Peer lifetimes moved to the monotonic clock (2026-12-14)
+
+Bench: the header `(active/total)` flapped — 3/3, then 2/2, then 0/0 — whenever the adopted
+clock offset was re-adopted (c2 logged a 1.79e12 ms offset jump at sync). Cause: the mesh
+stamped peer `last_seen` with `wall_ms()`, so a wall-clock jump made every entry look
+instantly stale and the next expire tick wiped the table. Fix: `on_frame` now takes two
+clocks — `wall_ms` for the ±120 s freshness check only, `mono_ms` (uptime) for dedup,
+reassembly and peer `last_seen`; `expire_peers` and the header counts use `mono_ms`.
+Regression test `a_wall_clock_jump_does_not_age_the_peer_table` (40 node tests green).
+Hardware-verified: c2 adopted a 1.79e12 ms offset mid-run and its count stayed 2/2 — no
+mass expiry; c1 climbed 1/1 → 2/2 → 3/3 and stayed. Related: the status tick now bumps
+UI_GEN so the header repaints every 10 s (§6zl) — without that the count froze at boot.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

@@ -2587,6 +2587,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
     // run for this frame, so the offset is fresh. Mesh expiry keeps `boot_ms()` — monotonic
     // is all it needs.
     let now_ms = wall_ms();
+    let mono_ms = boot_ms();
+    // The mesh gets both clocks: wall for the ±120 s freshness check, monotonic uptime for
+    // every lifetime it keeps (dedup, reassembly, peer last_seen) — a clock re-sync must not
+    // age the whole peer table out at once (bench: header count flapped to 0/0, 2026-12-14).
+    let mono_ms = boot_ms();
 
     // Learn the peer's clock from its stamp before the node reads the frame, so anything we
     // send in this wake-up (a handshake reply, our next announce) is already stamped in its
@@ -2614,7 +2619,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
     // `header did not decode` for a frame that decoded perfectly did.
     let snapshot = FrameSnapshot::of(&frame[..received]);
 
-    let event = match node(|n| n.on_frame(frame, received, now_ms, ephemeral, out)) {
+    let event = match node(|n| n.on_frame(frame, received, now_ms, mono_ms, ephemeral, out)) {
         Some(event) => event,
         None => {
             p5!("node: not initialised — frame dropped");
@@ -4694,7 +4699,9 @@ fn room_name(target: Target) -> alloc::string::String {
 /// key only have no roster, so they show no count.
 fn header_title(target: Target) -> alloc::string::String {
     let name = room_name(target);
-    let now = wall_ms();
+    // Monotonic clock: peer last_seen is stamped in uptime, so a wall-clock jump must not
+    // make everyone look stale.
+    let now = boot_ms();
     let counts: Option<(usize, usize)> = match target {
         Target::Public | Target::Channel(..) => {
             Some(node(|n| n.peer_counts(now)).unwrap_or((0, 0)))
@@ -6429,6 +6436,7 @@ fn log_central_event(event: ConnectionEvent) {
 fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
     let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
     let now_ms = wall_ms();
+    let mono_ms = boot_ms();
     match node(|n| n.announce_rsr(now_ms, &mut preimage, out)) {
         Some(Ok(len)) => Some(len),
         Some(Err(e)) => {
@@ -6453,6 +6461,7 @@ fn announce_frame(out: &mut [u8]) -> Option<usize> {
     // more than 120 s from its own clock, so an uptime-stamped announce is invisible to the
     // brand-new peer that has not stamped a frame for us yet — and once it has, this is right.
     let now_ms = wall_ms();
+    let mono_ms = boot_ms();
     match node(|n| n.announce(now_ms, &mut preimage, out)) {
         Some(Ok(len)) => Some(len),
         Some(Err(e)) => {
@@ -6551,9 +6560,10 @@ async fn status_loop() {
         // key in the table that a later announce from a different device could be checked
         // against. The window is the mesh's own rule; the transport only has to call it, once,
         // with the clock it already passes to `on_frame`.
-        // wall_ms, not boot_ms: the peer table's last_seen stamps come from on_frame's
-        // wall clock, so expiring on boot_ms never fires once the clock is synced.
-        if let Some(gone) = node(|n| n.expire_peers(wall_ms()))
+        // boot_ms, not wall_ms: the peer table's last_seen stamps come from on_frame's
+        // monotonic clock (see node_on_frame), so expiring on wall_ms would age every
+        // peer out at once whenever the adopted clock offset jumps.
+        if let Some(gone) = node(|n| n.expire_peers(boot_ms()))
             && gone > 0
         {
             p5!("peer: {} stale entr(y/ies) expired", gone);

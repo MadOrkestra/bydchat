@@ -97,7 +97,14 @@ fn mutated_radio_frames_never_panic_in_the_router() {
             let n = m.len().min(buf.len());
             buf[..n].copy_from_slice(&m[..n]);
             let mut out = [0u8; 700];
-            let event = alice.on_frame(&mut buf, n, 1_766_000_000_000, [0x77; 32], &mut out);
+            let event = alice.on_frame(
+                &mut buf,
+                n,
+                1_766_000_000_000,
+                1_766_000_000_000,
+                [0x77; 32],
+                &mut out,
+            );
             if matches!(event, Event::Ignored { .. } | Event::Unusable) {
                 ignored += 1;
             }
