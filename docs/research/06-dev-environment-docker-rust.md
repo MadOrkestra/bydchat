@@ -165,7 +165,9 @@ Points that are easy to get wrong:
   tells you nothing — by design (`docs/README.md`, `AGENTS.md` §6).
 - **macOS.** `compose.macos.yaml` resets `devices`/`group_add` with Compose `!reset`
   tags and blanks `ESPFLASH_PORT`; Docker Desktop cannot pass USB serial devices at
-  all, so flashing happens on the host through `flash-host.sh` (§3.2).
+  all, so flashing happens on the host through `flash-host.sh` (§3.2). The `!reset`
+  tag needs Compose ≥ 2.24 — verified on the owner's macOS host with Docker Compose
+  **v5.8.1** (`docker compose version`, 2026-12-14; #32).
 
 ### 2.3 The wrapper: `./dev.sh`
 

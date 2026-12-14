@@ -3715,7 +3715,7 @@ fn console_gnew() {
     let mut key = [0u8; bitchat_node::group::GROUP_KEY_LEN];
     Rng::new().read(&mut id);
     Rng::new().read(&mut key);
-    let g = bitchat_node::Group { id, key, epoch: 0 };
+    let g = bitchat_node::Group::unnamed(id, key, 0);
     if node(|n| n.join_group(g)).unwrap_or(false) {
         p5!(
             "console: new group id={:02x?} key={:02x?} — share both with a peer's gjoin",
@@ -3746,7 +3746,7 @@ fn console_gjoin(rest: &str) {
         p5!("console: id must be 16 bytes (32 hex), key 32 bytes (64 hex)");
         return;
     }
-    let g = bitchat_node::Group { id, key, epoch: 0 };
+    let g = bitchat_node::Group::unnamed(id, key, 0);
     if node(|n| n.join_group(g)).unwrap_or(false) {
         p5!("console: joined group {:02x?} (key stored, epoch 0)", id);
     } else {

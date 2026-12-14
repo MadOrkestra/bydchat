@@ -143,8 +143,11 @@ pub enum Event {
         kind: u8,
         len: usize,
     },
-    /// A group state arrived inside a session: an invite (`0x06`) or a key update (`0x07`).
-    /// The group is now in the key table under this id, and `out[..name_len]` holds its name.
+    /// A group state arrived inside a session and **passed verification**: an invite (`0x06`) or
+    /// a key update (`0x07`) whose signer fingerprint matches the session peer, whose
+    /// creator/admin signature verified (against the pinned key for a group we already held), and
+    /// whose creator/epoch did not regress. The group is now in the key table under this id with
+    /// its roster stored, and `out[..name_len]` holds its name (issues #17/#18).
     GroupState {
         from: [u8; PEER_ID_LEN],
         group_id: [u8; group::GROUP_ID_LEN],
@@ -705,6 +708,15 @@ impl Node {
                 };
             }
         };
+        // Roster check (#18): the AEAD tag and the inner signature both passed, which proves the
+        // payload was authored by `sender_key` — now that key must be on the group's stored
+        // roster. A key-only join (`gjoin`, no invite) has no roster and skips this check.
+        if g.has_roster() && !g.is_member_key(plain.sender_key) {
+            return Event::Ignored {
+                kind: Some(group::TYPE_GROUP_MESSAGE),
+                reason: mesh::Ignored::NotGroupMember,
+            };
+        }
         // `plain` borrows `scratch`; copy what the event and `out` need before returning.
         let mut nickname = [0u8; 32];
         let nickname_len = core::cmp::min(plain.nickname.len(), nickname.len());
@@ -1097,6 +1109,9 @@ impl Node {
                 };
             }
         };
+        // The peer's Noise static key, authenticated by the handshake. Its full SHA-256 is the
+        // fingerprint the group-state checks compare against (upstream `meshFingerprint`).
+        let remote_static = session.remote_static();
 
         let mut plaintext = [0u8; MAX_INNER];
         let len = match session.open(frame.payload, &[], &mut plaintext) {
@@ -1125,42 +1140,113 @@ impl Node {
         }
         out[..inner.body.len()].copy_from_slice(inner.body);
         // A group invite (`0x06`) or key update (`0x07`) is creator-signed group state, and the
-        // only way a board ever learns a group's name and key: it arrives inside a session, so the
-        // sender is authenticated by the handshake that carried it. Upstream also verifies the
-        // roster signature before *changing* a group it already knows; this build takes the key and
-        // the name, which is what makes a group reachable at all (see `group::decode_state`).
+        // only way a board ever learns a group's name, key and roster. It arrives inside a
+        // session, but any radio peer can open an XX — so the session authenticates the sender,
+        // and `on_group_state` verifies the rest (issues #17/#18).
         let is_group_state = inner.kind == bitchat_proto::inner::TYPE_GROUP_INVITE
             || inner.kind == bitchat_proto::inner::TYPE_GROUP_KEY_UPDATE;
-        if is_group_state && let Some(state) = group::decode_state(inner.body) {
-            let mut name_len = state.name.len();
-            if out.len() < name_len {
-                name_len = out.len();
-            }
-            out[..name_len].copy_from_slice(&state.name[..name_len]);
-            let group = group::Group::unnamed(state.id, state.key, state.epoch);
-            // An existing entry is replaced: a key update is a *new* epoch key for a group we
-            // already know, and keeping the old one would leave the group unreadable.
-            match self
-                .groups
-                .iter_mut()
-                .find(|slot| slot.as_ref().map(|g| g.id == state.id).unwrap_or(false))
-            {
-                Some(slot) => *slot = Some(group),
-                None => {
-                    self.join_group(group);
-                }
-            }
-            return Event::GroupState {
-                from: sender,
-                group_id: state.id,
-                epoch: state.epoch,
-                name_len,
-            };
+        if is_group_state {
+            return self.on_group_state(sender, remote_static, inner.body, out);
         }
         Event::Private {
             from: sender,
             kind: inner.kind,
             len: inner.body.len(),
+        }
+    }
+
+    /// A group invite (`0x06`) or key update (`0x07`) from an established session with
+    /// `remote_static`. The full upstream check set (`ChatGroupCoordinator.applyGroupState`,
+    /// read 2026-12-14) before the key table is touched:
+    ///
+    /// 1. the session peer's fingerprint (SHA-256 of its Noise static key) must equal the state's
+    ///    `signerFingerprint` — the session peer must *be* the signer;
+    /// 2. for a group we already hold, the signer must be an admin of the *stored* group
+    ///    (creator ∪ stored admins) and the stored roster's key for that signer is the pinned key
+    ///    the signature must verify against; for a brand-new invite the signer must be the
+    ///    creator or in the state's own admin list;
+    /// 3. the creator/admin Ed25519 signature over the state TLV must verify
+    ///    (`group::verify_state`);
+    /// 4. for an existing group: same creator (fingerprint AND signing key), no epoch regression,
+    ///    and the deterministic equal-epoch tie-break (keep the lexicographically smaller key).
+    ///
+    /// Anything that fails is `Ignored` — never stored, never relayed, never shown. Not
+    /// implemented from upstream: the removal branch (a signed roster that no longer includes us
+    /// tears the group down) — a verified state without us still updates the key here, which only
+    /// the real creator can trigger.
+    fn on_group_state(
+        &mut self,
+        sender: [u8; PEER_ID_LEN],
+        remote_static: [u8; 32],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Event {
+        let reject = |reason: mesh::Ignored| Event::Ignored {
+            kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
+            reason,
+        };
+        let Some(state) = group::decode_state(body) else {
+            return reject(mesh::Ignored::BadInner);
+        };
+        let sender_fp = bitchat_proto::peer_id::fingerprint(&remote_static);
+        if sender_fp != state.signer_fp {
+            // The session peer is not who the state names as its signer.
+            return reject(mesh::Ignored::BadSignature);
+        }
+        let existing = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|g| g.id == state.id)
+            .copied();
+        let (authorized, pinned) = match &existing {
+            Some(g) => (
+                Some((&g.creator_fp, &g.admins[..g.admin_count])),
+                g.signer_key(&state.signer_fp),
+            ),
+            None => (None, None),
+        };
+        if existing.is_some() && pinned.is_none() {
+            // The signer is not in the stored roster at all (upstream drops this too).
+            return reject(mesh::Ignored::BadSignature);
+        }
+        if group::verify_state(&state, authorized, pinned.as_ref()).is_err() {
+            return reject(mesh::Ignored::BadSignature);
+        }
+        if let Some(g) = &existing {
+            let creator_key = group::roster_find(state.roster, &state.creator_fp)
+                .map(|c| c.signing_key)
+                .unwrap_or([0u8; group::SIGNING_KEY_LEN]);
+            if !g.has_same_creator(&state.creator_fp, &creator_key)
+                || state.epoch < g.epoch
+                || (state.epoch == g.epoch && state.key != g.key && state.key > g.key)
+            {
+                return reject(mesh::Ignored::BadSignature);
+            }
+        }
+        let new_group = group::Group::from_state(&state);
+        // The event carries the name for display, truncated to the label column width; the
+        // signature was verified over the full wire name.
+        let mut name_len = core::cmp::min(state.name.len(), group::MAX_GROUP_NAME);
+        if out.len() < name_len {
+            name_len = out.len();
+        }
+        out[..name_len].copy_from_slice(&state.name[..name_len]);
+        match self
+            .groups
+            .iter_mut()
+            .find(|slot| slot.as_ref().map(|g| g.id == state.id).unwrap_or(false))
+        {
+            Some(slot) => *slot = Some(new_group),
+            None => {
+                self.join_group(new_group);
+            }
+        }
+        Event::GroupState {
+            from: sender,
+            group_id: state.id,
+            epoch: state.epoch,
+            name_len,
         }
     }
 

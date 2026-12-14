@@ -2,6 +2,14 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 (group-state verification). **Creator-signed group invites/key
+updates (inner `0x06`/`0x07`) are now verified before the key table is touched — issues #17/#18
+closed** (session peer must be the named signer; stored-admin + pinned-key rules for held
+groups; Ed25519 over the v1/v2(/v3) content; creator pin and no epoch regression; `0x25` senders
+must be on the stored roster). Host-proven with forged-update/regression/non-member tests; esp
+build, clippy `-D warnings`, fmt and all host suites green. Node grew to 14,696 B (budget now
+15 KiB). See the group-invite paragraph below.
+
 **Last updated:** 2026-12-14 (issue-clearing session). PRs: #40 (one-row repaint, double-echo,
 relayed-announce link hang-up), #41 (audit fixes #4/#6/#7/#12), #42 (changelog/releases docs),
 #43 (mesh/node relay+dedup #8/#9/#11/#14/#5), #44 (freshness/signed-leave/XX throttle
@@ -53,12 +61,25 @@ withdrawn while an initiator is armed — the ESP32 controller asserts in `llc.c
 Retransmitted DMs are shown once (`SEEN_DM` ring of (sender, message id)); the delivered receipt
 still goes out on every copy.
 
-**Group discovery takes names now.** The inner `0x06`/`0x07` group state is decoded
-(`group::decode_state`, host-tested): group id, name and epoch key land in the node's key table
-and the name in a firmware-side label table, so the dropdown shows `#yolo` instead of `=7A7A`.
-The creator signature is deliberately not verified yet (the sender is authenticated by the Noise
-session the invite arrived in; a wrong key only yields frames that fail their own AEAD tag) —
-that check, with the roster it needs, is the next step.
+**Group invites are now verified, not just decoded (2026-12-14, issues #17/#18 closed).** The
+inner `0x06`/`0x07` group state is fully parsed (`group::decode_state`: roster blob, creator and
+signer fingerprints, admin list, legacy + v3 signatures) and checked the way upstream's
+`ChatGroupCoordinator.applyGroupState` checks it (`group::verify_state`): the Noise session peer's
+fingerprint must equal the state's `signerFingerprint`; for a held group the signer must be a
+stored admin and match the pinned stored signing key; the creator/admin Ed25519 signature must
+verify over the v1/v2 content (v3 when member routing is present); the creator pin (fingerprint
+AND key) must not change and the epoch must not regress (equal-epoch tie-break on the smaller
+key). Only then does the key/roster land in the table. Opened `0x25` messages are additionally
+checked against the stored roster: a message whose inner `senderSigningKey` is not a member is
+dropped (`Ignored::NotGroupMember`) even though its AEAD tag and inner signature are valid. A
+forged key update over a valid session is refused and the stored key is untouched (host-proven:
+forged update, forged signer attribution, tampered signature, epoch regression, non-member
+sender — `crates/bitchat-node/tests/loopback.rs`). Limits: roster storage is capped at
+`MAX_MEMBERS_PER_GROUP` = 6 per group (Node budget; a bigger group is accepted but only the first
+6 members pass the `0x25` check), wire admin lists at 8, and a key-only `gjoin` group has no
+roster, so it accepts no invite and skips the `0x25` membership check. Upstream's removal branch
+(a signed roster that drops us) is not implemented. The name still lands in the firmware-side
+label table, so the dropdown shows `#yolo` instead of `=7A7A`.
 
 Group invites are confirmed on hardware now: the phone's re-invite arrived as
 `group: invite … epoch=10 name="yolo"`, and a post in #yolo arrived as three fragments, was
@@ -74,8 +95,21 @@ unread dot was a visible flash (`UI_FULL` vs `UI_GEN`, log line `ui: mark-only r
 
 Open: the phone's own link to a board still drops within ~30 s when both boards are in the room
 (the app reports the board "reachable on mesh" but unverified until an XX with it completes);
-`inflated` frames grow the heap a little per frame on the board that relays them (unexplained);
 long messages elide instead of wrapping; unread counts are marks, not numbers.
+
+**The per-`inflated`-frame heap growth is root-caused (2026-12-14, #15):** not a leak in our
+code. `bitchat-node`/`bitchat-mesh`/`bitchat-proto` are `#![no_std]` and allocator-free, so
+`Node::inflate_frame` physically cannot allocate; the p5 rx → relay → send path uses only task
+stack arrays and single static slots (`RELAY`, `STASH`, `OUTBOUND`), and trouble-host 0.8 takes
+its packets from a static pool. The log data agrees: `heap_used` steps up 32–380 B per burst and
+*decreases* again sometimes (`logs/fix-c1-20261214T024107Z.log`: 17,440 → 17,060 at t=140 s), i.e.
+high-water creep of transient allocations, not monotonic growth — +224 B over 133 rx frames on
+c1, +96 B on c2, flat 14,784 B in the idle `hw-*` runs. The transient allocator is the classic
+ESP32 BT binary blob inside esp-radio 1.0.0-rc.0, which mallocs HCI buffers from the same DRAM
+heap; it is outside this repo. Peak observed 17,440 of 32,768 B — ~15 KiB headroom — so the
+practical risk is low; watch `heap_used` in the status line and revisit if esp-radio ships a
+fixed RC. Host guard: `repeated_compressed_frames_are_inflated_but_delivered_once` pins that
+the inflate path retains nothing per frame.
 
 **Last updated:** 2026-12-14 (late session). **The P7 UI is rebuilt and in the live client.**
 `crates/cyd-ui` now owns the whole screen — layout table, hit-testing, drawing — on
@@ -119,7 +153,8 @@ the P7 touch UI runs on the primary board. Touch edge dead zone fixed 2026-12-14
 manufactured one) and **confirmed fixed by the owner on hardware**. Board variants are
 documented in `bringup-log.md` §1c: only the primary `6c:c8:40:5c:54:fc` has a working
 display+touch; both secondary boards are white-screen radio-only nodes. Remaining open
-work is P8: NVS persistence, invite/key-update frames, settings screen, fuzzing, and the
+work is P8: NVS persistence, sending invite/key-update frames (verification is done, #17/#18),
+settings screen (landed in f525cea), fuzzing, and the
 phone's ~25–30 s central-link drops (cause UNVERIFIED). The 2026-12-13 text below is kept
 for provenance. P0/P0.5/P1/P2/P3/P4 pass on hardware; `p5` is a real
 bitchat peer over BLE: it links to the phone, syncs the clock, announces, answers
@@ -272,6 +307,8 @@ peer, and the only reference implementation we can talk to. Plan of record:
 - `sha2` builds `no_std` for `xtensa-esp32-none-elf`; it is the crate's only runtime
   dependency (peer IDs *are* a SHA-256 prefix).
 - `espflash save-image --chip esp32 --flash-size 4mb` accepts the ELF (85 KB app at P0).
+- **`compose.macos.yaml`'s `!reset` tags parse**: owner-reported on macOS 2026-12-14 with
+  Docker Compose **v5.8.1** (`docker compose version`; ≥ 2.24 required — #32 closed).
 
 **Assumed, not verified (do not build on these silently):**
 - ~~`p4` has never run on target~~ — it has, 11/11 on 2026-12-13.
@@ -280,7 +317,6 @@ peer, and the only reference implementation we can talk to. Plan of record:
   once, and with one board and one phone there is no way to find out. Do not depend on it.
 - `esp-radio`'s BLE for `esp32` works: it is what `p3` runs on, and it has been flashed and
   run. What it has *not* been asked to do is hold two links at once (decision 0a).
-- `compose.macos.yaml` uses Compose `!reset` tags → needs Compose ≥ 2.24.
 - The panel controller is still unknown; nothing needs it, but a future panel-specific init
   sequence would.
 
@@ -461,8 +497,9 @@ peer, and the only reference implementation we can talk to. Plan of record:
    received posts log `channel=#…`), and group chats (`0x25` frames with a ChaCha20-Poly1305
    envelope and Ed25519 signatures inside, shared-key table, `gnew`/`gjoin`/`gdm` — verified
    board-to-board: c2 decrypted c1's group message). Still owed by P6/P8: persistence (NVS
-   identity, group keys, favourites) and the invite/key-update (inner 0x06/0x07) path — the
-   console `gjoin` stands in for now.
+   identity, group keys, favourites) — the invite/key-update (inner 0x06/0x07) path is now
+   signature-verified (#17/#18, see the group-invite paragraph at the top of this file), and the
+   console `gjoin` stands in for *sending* invites.
 6. **P7 — done 2026-12-13** (commit after that): the touch UI behind `BITCHAT_UI=1` — peer
    list, message log, on-screen keyboard, SND sends a DM to the tapped peer or a public digest.
    Boots clean with the mesh live; heap lowered to 32 KiB because the UI future shares the main

@@ -104,6 +104,10 @@ pub enum Ignored {
     /// A leave (`0x03`) without a valid signature. Unsigned leaves are not trusted: they would
     /// let any radio peer evict anyone from the table.
     UnsignedLeave,
+    /// A `0x25` group message whose inner `senderSigningKey` is not on the group's stored roster
+    /// (issues #17/#18). The AEAD tag and inner signature both checked out — authorship is proven
+    /// — but the author is not a member, so the message is not displayed.
+    NotGroupMember,
     /// An XX message 1 answered too soon after the last one from the same sender. Any 32-byte
     /// blob reads as a message 1, so without a throttle a flood resets the single incoming
     /// handshake slot at will and starves a real handshake.
