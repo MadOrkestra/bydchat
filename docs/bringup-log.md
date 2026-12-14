@@ -1572,6 +1572,24 @@ Hardware-verified on c1: after one synced run, a reflash boots with
 (offset 1797271274041 → 1797271349526). Long-term (RTC/SNTP over WiFi) remains the real fix
 for long power-off; this closes the reboot case.
 
+## 6zp. Bubble usernames/timestamps + read receipts (2026-12-14, #62)
+
+- Bubbles now carry `@nick ` (public, others' messages) and a `HH:MM` stamp (from the frame's
+  wall timestamp, or wall clock at arrival). `UiLine` keeps `ts: u32` (seconds) and a u64
+  FNV hash of our own DM's message id — deliberately small: the first version with a 16-byte
+  id per line grew UI_LOG past the DRAM/stack budget and crashed at boot with "write to the
+  stack guard value on ProCpu" (the stash comment in p5.rs documents the same constraint).
+- Read receipts (upstream inner 0x02 read / 0x03 delivered, body = message id): we track sent
+  DMs (`SENT_STATUS`, 1=sent/2=delivered/3=read), bump on incoming receipts, send 0x02 when a
+  DM arrives in the open conversation or when the conversation is opened from the dropdown
+  (suppressed in stealth, like upstream). Our own bubbles render ✓/✓✓/ACCENT ✓✓ at the
+  right edge (`Screen::draw_receipt`, polylines — the 5×7 font has no ✓ glyph).
+- Hardware-verified on c1+c2: c2 `dmto` → queued, c1 logged the DM and its delivered receipt
+  came back to c2 (`pm: from=[ed,13,…] delivered receipt for message id …`), note_receipt
+  path exercised, no panic, sessions=1. Read-on-open needs a screen tap (bench-only).
+- Harness note: after `espflash flash` the CH340 leaves the board in reset — a DTR low→high
+  pulse boots it reliably (uart2.py updated).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
