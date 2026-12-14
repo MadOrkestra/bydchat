@@ -47,6 +47,7 @@ if [ -z "${ESPFLASH_PORT:-}" ]; then
     done
 fi
 export ESPFLASH_PORT="${ESPFLASH_PORT:-/dev/ttyACM0}"
+export ALLOW_DEV_IDENTITY="${ALLOW_DEV_IDENTITY:-1}"  # bench builds allow the dev-seed identity; plain cargo builds refuse sessions (#23)
 
 if [ -e "$ESPFLASH_PORT" ]; then
     export DIALOUT_GID="${DIALOUT_GID:-$(stat -c '%g' "$ESPFLASH_PORT" 2>/dev/null || stat -f '%g' "$ESPFLASH_PORT")}"

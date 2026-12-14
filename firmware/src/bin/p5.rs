@@ -444,6 +444,13 @@ fn identity_generation() -> u8 {
 /// 0…29 (last byte `0x62`…`0x7F`) are distinct while generation 30 (`0x80`) clamps to a scalar
 /// another generation already uses — a silent key collision, verified by an independent
 /// computation of the peer IDs (2026-12-13).
+/// Dev-seed builds carry publicly derivable identity keys — anyone who can read this repo
+/// can compute both bench boards' Noise static keys and Ed25519 seeds, complete XX *as*
+/// the board and sign anything the board would sign (issue #23). Sessions are therefore
+/// refused at runtime unless the binary was built with `ALLOW_DEV_IDENTITY=1` (the bench
+/// flow sets it in `dev.sh`; CI and release builds do not).
+const ALLOW_DEV_IDENTITY: bool = option_env!("ALLOW_DEV_IDENTITY").is_some();
+
 fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
     let mut seed = seed;
     seed[31] = seed[31].wrapping_add(generation);
@@ -2263,6 +2270,13 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             in_len,
             in_head,
         } => {
+            if !ALLOW_DEV_IDENTITY {
+                p5!(
+                    "noise: dev-seed identity — refusing XX with {:02x?} (build with ALLOW_DEV_IDENTITY=1 to allow; #23)",
+                    peer
+                );
+                return Action::Nothing;
+            }
             let sessions = node(|n| n.session_count()).unwrap_or(0);
             // `in_len` is what makes a rejected handshake diagnosable: XX message 1 is 32 bytes,
             // message 2 is 96 and message 3 is 64 for a peer that sends an empty payload, so a
@@ -2596,6 +2610,10 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
                 // ±120 s of its own clock (research/03 §7 point 9), which is why the previous
                 // run's well-formed XX message 1 went unanswered.
+                if !ALLOW_DEV_IDENTITY {
+                    p5!("noise: dev-seed identity — not dialing {:02x?} (#23)", peer);
+                    return Action::Nothing;
+                }
                 match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
                     Some(Ok(len)) => {
                         HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
@@ -2812,6 +2830,13 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 {
                     let mut ephemeral = [0u8; 32];
                     Rng::new().read(&mut ephemeral);
+                    if !ALLOW_DEV_IDENTITY {
+                        p5!(
+                            "noise: dev-seed identity — not dialing {:02x?} after its 0x11 (#23)",
+                            peer
+                        );
+                        return Action::Nothing;
+                    }
                     match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
                         Some(Ok(len)) => {
                             HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
@@ -3303,6 +3328,11 @@ async fn main(_spawner: Spawner) {
         } else {
             p5!("boot: hw sha256 self-test FAILED — hashes are wrong, dedup/peer ids unsafe");
         }
+    }
+    if !ALLOW_DEV_IDENTITY {
+        p5!(
+            "boot: WARNING — dev-seed identity in use: the keys are derivable from this public repo, sessions/DMs are refused (#23). Build with ALLOW_DEV_IDENTITY=1 for bench use."
+        );
     }
 
     // 0. The node first, and for a stack reason rather than a hardware one: `Node::new` returns
