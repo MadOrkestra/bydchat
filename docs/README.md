@@ -18,6 +18,7 @@ their own dates.
 | [`releases.md`](releases.md) | Firmware versioning (semver) and the release process: changelog, tag, build flags, flash, verify. Pairs with [`../CHANGELOG.md`](../CHANGELOG.md) at the repo root. |
 | [`HANDOFF.md`](HANDOFF.md) | The P5 private-messaging handoff (2026-12-13): what works on hardware, the still-open offline-queue bug and its evidence, and the next steps to try. |
 | [`bringup-log.md`](bringup-log.md) | The board: identity and MACs, verified pin map (§4b), display and touch measurements (§2, §3), the phase sequence log (§6). **The only authority for pin numbers.** |
+| [`display-and-pins.md`](display-and-pins.md) | The display driver and pin map collected with every build flag (`BITCHAT_UI`/`BITCHAT_PANEL`/`BITCHAT_CAL`/`ALLOW_DEV_IDENTITY`/…), the per-board panel variants (ILI9341 vs CYD2USB ST7789), and the dark/white-screen symptom table. Written 2026-12-14. |
 | [`design-ui.md`](design-ui.md) | The screen: bands, typography, colour tokens, bubbles, the conversation dropdown, the redraw strategy and what each host test guards. The reference for anything drawn on the panel. |
 | [`research/01-hardware-esp32s3-cyd-touch.md`](research/01-hardware-esp32s3-cyd-touch.md) | What "CYD" really is, which boards are ESP32-S3, pin maps for the S3 touch boards, PSRAM/strapping-pin traps, which board to buy — written against the S3, so read it through `08` |
 | [`research/02-rust-on-esp32s3.md`](research/02-rust-on-esp32s3.md) | Rust on the S3: `esp-hal`/`esp-radio` vs `esp-idf-*`, BLE dual role via `trouble-host`, display/touch crates, GUI options, crypto, measured budgets |
@@ -27,6 +28,7 @@ their own dates.
 | [`research/06-dev-environment-docker-rust.md`](research/06-dev-environment-docker-rust.md) | Containerised toolchain: images, caches, udev, USB passthrough, failure modes, and the one-command flow (`./dev.sh`) |
 | [`research/07-sources-and-verification.md`](research/07-sources-and-verification.md) | How the sources were checked, what failed, and what is still unverified |
 | [`research/08-classic-esp32-retarget.md`](research/08-classic-esp32-retarget.md) | **The board is a classic ESP32, not an S3**: what that retires, the no-PSRAM memory budget, BLE 4.2 dual-role risk, toolchain deltas, phase-by-phase changes |
+| [`research/09-threat-model.md`](research/09-threat-model.md) | Dev-seed bench identities are publicly derivable (#23): the attack, the `ALLOW_DEV_IDENTITY` runtime gate, and the NVS fix plan |
 
 There is no other document here. A new file means a new row in the table above
 (`AGENTS.md` §5).

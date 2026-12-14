@@ -250,7 +250,35 @@ checked on the host, not on the glass.
 
 ---
 
-## 10. Deliberate non-goals
+## 10. The settings screen
+
+Added 2026-12-14 (#21). The conversation dropdown's last row is `SETTINGS` — not a
+conversation — and tapping it opens the settings screen in the chat layout: the header
+shows `< SETTINGS` and is the way back, and the log band carries three full-width 22 px
+rows, the same pitch as dropdown rows:
+
+```
+┌────────────────────────────┐
+│ < SETTINGS                 │   tap the header to go back
+├────────────────────────────┤
+│ NICK                    c1 │   tap → keyboard edits the compose line; SEND applies
+│ STEALTH                  off│   tap → toggles (announces suppressed while on)
+│ TTL               -    7  + │   left half of the row −, right half + (wraps 1..=7)
+└────────────────────────────┘
+```
+
+Rules, same as everywhere else:
+
+* **Geometry is data.** `settings_row(i)` is the only rect; `settings_hit` reads it, and the
+  TTL row's hit test splits at the same midline the drawing uses. `settings_taps_match_the_drawn_rows`
+  asserts the two agree, including the header being *not* a row.
+* The settings screen owns the log band: while it is open, an arriving message orders a full
+  frame repaint, never a one-row bubble over the rows.
+* Editing the nickname reuses the compose strip and keyboard exactly like a message; SEND in
+  that mode applies the name (and re-announces) instead of sending.
+* Settings are runtime-only for now; NVS persistence is #22.
+
+## 11. Deliberate non-goals
 
 * **No framebuffer** and therefore no scrolling animation: the log redraws, it does not slide.
 * **No word-wrap yet** — a message longer than the panel is elided. Real chat wants wrapping;

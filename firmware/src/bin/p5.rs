@@ -69,11 +69,13 @@
 //!   compiled in and overridden per build, which on 2026-12-14 flashed both boards with one
 //!   identity — one contact in the app, each board listing the other as itself.
 //!   The historical note below still applies to the seed material:
-//! * **Identity was compiled in.** `NOISE_STATIC` and `SIGNING_SEED` were constants, so every
-//!   flash of this binary is the same peer and the secret is in the image. NVS
-//!   (`docs/STATUS.md` §4 decision 2) is the next step. The generation and the nickname can be
-//!   overridden per build (`BITCHAT_IDENTITY_GEN`, `BITCHAT_NICKNAME`) because two boards on one
-//!   bench must not share a peer ID — see [`IDENTITY_GEN`].
+//! * **Identity was compiled in** — historically. Since 2026-12-14 (`#22`) the Noise static
+//!   key, the Ed25519 seed and the nickname live in two sectors of the `nvs` partition via
+//!   `cyd_board::store`'s append-only log: a persisted identity survives reboot *and*
+//!   reflash, and first boot generates one from the TRNG. The dev seeds are used only when
+//!   the store is empty AND the build sets `ALLOW_DEV_IDENTITY=1` (bench reproducibility);
+//!   those identities stay publicly derivable and gated (#23). `BITCHAT_IDENTITY_GEN` /
+//!   `BITCHAT_NICKNAME` remain as the dev-seed/default overrides — see [`IDENTITY_GEN`].
 //! * **The announce timestamp is boot-relative milliseconds.** There is no RTC and no SNTP
 //!   yet, so a stock peer's `±120 s` freshness window (research/03 §7 point 9) will likely
 //!   discard our frames. Nothing here fakes a clock.
@@ -102,7 +104,7 @@ extern crate alloc;
 use bitchat_node::{Clock, Event, Identity, Node};
 use bitchat_proto::{fragment, frame, inner, private_message, signing};
 use bt_hci::param::FilterDuplicates;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -184,11 +186,15 @@ const HCI_SLOTS: usize = 4;
 /// still leaves ~22 KB unused. The status line prints live use: raise this against
 /// `heap_used=` and the stack figures rather than by guess. NVS/identity persistence will
 /// want heap too.
-// 32 KiB, not 36: the P7 UI future (screen redraw with its formatting temporaries) shares the
-// main stack with the two role loops, and at 36 KiB the UI build tripped the stack guard on
-// ProCpu within seconds of boot (2026-12-13). Runtime heap use is ~15-19 KB, so 32 KiB still
-// leaves ~13 KB free; the trade is documented at the top of this file's memory note.
-const HEAP_BYTES: usize = 32 * 1024;
+// 28 KiB, not 30: the UI log ring grew to full message length (TEXT_LOG 64 → 255, so
+// long messages are not cut on the screen — #68 follow-up), +2.3 KiB of .bss that comes
+// straight off the stack, and the guard tripped at boot at BOTH 32 KiB and 30 KiB heap
+// ("write to the stack guard value", 2026-12-14): the node/NVS boot chain measured
+// ~34.6 KiB deep at the trip, so 30 KiB heap (stack 34,656) was still short. 28 KiB puts
+// .stack at ~36.7 KiB, ~2 KiB over the measured demand. Runtime heap use is ~15-19 KiB,
+// peak seen 17.4 KiB, so ~10 KiB stay free; the trade is documented at the top of this
+// file's memory note, and the status line's heap_used= is the thing to watch.
+const HEAP_BYTES: usize = 28 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
 
@@ -247,9 +253,12 @@ const FRAME_BUF: usize = OUT_BUF;
 /// buffer and rebuilds the frame), so it has to hold the *expanded* payload, not the compressed
 /// one: a stock peer compresses its fragments (`docs/bringup-log.md` §6f) at a 469-byte chunk,
 /// which expands to 13 + 469 = 482 of fragment payload — and a whole compressed frame can expand
-/// to `MAX_FRAME`. 1088 is that ceiling plus a header, and an expansion beyond it is refused as
-/// `Event::Unusable` rather than truncated.
-const OUT_BUF: usize = 1088;
+/// to `MAX_FRAME`. The absolute worst case is a v2 frame with recipient, a 7-hop route, a
+/// signature and a full 512-byte payload: 16 + 8 + 8 + 65 + 64 + 512 = 673 bytes, measured by
+/// `bitchat-proto/tests/maxframe.rs`. 680 is that ceiling plus a little slack, and an expansion
+/// beyond it is refused as `Event::Unusable` rather than truncated. (It was 1088 before
+/// 2026-12-14; the tighter bound saves ~400 B of task stack per link, see issue #37.)
+const OUT_BUF: usize = 680;
 
 /// Our signed announce is put together here before it is sent: a v1 header (22 bytes) +
 /// announce TLVs (~83) + a 64-byte Ed25519 signature ≈ 169 bytes, which is exactly what the
@@ -280,14 +289,12 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 // Identity. DEVELOPMENT CONSTANTS — see the module docs.
 // ---------------------------------------------------------------------------
 
-/// X25519 static secret (Noise `s`).
-///
-/// **This is a development constant and it is in the binary.** Every flash of `p5` is the
-/// same bitchat peer, and anyone holding the ELF can impersonate it. The next step is
-/// persistence: generate both secrets from the TRNG on first boot, store them in NVS and
-/// never log them (`docs/STATUS.md` §4 decision 2, and `crates/bitchat-node/src/identity.rs`
-/// says the same). Until then a fixed seed is what makes a run repeatable — the peer ID the
-/// log prints stays the same across flashes, which is what makes two runs comparable.
+/// X25519 static secret (Noise `s`) — **dev-seed material only**. Since #22 the real identity
+/// is loaded from NVS (`identity_init`); these constants are used only when the store is empty
+/// AND the build sets `ALLOW_DEV_IDENTITY=1`, and anyone holding the repo can derive them —
+/// such a binary refuses sessions/DMs (see [`dev_seed_identity`], #23). The historical reason
+/// for a fixed seed was repeatable runs; a persisted identity now provides that, because NVS
+/// survives a reflash.
 /// Identity generation: bump this to present a **different peer**.
 ///
 /// The peer ID is `SHA-256(noise public)[0..8]`, so a different seed is a different peer as far
@@ -441,6 +448,13 @@ fn identity_generation() -> u8 {
 /// 0…29 (last byte `0x62`…`0x7F`) are distinct while generation 30 (`0x80`) clamps to a scalar
 /// another generation already uses — a silent key collision, verified by an independent
 /// computation of the peer IDs (2026-12-13).
+/// Dev-seed builds carry publicly derivable identity keys — anyone who can read this repo
+/// can compute both bench boards' Noise static keys and Ed25519 seeds, complete XX *as*
+/// the board and sign anything the board would sign (issue #23). Sessions are therefore
+/// refused at runtime unless the binary was built with `ALLOW_DEV_IDENTITY=1` (the bench
+/// flow sets it in `dev.sh`; CI and release builds do not).
+const ALLOW_DEV_IDENTITY: bool = option_env!("ALLOW_DEV_IDENTITY").is_some();
+
 fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
     let mut seed = seed;
     seed[31] = seed[31].wrapping_add(generation);
@@ -730,8 +744,29 @@ struct UiLine {
     target: Target,
     peer: [u8; 8],
     len: usize,
-    text: [u8; 64],
+    /// One message's text, up to the standard content maximum (`TEXT_LOG`, 255). Was 64,
+    /// which cut every longer message mid-word on the screen even though the wire had it
+    /// whole (#68 follow-up). Costs 191 more bytes per slot in .bss, which shares DRAM
+    /// with the main stack — the stack is ~1.9 KB above the size that once halted boot,
+    /// so a boot check on hardware is part of this change's verification.
+    text: [u8; TEXT_LOG],
+    /// Arrival sequence of the frame that produced this line, so the log can be ordered by
+    /// first arrival rather than by when a stashed frame was finally replayed (#3).
+    seq: u32,
+    /// Wall-clock stamp of the frame in seconds (0 = unknown), shown as HH:MM (#62). Kept
+    /// small: UI_LOG lives in .bss, which shares DRAM with the main stack on this board.
+    ts: u32,
+    /// FNV hash of our own DM's message id (0 = not a DM we sent) — drives the receipt mark.
+    id: u64,
 }
+
+/// Monotonic arrival counter: one seq per frame entering [`node_on_frame`].
+static ARRIVAL_SEQ: AtomicU32 = AtomicU32::new(0);
+/// The seq of the frame currently being processed (0 = none); [`ui_push`] stamps lines with it.
+static CURRENT_ARRIVAL: AtomicU32 = AtomicU32::new(0);
+/// Set by the stash drain to a parked frame's original seq, so a replayed frame keeps its
+/// true position in the conversation instead of sorting after newer frames (#3).
+static PENDING_ARRIVAL: AtomicU32 = AtomicU32::new(0);
 
 struct UiLog {
     lines: [Option<UiLine>; 12],
@@ -817,6 +852,15 @@ static UI_GEN: AtomicU32 = AtomicU32::new(0);
 /// the log repainted. Without it the change is only an unread mark, and the header band is enough —
 /// a full repaint for a dot is the whole-screen flash (bench, 2026-12-14).
 static UI_FULL: AtomicBool = AtomicBool::new(false);
+/// Settings-screen state (#21): STEALTH suppresses our announces, OUT_TTL is the TTL on
+/// frames we originate. Both are changed from the touch UI only.
+static STEALTH: AtomicBool = AtomicBool::new(false);
+static OUT_TTL: AtomicU8 = AtomicU8::new(7);
+
+/// The TTL for frames we originate, as set on the settings screen.
+fn out_ttl() -> u8 {
+    OUT_TTL.load(Ordering::Relaxed)
+}
 
 fn ui_wake() {
     UI_GEN.fetch_add(1, Ordering::SeqCst);
@@ -834,6 +878,12 @@ fn ui_generation() -> u32 {
 
 /// Record one delivered message for the screen, in the conversation it belongs to.
 fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
+    ui_push_full(target_in, peer, text, wall_ms(), None);
+}
+
+/// [`ui_push`] with the frame's timestamp and (for our own DMs) its message id, so bubbles
+/// can show HH:MM and a read-receipt mark (#62).
+fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Option<[u8; 16]>) {
     if !UI_ENABLED {
         return;
     }
@@ -844,20 +894,23 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
     if target == Target::Public && text.first() == Some(&b'#') {
         let end = text.iter().position(|&b| b == b' ').unwrap_or(text.len());
         if end > 1 && end <= 24 {
+            // The tag is text[1..end] — end-1 bytes; `end` is the space's index, not the tag's
+            // length (off-by-one here panicked on every `pub #tag text`, found 2026-12-14).
+            let tag_len = end - 1;
             CHANNELS.with(|c| {
                 let known =
                     c.0.iter()
                         .take(c.1)
-                        .any(|(t, l)| *l == end && t[..end] == text[1..end]);
+                        .any(|(t, l)| *l == tag_len && t[..tag_len] == text[1..end]);
                 if !known && c.1 < 4 {
-                    c.0[c.1] = ([0u8; 24], end);
-                    c.0[c.1].0[..end].copy_from_slice(&text[1..end]);
+                    c.0[c.1] = ([0u8; 24], tag_len);
+                    c.0[c.1].0[..tag_len].copy_from_slice(&text[1..end]);
                     c.1 += 1;
                 }
             });
             let mut tag = [0u8; 24];
-            tag[..end].copy_from_slice(&text[1..end]);
-            target = Target::Channel(tag, end);
+            tag[..tag_len].copy_from_slice(&text[1..end]);
+            target = Target::Channel(tag, tag_len);
             body = if end < text.len() {
                 &text[end + 1..]
             } else {
@@ -866,12 +919,24 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         }
     }
     let text = body;
-    let len = core::cmp::min(text.len(), 64);
+    note_activity(target);
+    let len = core::cmp::min(text.len(), TEXT_LOG);
+    // Arrival order, not processing order: a frame replayed from the stash carries its
+    // original seq via CURRENT_ARRIVAL; a local echo (no frame in progress) takes a fresh one.
+    let current = CURRENT_ARRIVAL.load(Ordering::SeqCst);
+    let seq = if current != 0 {
+        current
+    } else {
+        ARRIVAL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    };
     let mut line = UiLine {
         target,
         peer,
         len,
-        text: [0u8; 64],
+        text: [0u8; TEXT_LOG],
+        seq,
+        ts: (ts / 1000) as u32,
+        id: id.map(|i| id_hash(&i)).unwrap_or(0),
     };
     // Shown exactly as it arrived: the old screen uppercased everything because cyd-board's
     // 5×7 font had no lowercase glyphs. The U8g2 face has them (measured: "hello" 26 px,
@@ -902,27 +967,33 @@ macro_rules! p5 {
 }
 
 // ---------------------------------------------------------------------------
-// Group table in flash. A reflash used to wipe every group key and name (they lived in RAM
-// only), so after each flash a board showed #341C again and could not read #yolo until the phone
-// re-sent the invite. esp-hal 1.3 has no NVS API, so the table lives in the last 4 KiB sector of
-// the `nvs` partition (0xE000), which nothing else in this firmware uses. One sector, one magic,
-// a checksum, at most four records — a bench room never has more groups than that.
+// Group table in the NVS log — the same append-only store as the identity (sectors
+// 0xC000–0xDFFF), one [`cyd_board::store::Key::GroupN`] record per group, CRC-checked and
+// torn-write-safe by construction (#24). Before this the table was a hand-rolled raw sector
+// at 0xE000 with an FNV-1a checksum and an unchecked name_len; that sector is migrated once
+// on the first boot that finds no group records in the log, then erased.
+//
+// Record layout, [`cyd_board::store::GROUP_RECORD_LEN`] bytes:
+// id(16) + key(32) + epoch(4, LE) + name_len(1) + name(24, zero-padded).
 // ---------------------------------------------------------------------------
 
-/// Offset of the group-store sector: the tail of the `nvs` partition (0x9000 + 0x6000 - 0x1000).
-const GROUP_STORE_OFFSET: u32 = 0xE000;
-const GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
-/// One stored group: id(16) + key(32) + epoch(4) + name length(1) + name(24).
-const GROUP_RECORD: usize = 16 + 32 + 4 + 1 + bitchat_node::group::MAX_GROUP_NAME;
-const GROUP_STORE_MAX: usize = 4;
-/// Bytes actually used in the sector: magic(8) + count(1) + crc(4) + records, rounded up to a
-/// multiple of 4 so `read_nor`/`write_nor` stay on their word-aligned direct path. The full 4 KiB
-/// sector is only erased, never buffered — a 4 KiB `.bss` buffer cost the main stack its last
-/// 4 KiB and the boot died in `Node::new` (2026-12-14).
-const GROUP_STORE_USED: usize = (13 + GROUP_STORE_MAX * GROUP_RECORD + 3) & !3;
+/// Set when the group table changed since the last flash write; the status loop flushes it.
+static GROUP_STORE_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// FNV-1a, 32-bit: enough to notice a torn write, not a security boundary (the sector is not
-/// secret — the group key inside it is, and it is exactly as protected as it was in RAM).
+/// The favourite peer ids, in the order they were pinned: count in `.1`, ids in `.0[..count]`.
+static FAVOURITES: NonReentrantMutex<([[u8; 8]; cyd_board::store::FAVOURITE_SLOTS], usize)> =
+    NonReentrantMutex::new(([[0u8; 8]; cyd_board::store::FAVOURITE_SLOTS], 0));
+
+/// Set when the favourites changed since the last flash write; the status loop flushes it.
+static FAVOURITES_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// The legacy group sector (pre-#24), read once for migration and then erased.
+const LEGACY_GROUP_STORE_OFFSET: u32 = 0xE000;
+const LEGACY_GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
+const LEGACY_GROUP_STORE_USED: usize =
+    (13 + cyd_board::store::GROUP_SLOTS * cyd_board::store::GROUP_RECORD_LEN + 3) & !3;
+
+/// FNV-1a, 32-bit — only used to validate the legacy sector during the one-time migration.
 fn fnv1a(bytes: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     for b in bytes {
@@ -932,61 +1003,48 @@ fn fnv1a(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// The one store buffer, sized to the used prefix of the sector (not the whole 4 KiB — see
-/// [`GROUP_STORE_USED`]) and in DRAM rather than on a stack: `group_store_load`/`_save` run on
-/// task stacks that are already tight, and a stack array there wrote past the stack guard and
-/// halted both boards (2026-12-14). Word-aligned on purpose — esp-storage's `read_nor`/`write_nor`
-/// fall back to a 4 KiB *stack* buffer when the destination is not word-aligned, which is the
-/// same overflow by another door.
-#[repr(align(4))]
-struct AlignedSector([u8; GROUP_STORE_USED]);
+/// Encode one group as a fixed-width record.
+fn group_record_encode(
+    id: &[u8; 16],
+    key: &[u8; 32],
+    epoch: u32,
+    name: &[u8],
+) -> [u8; cyd_board::store::GROUP_RECORD_LEN] {
+    let mut rec = [0u8; cyd_board::store::GROUP_RECORD_LEN];
+    rec[..16].copy_from_slice(id);
+    rec[16..48].copy_from_slice(key);
+    rec[48..52].copy_from_slice(&epoch.to_le_bytes());
+    let len = core::cmp::min(name.len(), cyd_board::store::MAX_GROUP_NAME);
+    rec[52] = len as u8;
+    rec[53..53 + len].copy_from_slice(&name[..len]);
+    rec
+}
 
-static GROUP_SECTOR: NonReentrantMutex<AlignedSector> =
-    NonReentrantMutex::new(AlignedSector([0xFF; GROUP_STORE_USED]));
+/// One decoded group record.
+type GroupRecord<'a> = ([u8; 16], [u8; 32], u32, &'a [u8]);
 
-/// Read the stored groups into the node and the name table. Called once at boot; a missing or
-/// corrupt sector just means "no groups yet", which is what a fresh board has anyway.
-fn group_store_load() {
-    // `Peripherals::steal()` because the peripheral is otherwise taken by `esp_hal::init`; the
-    // documented "panics if called more than once" is `Flash::new`'s singleton check, which the
-    // steal bypasses, so load and save can each build their own handle.
-    let mut flash =
-        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
-    GROUP_SECTOR.with(|sector| {
-        let sector: &mut [u8; GROUP_STORE_USED] = &mut sector.0;
-        if flash.read_nor(GROUP_STORE_OFFSET, sector).is_err() {
-            p5!("group store: read failed — groups start empty");
-            return;
-        }
-        if &sector[..8] != GROUP_STORE_MAGIC {
-            return; // never written
-        }
-        let count = sector[8] as usize;
-        if count > GROUP_STORE_MAX {
-            return;
-        }
-        let crc_stored = u32::from_le_bytes(sector[9..13].try_into().unwrap_or([0; 4]));
-        if fnv1a(&sector[13..13 + count * GROUP_RECORD]) != crc_stored {
-            p5!("group store: checksum mismatch — groups start empty");
-            return;
-        }
-        for record in sector[13..13 + count * GROUP_RECORD].chunks(GROUP_RECORD) {
-            let mut id = [0u8; 16];
-            id.copy_from_slice(&record[..16]);
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&record[16..48]);
-            let epoch = u32::from_le_bytes(record[48..52].try_into().unwrap_or([0; 4]));
-            let name_len = record[52] as usize;
-            // A flash byte is untrusted input: a torn or corrupt sector must not panic the
-            // boot path (this exact class of bug halted both boards on 2026-12-14).
-            if name_len > GROUP_RECORD - 53 {
-                p5!(
-                    "group store: record name length {} out of bounds — groups start empty",
-                    name_len
-                );
-                return;
-            }
-            let name = &record[53..53 + name_len];
+/// Decode one group record. Every byte is untrusted flash: `name_len` is bounds-checked
+/// before any slice is taken, so a corrupt record is skipped, never a panic (#24).
+fn group_record_decode(rec: &[u8]) -> Option<GroupRecord<'_>> {
+    if rec.len() != cyd_board::store::GROUP_RECORD_LEN {
+        return None;
+    }
+    let name_len = rec[52] as usize;
+    if name_len > cyd_board::store::MAX_GROUP_NAME {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&rec[..16]);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&rec[16..48]);
+    let epoch = u32::from_le_bytes([rec[48], rec[49], rec[50], rec[51]]);
+    Some((id, key, epoch, &rec[53..53 + name_len]))
+}
+
+/// Load one group record from the log into the node and the name table.
+fn load_group_record(rec: &[u8]) -> bool {
+    match group_record_decode(rec) {
+        Some((id, key, epoch, name)) => {
             let group = bitchat_node::Group::unnamed(id, key, epoch);
             if node(|n| n.join_group(group)).unwrap_or(false) {
                 remember_group_name(id, name);
@@ -996,72 +1054,470 @@ fn group_store_load() {
                     epoch,
                     ascii(name)
                 );
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            p5!("group store: a record failed validation — skipped, not panicked on (#24)");
+            false
+        }
+    }
+}
+
+/// Read the stored groups into the node and the name table. Called once at boot, after
+/// [`identity_init`] (the log is mounted there). If the log has no group records but the
+/// legacy 0xE000 sector does, it is imported once and erased.
+fn group_store_load() {
+    use cyd_board::store::Key;
+    let mut loaded = 0usize;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        for key in Key::GROUPS {
+            let mut rec = [0u8; cyd_board::store::GROUP_RECORD_LEN];
+            if store.read_into(key, &mut rec) == Ok(cyd_board::store::GROUP_RECORD_LEN)
+                && load_group_record(&rec)
+            {
+                loaded += 1;
             }
         }
     });
+    if loaded == 0 {
+        legacy_group_store_migrate();
+    }
+    if loaded > 0 {
+        p5!("group store: {} group(s) from the NVS log", loaded);
+    }
 }
 
-/// Write the current group table (node keys + names) back to the sector.
-fn group_store_save() {
+/// One-time migration: if the log has no groups but the legacy 0xE000 sector does, import its
+/// records into the log and erase the sector, so the raw-sector format is gone for good.
+fn legacy_group_store_migrate() {
+    use cyd_board::store::Key;
+    #[repr(align(4))]
+    struct Aligned([u8; LEGACY_GROUP_STORE_USED]);
+    let mut image = Aligned([0xFF; LEGACY_GROUP_STORE_USED]);
     let mut flash =
         esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    // 0xE000 and LEGACY_GROUP_STORE_USED are both multiples of 4, so this stays on
+    // read_nor's word-aligned direct path (no 4 KiB stack buffer).
+    if flash
+        .read_nor(LEGACY_GROUP_STORE_OFFSET, &mut image.0)
+        .is_err()
+        || &image.0[..8] != LEGACY_GROUP_STORE_MAGIC
+    {
+        return; // never written, or unreadable: nothing to migrate
+    }
+    let count = image.0[8] as usize;
+    if count > cyd_board::store::GROUP_SLOTS {
+        return;
+    }
+    let crc_stored = u32::from_le_bytes([image.0[9], image.0[10], image.0[11], image.0[12]]);
+    let end = 13 + count * cyd_board::store::GROUP_RECORD_LEN;
+    if fnv1a(&image.0[13..end]) != crc_stored {
+        p5!("group store: legacy sector checksum mismatch — not migrated");
+        return;
+    }
+    let mut imported = 0usize;
+    for (slot, record) in image.0[13..end]
+        .chunks(cyd_board::store::GROUP_RECORD_LEN)
+        .enumerate()
+    {
+        // load_group_record validates name_len; anything bad is skipped, not panicked on.
+        if let Some((id, key, epoch, name)) = group_record_decode(record)
+            && IDENTITY_STORE.with(|s| {
+                s.as_mut().map(|store| {
+                    store.write(
+                        Key::GROUPS[slot],
+                        &group_record_encode(&id, &key, epoch, name),
+                    )
+                })
+            }) == Some(Ok(()))
+        {
+            let group = bitchat_node::Group::unnamed(id, key, epoch);
+            if node(|n| n.join_group(group)).unwrap_or(false) {
+                remember_group_name(id, name);
+                imported += 1;
+            }
+        }
+    }
+    if imported > 0 {
+        let _ = flash.erase(LEGACY_GROUP_STORE_OFFSET, LEGACY_GROUP_STORE_OFFSET + 4096);
+        p5!(
+            "group store: migrated {} group(s) from the legacy 0xE000 sector into the NVS log, sector erased (#24)",
+            imported
+        );
+    }
+}
+
+/// Write the current group table (node keys + names) back to the log: one record per group
+/// slot in use, tombstones for the slots that are now free.
+fn group_store_save() {
+    use cyd_board::store::Key;
     // Snapshot what is stored: the node's groups and the names beside them.
+    // NB: `node()` is a NonReentrantMutex — read the key inside this one
+    // closure instead of calling n_group(), which would lock it again.
     let groups: alloc::vec::Vec<([u8; 16], [u8; 32], u32)> = node(|n| {
         n.group_ids()
             .copied()
-            .collect::<alloc::vec::Vec<_>>()
-            .into_iter()
             .map(|id| {
-                let g = n_group(&id);
-                (id, g.0, g.1)
+                let (key, epoch) = n
+                    .group_key(&id)
+                    .map(|g| (g.key, g.epoch))
+                    .unwrap_or(([0u8; 32], 0));
+                (id, key, epoch)
             })
             .collect()
     })
     .unwrap_or_default();
-    GROUP_SECTOR.with(|image| {
-        let image: &mut [u8; GROUP_STORE_USED] = &mut image.0;
-        image.fill(0xFF);
-        image[..8].copy_from_slice(GROUP_STORE_MAGIC);
-        let count = core::cmp::min(groups.len(), GROUP_STORE_MAX);
-        image[8] = count as u8;
-        let mut at = 13;
-        for (id, key, epoch) in groups.iter().take(count) {
-            let record = &mut image[at..at + GROUP_RECORD];
-            record[..16].copy_from_slice(id);
-            record[16..48].copy_from_slice(key);
-            record[48..52].copy_from_slice(&epoch.to_le_bytes());
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let count = core::cmp::min(groups.len(), cyd_board::store::GROUP_SLOTS);
+        for (slot, (id, key, epoch)) in groups.iter().take(count).enumerate() {
             let name = group_name(*id).unwrap_or_default();
-            let bytes = name.as_bytes();
-            let len = core::cmp::min(bytes.len(), bitchat_node::group::MAX_GROUP_NAME);
-            record[52] = len as u8;
-            record[53..53 + len].copy_from_slice(&bytes[..len]);
-            at += GROUP_RECORD;
-        }
-        let crc = fnv1a(&image[13..at]);
-        image[9..13].copy_from_slice(&crc.to_le_bytes());
-        if flash
-            .erase(GROUP_STORE_OFFSET, GROUP_STORE_OFFSET + 4096)
-            .is_ok()
-        {
-            if flash.write_nor(GROUP_STORE_OFFSET, image).is_ok() {
-                p5!("group store: wrote {} group(s) to flash", count);
-            } else {
-                p5!("group store: write failed — the table lives until the next reboot");
+            let rec = group_record_encode(id, key, *epoch, name.as_bytes());
+            if store.write(Key::GROUPS[slot], &rec).is_err() {
+                p5!(
+                    "group store: write of slot {} failed — lives until the next reboot",
+                    slot
+                );
             }
-        } else {
-            p5!("group store: erase failed — the table lives until the next reboot");
+        }
+        // Slots beyond the current count are tombstoned so a removed group does not come back.
+        for slot in count..cyd_board::store::GROUP_SLOTS {
+            let _ = store.erase_key(Key::GROUPS[slot]);
+        }
+        p5!("group store: wrote {} group(s) to the NVS log", count);
+    });
+}
+
+/// Encode the favourites table as its fixed-width record: count(1) + ids(8 each).
+fn favourite_record_encode(ids: &[[u8; 8]]) -> [u8; cyd_board::store::FAVOURITE_RECORD_LEN] {
+    let mut rec = [0u8; cyd_board::store::FAVOURITE_RECORD_LEN];
+    let count = core::cmp::min(ids.len(), cyd_board::store::FAVOURITE_SLOTS);
+    rec[0] = count as u8;
+    for (i, id) in ids.iter().take(count).enumerate() {
+        rec[1 + i * 8..1 + (i + 1) * 8].copy_from_slice(id);
+    }
+    rec
+}
+
+/// Decode a favourites record into (ids, count). Every byte is untrusted flash: `count` is
+/// bounds-checked before any id is copied, so a corrupt record is skipped, never a panic.
+fn favourite_record_decode(
+    rec: &[u8],
+) -> Option<([[u8; 8]; cyd_board::store::FAVOURITE_SLOTS], usize)> {
+    if rec.len() != cyd_board::store::FAVOURITE_RECORD_LEN {
+        return None;
+    }
+    let count = rec[0] as usize;
+    if count > cyd_board::store::FAVOURITE_SLOTS {
+        return None;
+    }
+    let mut ids = [[0u8; 8]; cyd_board::store::FAVOURITE_SLOTS];
+    for (i, id) in ids.iter_mut().enumerate().take(count) {
+        id.copy_from_slice(&rec[1 + i * 8..1 + (i + 1) * 8]);
+    }
+    Some((ids, count))
+}
+
+/// Persist the favourites table on the status tick, one record for the whole set.
+fn favourite_save() {
+    use cyd_board::store::Key;
+    let rec = FAVOURITES.with(|f| favourite_record_encode(&f.0[..f.1]));
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Favourites, &rec).is_err()
+        {
+            p5!("favourites: could not persist to the NVS log — lives until the next reboot");
         }
     });
 }
 
-/// One group's key and epoch out of the node, for the store's snapshot.
-fn n_group(id: &[u8; 16]) -> ([u8; 32], u32) {
-    node(|n| {
-        n.group_key(id)
-            .map(|g| (g.key, g.epoch))
-            .unwrap_or(([0u8; 32], 0))
+/// Load the favourites table from the log at boot (#22).
+fn favourite_load() {
+    use cyd_board::store::Key;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::FAVOURITE_RECORD_LEN];
+        if store.read_into(Key::Favourites, &mut rec) == Ok(cyd_board::store::FAVOURITE_RECORD_LEN)
+            && let Some((ids, count)) = favourite_record_decode(&rec)
+        {
+            FAVOURITES.with(|f| {
+                f.0 = ids;
+                f.1 = count;
+            });
+            p5!("favourites: loaded {} from the NVS log", count);
+        }
+    });
+}
+
+/// Restore the last-known wall clock from the NVS log at boot (#28): the offset becomes
+/// `wall - boot_at_save`, so frames we send right after a reboot are stamped in real time
+/// instead of ~1970. Power-off time is not counted (no RTC) — the estimate is stale by the
+/// downtime and the first peer sample beyond jitter corrects it.
+fn clock_load() {
+    use cyd_board::store::Key;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::CLOCK_RECORD_LEN];
+        if store.read_into(Key::Clock, &mut rec) == Ok(cyd_board::store::CLOCK_RECORD_LEN) {
+            let wall = u64::from_le_bytes(rec[..8].try_into().unwrap_or([0; 8]));
+            let boot_at_save = u64::from_le_bytes(rec[8..].try_into().unwrap_or([0; 8]));
+            if wall > 0 && CLOCK.with(|c| c.restore(wall, boot_at_save)) {
+                p5!(
+                    "nvs: clock restored from the log (wall={}, saved at uptime {} ms) — synced",
+                    wall,
+                    boot_at_save
+                );
+            }
+        }
+    });
+}
+
+/// Persist (wall_ms, boot_ms) on the status tick, only while synced (#28).
+fn clock_save() {
+    use cyd_board::store::Key;
+    if !CLOCK.with(|c| c.synced()) {
+        return;
+    }
+    let mut rec = [0u8; cyd_board::store::CLOCK_RECORD_LEN];
+    rec[..8].copy_from_slice(&wall_ms().to_le_bytes());
+    rec[8..].copy_from_slice(&boot_ms().to_le_bytes());
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Clock, &rec).is_err()
+        {
+            p5!("nvs: could not persist the clock");
+        }
+    });
+}
+
+/// Is this peer pinned as a favourite?
+fn is_favourite(id: [u8; 8]) -> bool {
+    FAVOURITES.with(|f| f.0[..f.1].contains(&id))
+}
+
+// ---------------------------------------------------------------------------
+// NVS identity store: the Noise static key, the Ed25519 seed and the nickname,
+// in two sectors of the otherwise-unused `nvs` partition, via the host-tested
+// append-only log in `cyd_board::store` (issue #22). The group store keeps the
+// last sector (0xE000) for now; moving it onto this log is a follow-up.
+// ---------------------------------------------------------------------------
+
+/// Offset of the identity log: sectors 0xC000 and 0xD000 of the `nvs` partition
+/// (0x9000..0xF000), which nothing else in this firmware uses.
+const IDENTITY_STORE_OFFSET: u32 = 0xC000;
+/// Two 4 KiB sectors — what `cyd_board::store::Store` wants (`SECTORS = 2`).
+const IDENTITY_STORE_LEN: u32 = 2 * cyd_board::store::SECTOR_LEN as u32;
+
+/// A word-aligned 4-byte buffer, so `read_nor`/`write_nor` take their direct path
+/// (esp-storage 0.11 without `bytewise-read` refuses unaligned offsets *and* lengths).
+#[repr(align(4))]
+struct Word([u8; 4]);
+
+/// `cyd_board::store::Flash` over the whole internal flash at absolute offsets, via
+/// esp-storage 0.11. The store reads and writes *records* at arbitrary offsets, so this
+/// adapter works word by word: reads pull the containing aligned words, writes do a
+/// read-modify-write per word (`current & new` — NOR programming can only clear bits).
+/// Erase is sector-granular already, which is what the store asks for. Bounds of the
+/// *region* live in [`cyd_board::store::Region`] (host-tested), not here.
+struct RawFlash(esp_storage::FlashStorage<'static>);
+
+impl cyd_board::store::Flash for RawFlash {
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), cyd_board::store::Error> {
+        let mut at = offset;
+        let mut done = 0;
+        while done < buf.len() {
+            let word_off = (at & !3) as u32;
+            let mut word = Word([0u8; 4]);
+            self.0
+                .read_nor(word_off, &mut word.0)
+                .map_err(|_| cyd_board::store::Error::Flash)?;
+            let skip = at & 3;
+            let take = core::cmp::min(4 - skip, buf.len() - done);
+            buf[done..done + take].copy_from_slice(&word.0[skip..skip + take]);
+            at += take;
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), cyd_board::store::Error> {
+        let mut at = offset;
+        let mut done = 0;
+        while done < data.len() {
+            let word_off = (at & !3) as u32;
+            let mut word = Word([0xFF; 4]);
+            self.0
+                .read_nor(word_off, &mut word.0)
+                .map_err(|_| cyd_board::store::Error::Flash)?;
+            let skip = at & 3;
+            let take = core::cmp::min(4 - skip, data.len() - done);
+            for i in 0..take {
+                // NOR rule: programming clears bits only, so the byte that lands is
+                // `current & new`.
+                word.0[skip + i] &= data[done + i];
+            }
+            self.0
+                .write_nor(word_off, &word.0)
+                .map_err(|_| cyd_board::store::Error::Flash)?;
+            at += take;
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), cyd_board::store::Error> {
+        self.0
+            .erase(offset as u32, (offset + len) as u32)
+            .map_err(|_| cyd_board::store::Error::Flash)
+    }
+
+    fn len(&self) -> usize {
+        // 4 MB flash; only ever used through a `Region` window, which is what bounds-checks.
+        4 * 1024 * 1024
+    }
+}
+
+type IdentityStore = cyd_board::store::Store<cyd_board::store::Region<RawFlash>>;
+
+static IDENTITY_STORE: NonReentrantMutex<Option<IdentityStore>> = NonReentrantMutex::new(None);
+/// The identity secrets for this boot, filled by [`identity_init`] before [`node_init`].
+static IDENTITY_SECRETS: NonReentrantMutex<([u8; 32], [u8; 32])> =
+    NonReentrantMutex::new(([0u8; 32], [0u8; 32]));
+/// A nickname read from NVS, applied to the node right after [`node_init`].
+static STORED_NICKNAME: NonReentrantMutex<([u8; cyd_board::store::MAX_NICKNAME], usize)> =
+    NonReentrantMutex::new(([0u8; cyd_board::store::MAX_NICKNAME], 0));
+/// True when this boot's identity is the public dev seed — only possible with
+/// `ALLOW_DEV_IDENTITY=1` and an empty store. The #23 session gate keys off this, not off
+/// the build flag alone, so a persisted or TRNG identity is never refused.
+static DEV_SEED_IN_USE: AtomicBool = AtomicBool::new(false);
+/// Set when the nickname changed since the last flash write; flushed on the status tick.
+static NICKNAME_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// The #23 gate: refuse sessions/DMs on a dev-seed identity in a build that did not opt in.
+fn dev_seed_identity() -> bool {
+    DEV_SEED_IN_USE.load(Ordering::SeqCst) && !ALLOW_DEV_IDENTITY
+}
+
+/// Load the identity from NVS, or create and persist one on first boot (#22).
+///
+/// Called from `main` before [`node_init`] — not inside it, for the same stack reason as the
+/// group store: `node_init`'s frame holds the node-sized temporary, and the flash read's call
+/// chain must not sit on top of it. Secrets land in [`IDENTITY_SECRETS`]; a stored nickname in
+/// [`STORED_NICKNAME`].
+fn identity_init() {
+    use cyd_board::store::{Key, Store};
+    let storage =
+        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    let region = cyd_board::store::Region::new(
+        RawFlash(storage),
+        IDENTITY_STORE_OFFSET as usize,
+        IDENTITY_STORE_LEN as usize,
+    );
+    let mut store = match Store::mount(region) {
+        Ok(store) => store,
+        Err(e) => {
+            // Unreadable store: fall back to a fresh TRNG identity in RAM. It is not
+            // persisted, so the next boot tries again — the failure is logged loudly.
+            p5!(
+                "nvs: identity store mount failed ({:?}) — using a non-persisted TRNG identity",
+                e
+            );
+            let rng = Rng::new();
+            let mut noise = [0u8; 32];
+            let mut signing = [0u8; 32];
+            rng.read(&mut noise);
+            rng.read(&mut signing);
+            IDENTITY_SECRETS.with(|s| *s = (noise, signing));
+            return;
+        }
+    };
+    let mut noise = [0u8; 32];
+    let mut signing = [0u8; 32];
+    let have_noise = store.read_into(Key::NoiseStatic, &mut noise).is_ok();
+    let have_signing = store.read_into(Key::SigningSeed, &mut signing).is_ok();
+    if have_noise && have_signing {
+        p5!(
+            "nvs: identity loaded from flash at 0x{:x} (survives reboot and reflash)",
+            IDENTITY_STORE_OFFSET
+        );
+    } else {
+        // First boot, or a torn first write (only one of the two keys present): make a pair.
+        // Dev seeds only when the build explicitly opted in (bench reproducibility across
+        // reflashes — NVS survives a reflash, so they are persisted too); anything else gets
+        // a TRNG identity, which is the permanent fix for #23.
+        if ALLOW_DEV_IDENTITY {
+            let generation = identity_generation();
+            noise = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", generation);
+            signing = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
+            DEV_SEED_IN_USE.store(true, Ordering::SeqCst);
+            p5!(
+                "nvs: empty store — dev-seed identity in use (ALLOW_DEV_IDENTITY=1), persisted (#23); \
+                 the keys are derivable from this public repo"
+            );
+        } else {
+            let rng = Rng::new();
+            rng.read(&mut noise);
+            rng.read(&mut signing);
+            p5!("nvs: empty store — generated a fresh TRNG identity, persisting it (#22)");
+        }
+        if store.write(Key::NoiseStatic, &noise).is_err() {
+            p5!("nvs: could not persist the noise key — the identity resets on reboot");
+        }
+        if store.write(Key::SigningSeed, &signing).is_err() {
+            p5!("nvs: could not persist the signing seed — the identity resets on reboot");
+        }
+    }
+    IDENTITY_SECRETS.with(|s| *s = (noise, signing));
+    // Nickname: the stored value wins over the table/build default; persist the default if
+    // the store has none.
+    let mut nick = [0u8; cyd_board::store::MAX_NICKNAME];
+    match store.read_into(Key::Nickname, &mut nick) {
+        Ok(len) => {
+            STORED_NICKNAME.with(|s| *s = (nick, len));
+            p5!("nvs: nickname loaded from flash");
+        }
+        Err(_) => {
+            if store.write(Key::Nickname, nickname().as_bytes()).is_err() {
+                p5!("nvs: could not persist the nickname");
+            }
+        }
+    }
+    IDENTITY_STORE.with(|slot| *slot = Some(store));
+}
+
+/// Persist the node's current nickname, if it changed (called on the status tick).
+fn nickname_save() {
+    use cyd_board::store::Key;
+    let mut buf = [0u8; cyd_board::store::MAX_NICKNAME];
+    let len = node(|n| {
+        let nick = n.nickname();
+        let len = core::cmp::min(nick.len(), buf.len());
+        buf[..len].copy_from_slice(&nick.as_bytes()[..len]);
+        len
     })
-    .unwrap_or(([0u8; 32], 0))
+    .unwrap_or(0);
+    if len == 0 {
+        return;
+    }
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Nickname, &buf[..len]).is_err()
+        {
+            p5!("nvs: could not persist the nickname");
+        }
+    });
 }
 
 /// The two BLE roles. A role is a *direction*, not a link: the console's `dmc`/`dmp` name it,
@@ -1348,8 +1804,8 @@ static RELAY: NonReentrantMutex<RelaySlot> = NonReentrantMutex::new(RelaySlot::n
 
 /// Park `bytes` for `for_link`, replacing anything already there.
 ///
-/// One 1088-byte buffer, keyed by destination link rather than by destination role. Two peripheral
-/// slots make a *table* of those buffers sound tidier, but it would put 3.3 KB of `.bss` on a
+/// One [`OUT_BUF`]-sized buffer, keyed by destination link rather than by destination role. Two peripheral
+/// slots make a *table* of those buffers sound tidier, but it would put ~2 KB of `.bss` on a
 /// board where `.bss` and the 46,624-byte main stack share one DRAM region, for a path that has
 /// never carried a frame in anger — so the slot stays single and says out loud when it has to
 /// choose. The destination link drains it on its next [`POLL_PERIOD`] tick (200 ms), which is
@@ -1406,11 +1862,22 @@ static NODE: NonReentrantMutex<Option<Node>> = NonReentrantMutex::new(None);
 /// Build the node from the development constants. Called once, from `main`, before the role
 /// tasks exist.
 fn node_init() {
-    let generation = identity_generation();
-    let noise_static = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", generation);
-    let signing_seed = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
+    // The secrets came from NVS (`identity_init`, run just before this from `main`) — a
+    // persisted identity, or a fresh TRNG one on first boot; the compiled-in dev seeds are
+    // used only when the build opted in and the store is empty (#22/#23).
+    let (noise_static, signing_seed) = IDENTITY_SECRETS.with(|s| *s);
     let identity = Identity::new(noise_static, &signing_seed, nickname());
     NODE.with(|slot| *slot = Some(Node::new(identity)));
+    // A nickname persisted in NVS (the settings screen's edits survive a reboot) wins over
+    // the table/build default. No flash access here — the value was read in `identity_init`.
+    let (nick, len) = STORED_NICKNAME.with(|s| *s);
+    if len > 0
+        && let Ok(stored) = core::str::from_utf8(&nick[..len])
+        && stored != nickname()
+    {
+        node(|n| n.set_nickname(stored));
+        p5!("nvs: applied the stored nickname {:?}", stored);
+    }
     // NOTE: the flash load is deliberately NOT here. `Node::new` returns the whole node by value,
     // so this frame holds a 12 KiB temporary for the duration of the call; running the flash read
     // inside `node_init` put its own call chain on top of that temporary and wrote past the main
@@ -1424,9 +1891,12 @@ fn node<R>(f: impl FnOnce(&mut Node) -> R) -> Option<R> {
     NODE.with(|slot| slot.as_mut().map(f))
 }
 
-/// Longest body text printed on one line. Enough for a chat message, short enough that one
-/// peer cannot bury the log in a single line.
-const TEXT_LOG: usize = 96;
+/// Longest body text kept for the screen and the log line. One message's content is at
+/// most `bitchat_proto::private_message::MAX_CONTENT` (255) bytes in the standard encoding,
+/// so this keeps every standard message whole — the old 96 cut messages mid-word on the
+/// screen (bench: "…when text needs to overflo", #68 follow-up). Content beyond 255 bytes
+/// (the extended encoding) still truncates here; the length printed next to it says so.
+const TEXT_LOG: usize = 255;
 
 /// `requestSync` — link-local, unimplemented in the node, answered here (`research/03` §3.2).
 const TYPE_REQUEST_SYNC: u8 = 0x21;
@@ -1524,6 +1994,137 @@ type DmKey = ([u8; 8], [u8; 16]);
 type SeenDm = ([DmKey; SEEN_DM_SLOTS], usize);
 
 /// Is this message one we have already displayed? Records it when it is new.
+/// One sent-DM receipt record: (peer, message id, status) — 1 = sent, 2 = delivered, 3 = read.
+type SentReceipt = ([u8; 8], u64, u8);
+/// Receipt status of our own sent DMs (#62).
+static SENT_STATUS: NonReentrantMutex<[Option<SentReceipt>; 8]> = NonReentrantMutex::new([None; 8]);
+/// One received-but-unread DM id: (peer, message id) (#62).
+type UnreadDm = ([u8; 8], [u8; 16]);
+/// Received DM ids not yet acknowledged with a read receipt, per peer (#62).
+static RECV_UNREAD: NonReentrantMutex<[Option<UnreadDm>; 8]> = NonReentrantMutex::new([None; 8]);
+
+fn id16(id: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let n = core::cmp::min(id.len(), 16);
+    out[..n].copy_from_slice(&id[..n]);
+    out
+}
+
+/// FNV-1a of a message id, as a compact receipt key (the 8-slot tables make collisions
+/// harmless; the full id still goes on the wire).
+fn id_hash(id: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in id {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Record that we sent DM `id` to `peer` (status = sent).
+fn note_sent(peer: [u8; 8], id: &[u8]) {
+    SENT_STATUS.with(|slots| {
+        if slots
+            .iter()
+            .any(|s| s.is_some_and(|(p, i, _)| p == peer && i == id_hash(id)))
+        {
+            return;
+        }
+        let at = slots.iter().position(|s| s.is_none()).unwrap_or(0);
+        slots[at] = Some((peer, id_hash(id), 1));
+    });
+}
+
+/// A delivered (0x03) / read (0x02) receipt arrived for `id` from `peer`: bump the status.
+fn note_receipt(peer: [u8; 8], kind: u8, id: &[u8]) {
+    let status = if kind == inner::TYPE_READ_RECEIPT {
+        3
+    } else {
+        2
+    };
+    SENT_STATUS.with(|slots| {
+        for s in slots.iter_mut() {
+            if s.is_some_and(|(p, i, _)| p == peer && i == id_hash(id)) {
+                if let Some((_, _, st)) = s.as_mut() {
+                    *st = (*st).max(status);
+                }
+                return;
+            }
+        }
+    });
+    ui_wake();
+}
+
+/// The current receipt status of our own DM `id` to `peer` (0 = unknown).
+fn status_of(peer: [u8; 8], id: &u64) -> u8 {
+    SENT_STATUS.with(|slots| {
+        slots
+            .iter()
+            .flatten()
+            .find(|(p, i, _)| *p == peer && i == id)
+            .map(|(_, _, st)| *st)
+            .unwrap_or(0)
+    })
+}
+
+/// Remember a received DM id until the conversation is opened and a read receipt goes out.
+fn note_unread_dm(peer: [u8; 8], id: &[u8]) {
+    RECV_UNREAD.with(|slots| {
+        if slots
+            .iter()
+            .any(|s| s.is_some_and(|(p, i)| p == peer && i == id16(id)))
+        {
+            return;
+        }
+        let at = slots.iter().position(|s| s.is_none()).unwrap_or(0);
+        slots[at] = Some((peer, id16(id)));
+    });
+}
+
+/// Seal and queue a delivered/read receipt (`kind` = 0x03/0x02) for message id `id` (#62).
+fn send_receipt(peer: &[u8; 8], kind: u8, id: &[u8]) {
+    let mut out = [0u8; OUT_BUF];
+    match node(|n| n.send_private(peer, kind, id, out_ttl(), wall_ms(), &mut out)) {
+        Some(Ok(len)) => {
+            let link = LAST_SESSION.with(|s| *s).map(|(_, l)| l);
+            if let Some(link) = link {
+                let mut frame = [0u8; OUT_BUF];
+                frame[..len].copy_from_slice(&out[..len]);
+                let _ = queue_outbound(link, *peer, &frame[..len]);
+                p5!(
+                    "pm: sent {} receipt to {:02x?} for message id {:02x?}",
+                    if kind == inner::TYPE_READ_RECEIPT {
+                        "read"
+                    } else {
+                        "delivered"
+                    },
+                    peer,
+                    id
+                );
+            }
+        }
+        _ => p5!("pm: could not seal a receipt to {:02x?}", peer),
+    }
+}
+
+/// Opening a DM conversation marks its pending messages read: send 0x02 for each (#62).
+fn send_read_receipts_for(peer: [u8; 8]) {
+    if STEALTH.load(Ordering::Relaxed) {
+        return; // upstream also disables read receipts in stealth mode
+    }
+    RECV_UNREAD.with(|slots| {
+        for s in slots.iter_mut() {
+            if let Some((p, i)) = s
+                && *p == peer
+            {
+                let id = *i;
+                send_receipt(&peer, inner::TYPE_READ_RECEIPT, &id);
+                *s = None;
+            }
+        }
+    });
+}
+
 fn seen_dm_first_time(from: [u8; 8], id: &[u8], id_len: usize) -> bool {
     let mut key_id = [0u8; 16];
     let n = core::cmp::min(id_len, key_id.len());
@@ -1559,6 +2160,8 @@ struct Stash {
     buf: [[u8; STASH_FRAME]; STASH_SLOTS],
     len: [usize; STASH_SLOTS],
     tag: [[u8; 4]; STASH_SLOTS],
+    /// Original arrival seq of each parked frame, so replay keeps send order (#3).
+    seq: [u32; STASH_SLOTS],
     cursor: usize,
 }
 
@@ -1568,6 +2171,7 @@ impl Stash {
             buf: [[0u8; STASH_FRAME]; STASH_SLOTS],
             len: [0; STASH_SLOTS],
             tag: [[0u8; 4]; STASH_SLOTS],
+            seq: [0; STASH_SLOTS],
             cursor: 0,
         }
     }
@@ -1575,7 +2179,7 @@ impl Stash {
     /// Park one whole 0x11 frame. `frame` must be the frame itself (for a reassembled set
     /// that is the rebuilt frame, which the node has already moved to the front of the receive
     /// buffer), not the fragment envelope.
-    fn push(&mut self, frame: &[u8]) {
+    fn push(&mut self, frame: &[u8], seq: u32) {
         if frame.len() > STASH_FRAME {
             return;
         }
@@ -1599,12 +2203,13 @@ impl Stash {
         self.buf[at][..frame.len()].copy_from_slice(frame);
         self.len[at] = frame.len();
         self.tag[at] = tag;
+        self.seq[at] = seq;
         self.cursor = (at + 1) % STASH_SLOTS;
     }
 
     /// Take the oldest parked frame out (a single 512-byte copy, not the whole table — the
     /// drain runs on a role-task stack), or `None` when the stash is empty.
-    fn take_one(&mut self) -> Option<([u8; STASH_FRAME], usize, [u8; 4])> {
+    fn take_one(&mut self) -> Option<([u8; STASH_FRAME], usize, [u8; 4], u32)> {
         let slot = if self.len.iter().all(|l| *l > 0) {
             self.cursor % STASH_SLOTS
         } else {
@@ -1612,9 +2217,10 @@ impl Stash {
         };
         let len = self.len[slot];
         let tag = self.tag[slot];
+        let seq = self.seq[slot];
         let buf = self.buf[slot];
         self.len[slot] = 0;
-        Some((buf, len, tag))
+        Some((buf, len, tag, seq))
     }
 }
 
@@ -1936,10 +2542,13 @@ macro_rules! drain_stash_here {
         // the task stack, so `take_one` hands over a single 512-byte frame.
         loop {
             let taken = STASH.with(|s| s.as_mut().and_then(|stash| stash.take_one()));
-            let (mut buf, len, tag) = match taken {
+            let (mut buf, len, tag, seq) = match taken {
                 Some(t) => t,
                 None => break,
             };
+            // Replay under the frame's original arrival seq, so the UI log orders it where
+            // it was first received, not where the drain happened (#3).
+            PENDING_ARRIVAL.store(seq, Ordering::SeqCst);
             p5!(
                 "stash: retrying a {} byte encrypted frame (nonce {:02x?}) now that a session is up",
                 len,
@@ -2160,7 +2769,11 @@ fn next_message_id() -> [u8; 16] {
 /// [`TEST_DM`] the bench uses to originate one. The frame it produces is a whole `0x11`; whether
 /// it fits one ATT write or needs fragments is the transport's business (`plan_outbound`), not
 /// this function's.
-fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitchat_node::Error> {
+fn seal_text(
+    peer: &[u8; 8],
+    text: &[u8],
+    out: &mut [u8],
+) -> Result<(usize, [u8; 16]), bitchat_node::Error> {
     let msg_id = next_message_id();
     let reply = private_message::PrivateMessage {
         message_id: &msg_id,
@@ -2179,12 +2792,16 @@ fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitch
             peer,
             inner::TYPE_PRIVATE_MESSAGE,
             &tlv[..tlv_len],
-            7,
+            out_ttl(),
             wall_ms(),
             out,
         )
     }) {
-        Some(result) => result,
+        Some(Ok(len)) => {
+            note_sent(*peer, &msg_id);
+            Ok((len, msg_id))
+        }
+        Some(Err(e)) => Err(e),
         None => Err(bitchat_node::Error::BufferTooSmall),
     }
 }
@@ -2205,6 +2822,28 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
     // run for this frame, so the offset is fresh. Mesh expiry keeps `boot_ms()` — monotonic
     // is all it needs.
     let now_ms = wall_ms();
+    // The mesh gets both clocks: wall for the ±120 s freshness check, monotonic uptime for
+    // every lifetime it keeps (dedup, reassembly, peer last_seen) — a clock re-sync must not
+    // age the whole peer table out at once (bench: header count flapped to 0/0, 2026-12-14).
+    let mono_ms = boot_ms();
+    // Arrival stamp for this frame: a parked frame being replayed keeps its original seq
+    // (PENDING_ARRIVAL, set by the stash drain), anything else gets a fresh one. The guard
+    // clears CURRENT_ARRIVAL on every return path, so ui_push outside frame processing
+    // (console echo) takes a fresh seq instead of reusing the last frame's.
+    struct ArrivalGuard;
+    impl Drop for ArrivalGuard {
+        fn drop(&mut self) {
+            CURRENT_ARRIVAL.store(0, Ordering::SeqCst);
+        }
+    }
+    let _arrival_guard = ArrivalGuard;
+    let pending = PENDING_ARRIVAL.swap(0, Ordering::SeqCst);
+    let arrival = if pending != 0 {
+        pending
+    } else {
+        ARRIVAL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    };
+    CURRENT_ARRIVAL.store(arrival, Ordering::SeqCst);
 
     // Learn the peer's clock from its stamp before the node reads the frame, so anything we
     // send in this wake-up (a handshake reply, our next announce) is already stamped in its
@@ -2232,7 +2871,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
     // `header did not decode` for a frame that decoded perfectly did.
     let snapshot = FrameSnapshot::of(&frame[..received]);
 
-    let event = match node(|n| n.on_frame(frame, received, now_ms, ephemeral, out)) {
+    let event = match node(|n| n.on_frame(frame, received, now_ms, mono_ms, ephemeral, out)) {
         Some(event) => event,
         None => {
             p5!("node: not initialised — frame dropped");
@@ -2249,6 +2888,13 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             in_len,
             in_head,
         } => {
+            if dev_seed_identity() {
+                p5!(
+                    "noise: dev-seed identity — refusing XX with {:02x?} (build with ALLOW_DEV_IDENTITY=1 to allow; #23)",
+                    peer
+                );
+                return Action::Nothing;
+            }
             let sessions = node(|n| n.session_count()).unwrap_or(0);
             // `in_len` is what makes a rejected handshake diagnosable: XX message 1 is 32 bytes,
             // message 2 is 96 and message 3 is 64 for a peer that sends an empty payload, so a
@@ -2300,6 +2946,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     &out[..len],
                     len
                 );
+                note_receipt(from, kind, &out[..len]);
                 return Action::Nothing;
             }
             let mut text = [0u8; TEXT_LOG];
@@ -2355,7 +3002,22 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 }
             };
             if seen_dm_first_time(from, &message_id, id_len) {
-                ui_push(Target::Dm(from), from, &text[..n]);
+                ui_push_full(
+                    Target::Dm(from),
+                    from,
+                    &text[..n],
+                    wall_ms(),
+                    Some(id16(&message_id[..id_len])),
+                );
+                // Read receipt: if this conversation is on screen, mark it read now;
+                // otherwise it goes out when the user opens the chat (upstream behavior,
+                // suppressed in stealth mode). #62.
+                let open = SELECTED.with(|s| *s) == Target::Dm(from);
+                if open && !STEALTH.load(Ordering::Relaxed) {
+                    send_receipt(&from, inner::TYPE_READ_RECEIPT, &message_id[..id_len]);
+                } else if !open {
+                    note_unread_dm(from, &message_id[..id_len]);
+                }
                 p5!(
                     "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
                     from,
@@ -2394,7 +3056,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // run, 2026-12-13), so a text that already carries our prefix gets the receipt
             // only.
             if DEV && !text[..n].starts_with(prefix) {
-                match seal_text(&from, &content[..prefix.len() + echo_len], out) {
+                match seal_text(&from, &content[..prefix.len() + echo_len], out).map(|(l, _)| l) {
                     Ok(echo_len) => {
                         if queue_outbound(link, from, &out[..echo_len]) {
                             p5!(
@@ -2418,7 +3080,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     &from,
                     inner::TYPE_DELIVERED,
                     &message_id[..id_len],
-                    7,
+                    out_ttl(),
                     wall_ms(),
                     out,
                 )
@@ -2466,7 +3128,15 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 }
                 _ => ("", ascii(&text[..n])),
             };
-            ui_push(Target::Public, from, &out[..len]);
+            // Our own public post comes back via relay as its digest (the wire carries only
+            // the hash — public rule); the plaintext was already echoed locally by
+            // console_echo, so showing the relayed copy would draw the 64-hex digest as a
+            // second, "hashed" line on the sender's own screen (bench, 2026-12-14).
+            let own = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+            if from != own {
+                let ts = if timestamp != 0 { timestamp } else { wall_ms() };
+                ui_push_full(Target::Public, from, &out[..len], ts, None);
+            }
             if channel.is_empty() {
                 p5!(
                     "public: from={:02x?} ts={} len={} text=\"{}\"",
@@ -2582,6 +3252,19 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
                 // ±120 s of its own clock (research/03 §7 point 9), which is why the previous
                 // run's well-formed XX message 1 went unanswered.
+                if dev_seed_identity() {
+                    p5!("noise: dev-seed identity — not dialing {:02x?} (#23)", peer);
+                    return Action::Nothing;
+                }
+                // Unsynced our msg1 would carry a ~1970 stamp and be silently dropped (#28);
+                // the peer's next announce syncs us and then we initiate.
+                if !CLOCK.with(|c| c.synced()) {
+                    p5!(
+                        "noise: clock not synced yet — not starting XX with {:02x?}",
+                        peer
+                    );
+                    return Action::Nothing;
+                }
                 match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
                     Some(Ok(len)) => {
                         HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
@@ -2615,7 +3298,9 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // group the phone had put us in showed up as `=7A7A` or not at all.
             let name = &out[..core::cmp::min(name_len, out.len())];
             remember_group_name(group_id, name);
-            group_store_save();
+            // Mark dirty, save on the status tick: one 4 KiB sector erase per invite is flash
+            // wear and a tens-of-ms stall in the BLE receive task (#13).
+            GROUP_STORE_DIRTY.store(true, Ordering::SeqCst);
             // A join/invite is a line in the group's own conversation, not just a mark: the roster
             // itself is not decoded yet, so the line names what the state actually said — who sent
             // it and which epoch — rather than guessing "x joined".
@@ -2764,7 +3449,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 {
                     STASH.with(|s| {
                         s.get_or_insert_with(|| alloc::boxed::Box::new(Stash::new()))
-                            .push(&frame[..f.consumed]);
+                            .push(&frame[..f.consumed], CURRENT_ARRIVAL.load(Ordering::SeqCst));
                     });
                 }
                 let sender = sender_id;
@@ -2796,6 +3481,20 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 {
                     let mut ephemeral = [0u8; 32];
                     Rng::new().read(&mut ephemeral);
+                    if dev_seed_identity() {
+                        p5!(
+                            "noise: dev-seed identity — not dialing {:02x?} after its 0x11 (#23)",
+                            peer
+                        );
+                        return Action::Nothing;
+                    }
+                    if !CLOCK.with(|c| c.synced()) {
+                        p5!(
+                            "noise: clock not synced yet — not answering 0x11 from {:02x?} with XX msg1",
+                            peer
+                        );
+                        return Action::Nothing;
+                    }
                     match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
                         Some(Ok(len)) => {
                             HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
@@ -3267,18 +3966,62 @@ async fn main(_spawner: Spawner) {
     // monitor, nothing below it ran and the problem is the console, not BLE.
     p5!("boot: esp-hal init ok (cpu 240MHz, ble_lp_clk=Xtal)");
 
+    // 0a. The hardware SHA-256 accelerator, before anything that hashes (the node's dedup
+    //     tag, peer IDs, public digests, the Noise HKDF all route through
+    //     `bitchat_proto::sha256`, which uses this peripheral when built with `hw-sha` —
+    //     issue #35). The known-answer self-test below must pass before the radio starts:
+    //     a wrong hash would corrupt dedup and peer IDs silently.
+    bitchat_proto::sha256::init_hw(peripherals.SHA);
+    {
+        use bitchat_proto::sha256::{sha256, sha256_parts};
+        // NIST FIPS 180-4: SHA-256("abc").
+        let expect: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        let ok = sha256(b"abc") == expect && sha256_parts(&[b"a", b"b", b"c"]) == expect;
+        // The shape that broke on 2026-12-14 (#65): two parts, 32 + 48 bytes, whose
+        // boundary crosses the engine's 64-byte chunk inside the SECOND part. The old
+        // wrapper discarded `update`'s returned remainder, so every such hash lost its
+        // tail — the Noise transcript hash corrupted on exactly this shape and no
+        // correct peer could complete a handshake with us. "abc" (3 bytes, one part)
+        // cannot catch it; this vector can.
+        let part_a: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let part_b: [u8; 48] = core::array::from_fn(|i| (i + 32) as u8);
+        let expect_multipart: [u8; 32] = [
+            0xc5, 0x67, 0x05, 0xfe, 0xa5, 0xb1, 0x10, 0xb8, 0xdc, 0x63, 0x68, 0x85, 0x33, 0xce,
+            0xd2, 0x11, 0x67, 0xe6, 0x28, 0x01, 0x73, 0x87, 0xc8, 0x85, 0x42, 0x3b, 0x83, 0x5a,
+            0x55, 0xed, 0xd5, 0xef,
+        ];
+        let ok = ok && sha256_parts(&[&part_a, &part_b]) == expect_multipart;
+        if ok {
+            p5!("boot: hw sha256 self-test ok (NIST abc + 32+48 chunk-boundary vectors)");
+        } else {
+            p5!("boot: hw sha256 self-test FAILED — hashes are wrong, dedup/peer ids unsafe");
+        }
+    }
     // 0. The node first, and for a stack reason rather than a hardware one: `Node::new` returns
     //    the whole node by value, so it exists as a temporary before it is written into the
     //    static, and that temporary is as large as the node. Built here it sits on a `main`
     //    frame that holds nothing else yet; built after `HostResources` and the GATT tables it
     //    overflows the main stack (which is what the first `p5` boot did: sp 21,856 bytes below
     //    the stack bottom, i.e. one node-sized temporary). Nothing in it touches the radio,
-    //    the heap or the scheduler, so the order is free.
+    //    the heap or the scheduler, so the order is free. The identity comes from NVS first
+    //    (#22): `identity_init` only does flash reads through esp-storage, no node temporary.
+    identity_init();
+    if DEV_SEED_IN_USE.load(Ordering::SeqCst) {
+        p5!(
+            "boot: WARNING — dev-seed identity in use: the keys are derivable from this public repo, sessions/DMs are refused without ALLOW_DEV_IDENTITY=1 (#23)."
+        );
+    }
     node_init();
     // Groups the phone invited us to last run, so a reflash does not cost the group its name or
     // key (bench, 2026-12-14: after every flash the dropdown went back to #341C). Here, not inside
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
     group_store_load();
+    favourite_load();
+    clock_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
         core::mem::size_of::<Node>()
@@ -3395,8 +4138,17 @@ async fn main(_spawner: Spawner) {
         )
         .expect("display spi")
         .with_sck(peripherals.GPIO14)
-        .with_mosi(peripherals.GPIO13);
+        .with_mosi(peripherals.GPIO13)
+        .with_miso(peripherals.GPIO12);
         let mut display = Display::new(lcd_spi, dc, cs);
+        let id = display.read_id();
+        // RDDID (0x04) on these CYD boards returns garbage (MISO is unreliable/unwired:
+        // c1 read 00 0c 03 pre-init and 02 01 c0 post-init; c2 read 02 02 00 — never the
+        // ST7789's 85 85 52), so the panel is identified functionally, not by ID (#31).
+        p5!(
+            "ui: panel RDDID id={:02x?} (unreliable on this board; ST7789 = 85 85 52)",
+            id
+        );
         let panel = panel();
         p5!(
             "ui: panel init {:?} for mac={:02x?}",
@@ -3516,7 +4268,7 @@ fn console_command(text: &str) {
     match command {
         "" => {}
         "help" => p5!(
-            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | status | announce | help"
+            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | fav <peer-id-hex> | unfav <peer-id-hex> | favs | status | announce | help"
         ),
         "status" => console_status(),
         "announce" => {
@@ -3538,6 +4290,18 @@ fn console_command(text: &str) {
             }
             if let Some(rest) = command.strip_prefix("gdm ") {
                 console_gdm(rest);
+                return;
+            }
+            if command == "favs" {
+                console_favs();
+                return;
+            }
+            if let Some(rest) = command.strip_prefix("fav ") {
+                console_fav(rest, true);
+                return;
+            }
+            if let Some(rest) = command.strip_prefix("unfav ") {
+                console_fav(rest, false);
                 return;
             }
             if let Some(rest) = command.strip_prefix("dmto ") {
@@ -3644,15 +4408,17 @@ fn console_gnew() {
     let mut key = [0u8; bitchat_node::group::GROUP_KEY_LEN];
     Rng::new().read(&mut id);
     Rng::new().read(&mut key);
-    let g = bitchat_node::Group { id, key, epoch: 0 };
+    let g = bitchat_node::Group::unnamed(id, key, 0);
     if node(|n| n.join_group(g)).unwrap_or(false) {
+        // Persist on the next status tick — without this the group lived only in RAM (#24).
+        GROUP_STORE_DIRTY.store(true, Ordering::SeqCst);
         p5!(
             "console: new group id={:02x?} key={:02x?} — share both with a peer's gjoin",
             id,
             key
         );
     } else {
-        p5!("console: the group table is full (4) — groups are not persisted yet");
+        p5!("console: the group table is full (4)");
     }
 }
 
@@ -3675,12 +4441,80 @@ fn console_gjoin(rest: &str) {
         p5!("console: id must be 16 bytes (32 hex), key 32 bytes (64 hex)");
         return;
     }
-    let g = bitchat_node::Group { id, key, epoch: 0 };
+    let g = bitchat_node::Group::unnamed(id, key, 0);
     if node(|n| n.join_group(g)).unwrap_or(false) {
+        GROUP_STORE_DIRTY.store(true, Ordering::SeqCst);
         p5!("console: joined group {:02x?} (key stored, epoch 0)", id);
     } else {
         p5!("console: the group table is full (4)");
     }
+}
+
+/// `fav <16-hex peer id>` / `unfav <16-hex peer id>`: pin or unpin a peer as a favourite. The
+/// set persists in the NVS log on the next status tick (#22) and the room list marks it.
+fn console_fav(rest: &str, add: bool) {
+    let Some(peer) = parse_peer_id(rest.trim()) else {
+        p5!(
+            "console: {:?} is not a peer id (16 hex chars, e.g. e0abb195b8fc219b)",
+            rest.trim()
+        );
+        return;
+    };
+    let changed = FAVOURITES.with(|f| {
+        let count = f.1;
+        if add {
+            if f.0[..count].contains(&peer) {
+                return false;
+            }
+            if count >= cyd_board::store::FAVOURITE_SLOTS {
+                return false;
+            }
+            f.0[count] = peer;
+            f.1 = count + 1;
+            true
+        } else {
+            match f.0[..count].iter().position(|id| *id == peer) {
+                Some(i) => {
+                    f.0.copy_within(i + 1..count, i);
+                    f.1 = count - 1;
+                    true
+                }
+                None => false,
+            }
+        }
+    });
+    if !changed {
+        p5!(
+            "console: {} {:02x?} {}",
+            if add {
+                "favourites full (4) —"
+            } else {
+                "not a favourite —"
+            },
+            peer,
+            "nothing changed"
+        );
+        return;
+    }
+    FAVOURITES_DIRTY.store(true, Ordering::SeqCst);
+    p5!(
+        "console: {} favourite {:02x?} — persisted on the next status tick",
+        if add { "pinned" } else { "unpinned" },
+        peer
+    );
+}
+
+/// `favs`: list the pinned peers.
+fn console_favs() {
+    FAVOURITES.with(|f| {
+        if f.1 == 0 {
+            p5!("console: no favourites (fav <peer-id-hex> to pin one)");
+        } else {
+            for id in &f.0[..f.1] {
+                p5!("console: favourite {:02x?}", id);
+            }
+        }
+    });
 }
 
 /// `gdm <32-hex id> <text>`: seal a group message (frame 0x25) and broadcast it on every live
@@ -3705,7 +4539,16 @@ fn console_gdm(rest: &str) {
     let mut nonce = [0u8; bitchat_node::group::NONCE_LEN];
     Rng::new().read(&mut nonce);
     let mut frame = [0u8; OUT_BUF];
-    let len = match node(|n| n.send_group(&id, text.as_bytes(), 7, wall_ms(), &nonce, &mut frame)) {
+    let len = match node(|n| {
+        n.send_group(
+            &id,
+            text.as_bytes(),
+            out_ttl(),
+            wall_ms(),
+            &nonce,
+            &mut frame,
+        )
+    }) {
         Some(Ok(len)) => len,
         Some(Err(e)) => {
             p5!(
@@ -3787,18 +4630,25 @@ fn console_pub(rest: &str) {
 
     let mut preimage = [0u8; 2048];
     let mut frame = [0u8; OUT_BUF];
-    let len =
-        match node(|n| n.send_public(&body[..body_len], wall_ms(), 7, &mut preimage, &mut frame)) {
-            Some(Ok(len)) => len,
-            Some(Err(e)) => {
-                p5!("console: could not build the public frame: {:?}", e);
-                return;
-            }
-            None => {
-                p5!("console: the node is not initialised");
-                return;
-            }
-        };
+    let len = match node(|n| {
+        n.send_public(
+            &body[..body_len],
+            wall_ms(),
+            out_ttl(),
+            &mut preimage,
+            &mut frame,
+        )
+    }) {
+        Some(Ok(len)) => len,
+        Some(Err(e)) => {
+            p5!("console: could not build the public frame: {:?}", e);
+            return;
+        }
+        None => {
+            p5!("console: the node is not initialised");
+            return;
+        }
+    };
     // A public post goes out on every live link at once; peers relay it onward (TTL-1).
     let mut queued = 0;
     let mut index = 0;
@@ -3833,8 +4683,12 @@ fn console_pub(rest: &str) {
 /// conversation. What is *typed* is drawn on our own screen only — what leaves the board is
 /// unchanged (a digest for anything public), same rule as `ui_send`'s echo.
 fn console_echo(target: Target, body: &str) {
+    console_echo_id(target, body, None);
+}
+
+fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
-    ui_push(target, ours, body.as_bytes());
+    ui_push_full(target, ours, body.as_bytes(), wall_ms(), id);
 }
 
 fn console_dm_to(peer: [u8; 8], body: &str) {
@@ -3870,7 +4724,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
     }
     let mut frame = [0u8; OUT_BUF];
     match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
-        Ok(len) => {
+        Ok((len, msg_id)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
                     "console: queued a {} byte DM to {:02x?} on the {} link; it leaves on the next tick",
@@ -3878,7 +4732,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
                     peer,
                     link.label()
                 );
-                console_echo(Target::Dm(peer), &body[..end]);
+                console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
             }
@@ -3918,7 +4772,7 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
     }
     let mut frame = [0u8; OUT_BUF];
     match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
-        Ok(len) => {
+        Ok((len, msg_id)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
                     "console: queued a {} byte DM to {:02x?} on the {} link; it leaves on the next tick",
@@ -3926,7 +4780,7 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
                     peer,
                     link.label()
                 );
-                console_echo(Target::Dm(peer), &body[..end]);
+                console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
             }
@@ -3999,14 +4853,61 @@ fn unread_any() -> bool {
     })
 }
 
-/// Does this conversation have messages waiting in it?
-fn unread_for(target: Target) -> bool {
+/// How many messages wait in this conversation (#29: the dropdown shows the count, not a dot).
+fn unread_for(target: Target) -> u8 {
     UNREAD.with(|(slots, n)| {
         slots
             .iter()
             .take(*n)
             .flatten()
-            .any(|(t, count)| *t == target && *count > 0)
+            .find(|(t, _)| *t == target)
+            .map(|(_, count)| *count)
+            .unwrap_or(0)
+    })
+}
+
+/// Last-activity sequence number per conversation, for sorting the room list newest first.
+/// `None` = never active; the counter only has to be monotonic, not wall-clock.
+static ACTIVITY: NonReentrantMutex<[Option<(Target, u32)>; 12]> =
+    NonReentrantMutex::new([const { None }; 12]);
+static ACTIVITY_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Stamp `target` as the most recently active conversation.
+fn note_activity(target: Target) {
+    let seq = ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    ACTIVITY.with(|slots| {
+        for slot in slots.iter_mut() {
+            if slot.is_some_and(|(t, _)| t == target) {
+                *slot = Some((target, seq));
+                return;
+            }
+        }
+        // New conversation: take the first free slot, else evict the oldest.
+        let slot = match slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => slot,
+            None => {
+                let oldest = slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.map(|(_, q)| q).unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                &mut slots[oldest]
+            }
+        };
+        *slot = Some((target, seq));
+    });
+}
+
+/// The last-activity stamp of a conversation (0 = never active).
+fn activity_of(target: Target) -> u32 {
+    ACTIVITY.with(|slots| {
+        slots
+            .iter()
+            .flatten()
+            .find(|(t, _)| *t == target)
+            .map(|(_, seq)| *seq)
+            .unwrap_or(0)
     })
 }
 
@@ -4052,7 +4953,12 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
         } else {
             alloc::format!("@{}", nick)
         };
-        out.push((Target::Dm(id), label, String::from("direct")));
+        let detail = if is_favourite(id) {
+            String::from("favourite")
+        } else {
+            String::from("direct")
+        };
+        out.push((Target::Dm(id), label, detail));
     }
     // Groups we can read, then groups we only heard of (their id travels in the clear in a `0x25`
     // envelope). A room is named by its invite; without one it is shown by id, and a room we have no
@@ -4076,6 +4982,14 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
         out.push((Target::Group(id), label, detail));
     }
     out.truncate(ROOM_ROWS);
+    // Newest first: #PUBLIC stays pinned on top, everything else sorts by last activity,
+    // newest at the top; never-active rooms keep their relative order at the bottom (the sort
+    // is stable).
+    if out.len() > 1 {
+        let mut tail = out.split_off(1);
+        tail.sort_by_key(|(t, _, _)| core::cmp::Reverse(activity_of(*t)));
+        out.extend(tail);
+    }
     out
 }
 
@@ -4087,6 +5001,31 @@ fn room_name(target: Target) -> alloc::string::String {
         }
     }
     alloc::string::String::from("#PUBLIC")
+}
+
+/// The header title: the room name plus `(active/total)` users. Public/channel counts the
+/// peer table (active = announced within the mesh timeout); a DM counts the peer itself;
+/// a group with a stored roster counts roster members present and fresh. Groups joined by
+/// key only have no roster, so they show no count.
+/// The header's text, split the way the header draws it: the room name, and the
+/// `(active/total)` count as its own piece — the count changes on every status tick while
+/// the name does not, and the tick's refresh only redraws the count (#68 follow-up).
+fn header_parts(target: Target) -> (alloc::string::String, Option<(usize, usize)>) {
+    let name = room_name(target);
+    // Monotonic clock: peer last_seen is stamped in uptime, so a wall-clock jump must not
+    // make everyone look stale.
+    let now = boot_ms();
+    let counts: Option<(usize, usize)> = match target {
+        Target::Public | Target::Channel(..) => {
+            Some(node(|n| n.peer_counts(now)).unwrap_or((0, 0)))
+        }
+        Target::Dm(id) => {
+            let active = node(|n| n.peer_active(&id, now)).unwrap_or(false);
+            Some((active as usize, 1))
+        }
+        Target::Group(id) => node(|n| n.group_counts(&id, now)).flatten(),
+    };
+    (name, counts)
 }
 
 /// The compose line as text, for drawing and for measuring the caret.
@@ -4103,28 +5042,86 @@ fn compose_text() -> alloc::string::String {
 /// bottom. Used both by the full repaint and on its own when a message lands in the chat that is
 /// already on screen — repainting the log band alone is what makes a new message *appear* instead
 /// of flashing the whole frame (bench, 2026-12-14).
-fn ui_draw_log(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
+fn ui_draw_log(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+) -> (usize, i32) {
     use cyd_ui::Screen;
     Screen::clear_log(display, layout);
-    let lines = conversation();
-    let rows = layout.log_lines() as usize;
-    let shown = lines.len().min(rows);
-    let start = lines.len() - shown;
-    for (i, (mine, text)) in lines[start..].iter().enumerate() {
-        Screen::draw_log_line(display, layout, i as i32, text, *mine);
+    let talks = conversation(layout);
+    // The tail that fits, whole messages only: a message whose bubble spans several lines
+    // is never cut in half at the top of the log. Drawn top-down, the first bubble a
+    // BUBBLE_MARGIN below the band's top edge — the same margin bubbles keep from the
+    // screen's side edges (bench request, #68 follow-up). The returned (count, pixel
+    // extent) lets the caller append one message later without a full-band repaint.
+    let (start, _extent) = visible_tail(&talks, layout);
+    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
+    for talk in &talks[start..] {
+        let lines: alloc::vec::Vec<&str> = talk
+            .lines
+            .iter()
+            .map(alloc::string::String::as_str)
+            .collect();
+        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+        y += talk.h();
     }
+    (talks.len() - start, _extent)
 }
 
-fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout, dropdown: bool) {
+/// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
+/// whole messages that fit between the band's top and bottom edges, oldest first. The
+/// pixel extent is what lets a caller append one message later at exactly `log.y +
+/// extent` — the one-message append repaint.
+fn visible_tail(talks: &[Talk], layout: &cyd_ui::Layout) -> (usize, i32) {
+    let mut count = 0usize;
+    let mut extent = 0i32;
+    // The band's BUBBLE_MARGIN at the top is not stack space (it is the first bubble's
+    // margin from the header), so the stack fits into what is left.
+    let cap = layout.log.h - cyd_ui::BUBBLE_MARGIN;
+    for talk in talks.iter().rev() {
+        extent += talk.h();
+        if extent > cap {
+            break;
+        }
+        count += 1;
+    }
+    // Undo the overhang the loop added before it noticed the band was full.
+    if count < talks.len() {
+        extent -= talks[talks.len() - 1 - count].h();
+    }
+    (talks.len() - count, extent)
+}
+
+fn ui_draw(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    dropdown: bool,
+    settings: bool,
+) -> (usize, i32) {
     use cyd_ui::Screen;
 
-    let selected = SELECTED.with(|s| *s);
-    let name = room_name(selected);
+    let mut shown = (0usize, 0i32);
     Screen::clear(display);
-    // The name and, in the marker slot, whether anything else is waiting.
-    Screen::draw_header(display, layout, &name, unread_any());
+    if settings {
+        // The settings screen owns the header and the log band; the compose strip stays
+        // visible underneath because editing the nickname happens there, with the keyboard.
+        let nick = node(|n| alloc::string::ToString::to_string(n.nickname())).unwrap_or_default();
+        Screen::draw_settings(
+            display,
+            layout,
+            &nick,
+            STEALTH.load(Ordering::Relaxed),
+            out_ttl(),
+        );
+    } else {
+        let selected = SELECTED.with(|s| *s);
+        let (name, count) = header_parts(selected);
+        // The name, the (active/total) count and, in the marker slot, whether anything
+        // else is waiting.
+        Screen::draw_header(display, layout, &name, count, unread_any());
 
-    ui_draw_log(display, layout);
+        shown = ui_draw_log(display, layout);
+    }
 
     let compose = compose_text();
     Screen::draw_compose(display, layout, &compose, true);
@@ -4133,6 +5130,7 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layou
     if dropdown {
         ui_draw_dropdown(display);
     }
+    shown
 }
 
 /// Draw the conversation dropdown over whatever is on screen. Never paints the whole screen:
@@ -4141,12 +5139,14 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
     use cyd_ui::{Item, Screen};
     let selected = SELECTED.with(|s| *s);
     let list = rooms();
-    let items: alloc::vec::Vec<Item> = list
+    let mut items: alloc::vec::Vec<Item> = list
         .iter()
         .map(|(target, label, detail)| {
             Item::new(label.as_str(), detail.as_str()).with_unread(unread_for(*target))
         })
         .collect();
+    // The last row is the way into the settings screen (#21), not a conversation.
+    items.push(Item::new("SETTINGS", "ui"));
     let open = list
         .iter()
         .position(|(t, _, _)| *t == selected)
@@ -4159,16 +5159,67 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
 /// full screen.
 fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::Screen;
-    let rows = cyd_ui::dropdown_covered_rows(rooms().len(), layout);
-    let lines = conversation();
-    let visible = layout.log_lines() as usize;
-    let shown = lines.len().min(visible);
-    let start = lines.len() - shown;
-    for row in rows {
-        match start.checked_add(row as usize).and_then(|i| lines.get(i)) {
-            Some((mine, text)) => Screen::draw_log_line(display, layout, row, text, *mine),
-            None => Screen::clear_log_line(display, layout, row),
+    let panel = cyd_ui::dropdown_rect(rooms().len() + 1);
+    let talks = conversation(layout);
+    if talks.is_empty() {
+        // Nothing to restore message by message: the panel covered only background.
+        Screen::clear_log(display, layout);
+        return;
+    }
+    // Redraw every message whose pixels the panel touched, in flow order. A message partly
+    // under the panel is redrawn whole; one fully outside is left alone, so the restore
+    // costs only what the panel actually covered.
+    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
+    for talk in &talks {
+        let h = talk.h();
+        if y + h > panel.y && y < panel.bottom() {
+            let slot = cyd_ui::R::new(
+                layout.log.x,
+                y.max(panel.y),
+                layout.log.w,
+                (y + h).min(panel.bottom()) - y.max(panel.y),
+            );
+            // The slot includes the message's own air below it; the panel covered it, so
+            // it goes back to background before the bubble is drawn.
+            Screen::fill_rect(display, slot, cyd_ui::BG);
+            let lines: alloc::vec::Vec<&str> = talk
+                .lines
+                .iter()
+                .map(alloc::string::String::as_str)
+                .collect();
+            Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
         }
+        y += h;
+    }
+    // The band's top margin is nobody's message slot: the panel covered it, so it goes
+    // back to background here — only the margin, though; the messages above already
+    // repainted their own slots.
+    let strip = cyd_ui::R::new(
+        layout.log.x,
+        layout.log.y,
+        layout.log.w,
+        cyd_ui::BUBBLE_MARGIN,
+    );
+    if strip.h > 0 {
+        Screen::fill_rect(display, strip, cyd_ui::BG);
+    }
+}
+
+/// One rendered message: whose it is, its receipt state, its `HH:MM` stamp (empty = none),
+/// and its text pre-wrapped into the lines the bubble will show. One message = one bubble
+/// over as many rows as its lines need — the old row-per-line rendering drew a multi-line
+/// message as a stack of separate bubbles (bench, #68 follow-up).
+struct Talk {
+    mine: bool,
+    status: u8,
+    ts: alloc::string::String,
+    lines: alloc::vec::Vec<alloc::string::String>,
+}
+
+impl Talk {
+    /// Height the message occupies in the log's flow: the bubble plus the air below it.
+    fn h(&self) -> i32 {
+        cyd_ui::bubble_height(self.lines.len()) + cyd_ui::BUBBLE_GAP
     }
 }
 
@@ -4176,7 +5227,7 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
 ///
 /// One builder for the three places that draw them (full paint, dropdown restore) so a
 /// partial repaint cannot disagree with the frame it lands in.
-fn conversation() -> alloc::vec::Vec<(bool, alloc::string::String)> {
+fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
     let selected = SELECTED.with(|s| *s);
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
     UI_LOG.with(|log| {
@@ -4185,15 +5236,47 @@ fn conversation() -> alloc::vec::Vec<(bool, alloc::string::String)> {
         // entry is at `next`. Slot order scrambles the conversation once the ring wraps
         // (12 lines), newest message first.
         let n = log.lines.len();
-        for i in 0..n {
-            if let Some(slot) = &log.lines[(log.next + i) % n]
-                && slot.target == selected
-            {
-                v.push((
-                    slot.peer == ours,
-                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
-                ));
+        // Arrival order (seq), not ring order: a stashed frame replayed late must still sort
+        // where it was first received (#3).
+        let mut matching: alloc::vec::Vec<&UiLine> = (0..n)
+            .filter_map(|i| log.lines[(log.next + i) % n].as_ref())
+            .filter(|slot| slot.target == selected)
+            .collect();
+        matching.sort_by_key(|slot| slot.seq);
+        for slot in matching {
+            let raw = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
+            // #62: public bubbles carry the sender's name; the HH:MM stamp moved out of the
+            // bubble to the opposite screen edge (#68 follow-up).
+            let mine = slot.peer == ours;
+            let mut text = raw;
+            if selected == Target::Public && !mine {
+                text = alloc::format!("@{} {}", peer_label(slot.peer), text);
             }
+            let ts = if slot.ts > 0 {
+                let secs = slot.ts as u64;
+                alloc::format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+            } else {
+                alloc::string::String::new()
+            };
+            let status = if mine && slot.id != 0 {
+                status_of(slot.peer, &slot.id)
+            } else {
+                0
+            };
+            // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
+            // follow-up). A message with a stamp wraps inside the stamp's narrower budget
+            // on every line, so no bubble can reach across and overlap the stamp.
+            let limit = layout.wrap_limit(!ts.is_empty());
+            let lines = cyd_ui::wrap_text(&text, limit)
+                .into_iter()
+                .map(alloc::borrow::ToOwned::to_owned)
+                .collect();
+            v.push(Talk {
+                mine,
+                status,
+                ts,
+                lines,
+            });
         }
         v
     })
@@ -4201,38 +5284,134 @@ fn conversation() -> alloc::vec::Vec<(bool, alloc::string::String)> {
 
 /// Handle one tap. Returns true when a band moved and the whole screen must be repainted; a
 /// keypress repaints only its own key and the input line, and does that here.
+/// The touch UI's mode flags, bundled because `ui_tap` already had seven arguments.
+struct UiMode {
+    dropdown: bool,
+    typing: bool,
+    settings: bool,
+    editing_nick: bool,
+}
+
+/// What [`ui_tap`] did that the repaint loop has to react to. The loop used to key
+/// everything off a bool plus a typing-change check, which forced SEND through the
+/// full-screen repaint — the flash on every send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TapOutcome {
+    /// Nothing moved (or the tap repainted its own pixels already).
+    None,
+    /// A band moved: repaint the whole frame.
+    Full,
+    /// SEND closed the keyboard: the log band grew over the keys and the compose strip
+    /// moved down, but the header did not move — repaint exactly those two, never the
+    /// whole frame.
+    KeyboardClosed,
+}
+
 fn ui_tap(
     display: &mut cyd_board::display::Display<'_>,
     layout: &cyd_ui::Layout,
-    dropdown: &mut bool,
-    typing: &mut bool,
+    mode: &mut UiMode,
     x: i32,
     y: i32,
-) -> bool {
-    use cyd_ui::{Key, Screen, Tap, dropdown_hit, tap};
+) -> TapOutcome {
+    use cyd_ui::{Key, Screen, Setting, Tap, dropdown_hit, settings_hit, tap};
+    let UiMode {
+        dropdown,
+        typing,
+        settings,
+        editing_nick,
+    } = mode;
+
+    // The settings screen owns the panel: the header is the way back, the rows are the
+    // settings, anything else does nothing.
+    if *settings {
+        if layout.header.contains(x, y) {
+            *settings = false;
+            *editing_nick = false;
+            p5!("ui: settings closed");
+            return TapOutcome::Full;
+        }
+        match settings_hit(x, y) {
+            Some(Setting::Nick) => {
+                // Edit the nickname in the compose strip with the keyboard, like a message;
+                // SEND applies it (see the Key::Send arm below).
+                let nick =
+                    node(|n| alloc::string::ToString::to_string(n.nickname())).unwrap_or_default();
+                COMPOSE.with(|c| {
+                    let bytes = nick.as_bytes();
+                    let n = bytes.len().min(c.0.len());
+                    c.0[..n].copy_from_slice(&bytes[..n]);
+                    c.1 = n;
+                });
+                *settings = false;
+                *editing_nick = true;
+                *typing = true;
+                p5!("ui: editing nickname");
+                return TapOutcome::Full;
+            }
+            Some(Setting::Stealth) => {
+                let now = !STEALTH.load(Ordering::Relaxed);
+                STEALTH.store(now, Ordering::Relaxed);
+                p5!(
+                    "ui: stealth {}",
+                    if now {
+                        "on — announces suppressed"
+                    } else {
+                        "off"
+                    }
+                );
+                return TapOutcome::Full;
+            }
+            Some(Setting::TtlDown) | Some(Setting::TtlUp) => {
+                let down = matches!(settings_hit(x, y), Some(Setting::TtlDown));
+                let cur = out_ttl();
+                let next = if down {
+                    if cur <= 1 { 7 } else { cur - 1 }
+                } else if cur >= 7 {
+                    1
+                } else {
+                    cur + 1
+                };
+                OUT_TTL.store(next, Ordering::Relaxed);
+                p5!("ui: outbound ttl {}", next);
+                return TapOutcome::Full;
+            }
+            None => return TapOutcome::None,
+        }
+    }
 
     // With the dropdown open the whole screen belongs to it: a row switches conversation,
-    // anything else closes it, and nothing leaks through to the keys underneath.
+    // the last row opens settings, anything else closes it, and nothing leaks through to
+    // the keys underneath.
     if *dropdown {
         let list = rooms();
+        let rows = list.len() + 1; // + the SETTINGS row
         let before = SELECTED.with(|s| *s);
-        if let Some(i) = dropdown_hit(list.len(), x, y) {
-            let target = list[i].0;
-            SELECTED.with(|s| *s = target);
-            unread_clear(target);
-            p5!("ui: conversation selected: {:?}", target);
+        if let Some(i) = dropdown_hit(rows, x, y) {
+            if i == list.len() {
+                *settings = true;
+                p5!("ui: settings opened");
+            } else {
+                let target = list[i].0;
+                SELECTED.with(|s| *s = target);
+                unread_clear(target);
+                if let Target::Dm(peer) = target {
+                    send_read_receipts_for(peer);
+                }
+                p5!("ui: conversation selected: {:?}", target);
+            }
         }
-        let changed = SELECTED.with(|s| *s) != before;
+        let changed = SELECTED.with(|s| *s) != before || *settings;
         if changed {
             // A different conversation: every band says something new, so repaint the frame.
             *dropdown = false;
-            return true;
+            return TapOutcome::Full;
         }
         // Same conversation: erase the panel by repainting the rows it covered, and nothing
         // else — the header, the input line and every row below were never written over.
         // Returns false so the caller does *not* order a full repaint.
         *dropdown = false;
-        let rows = cyd_ui::dropdown_covered_rows(list.len(), layout);
+        let rows = cyd_ui::dropdown_covered_band(list.len(), layout);
         let t = Instant::now();
         ui_restore_dropdown(display, layout);
         p5!(
@@ -4240,7 +5419,7 @@ fn ui_tap(
             rows.end - rows.start,
             t.elapsed().as_millis()
         );
-        return false;
+        return TapOutcome::None;
     }
 
     match tap(layout, x, y) {
@@ -4254,28 +5433,52 @@ fn ui_tap(
             p5!("ui: dropdown opened in {} ms", t.elapsed().as_millis());
             // No frame repaint from this either: the panel is opaque, and dropping the
             // keyboard is the caller's business (it compares `typing`).
-            false
+            TapOutcome::None
         }
         Tap::Compose => {
             if *typing {
-                false
+                TapOutcome::None
             } else {
                 *typing = true;
-                true
+                TapOutcome::Full
             }
         }
         Tap::Dismiss => {
             if *typing {
                 *typing = false;
-                true
+                TapOutcome::Full
             } else {
-                false
+                TapOutcome::None
             }
         }
-        Tap::Key(Key::Send) => ui_send(),
+        Tap::Key(Key::Send) => {
+            if *editing_nick {
+                ui_apply_nick(editing_nick);
+                TapOutcome::None
+            } else if ui_send() {
+                // Something was sent: the echo is already in the log (every send path
+                // pushes it), so closing the keyboard needs only the log band — which now
+                // covers where the keys were — and the compose strip at its new position.
+                // The header never moves, and a full-screen clear here is the flash the
+                // bench complained about (#68 follow-up).
+                *typing = false;
+                TapOutcome::KeyboardClosed
+            } else {
+                // Empty compose: nothing to send, keep the keys up.
+                TapOutcome::None
+            }
+        }
         Tap::Key(key) => {
             Screen::draw_key(display, layout, key, true);
-            if let Some(c) = key.ch()
+            if key == Key::Bksp {
+                // The backspace button in the compose strip: drop the last character.
+                // Keyboard input is ASCII-only, so one byte is one character.
+                COMPOSE.with(|comp| {
+                    if comp.1 > 0 {
+                        comp.1 -= 1;
+                    }
+                });
+            } else if let Some(c) = key.ch()
                 && c.is_ascii()
             {
                 COMPOSE.with(|comp| {
@@ -4288,9 +5491,29 @@ fn ui_tap(
             let compose = compose_text();
             Screen::draw_compose(display, layout, &compose, true);
             Screen::draw_key(display, layout, key, false);
-            false
+            TapOutcome::None
         }
     }
+}
+
+/// SEND while the nickname is being edited (settings screen, #21): apply it to the
+/// identity and ask for a fresh announce, so peers see the new name on the next one.
+fn ui_apply_nick(editing_nick: &mut bool) {
+    let text = compose_text();
+    COMPOSE.with(|c| c.1 = 0);
+    *editing_nick = false;
+    if text.is_empty() {
+        return;
+    }
+    let applied = node(|n| {
+        n.set_nickname(&text);
+        alloc::string::ToString::to_string(n.nickname())
+    })
+    .unwrap_or_default();
+    // Persist the new nickname on the next status tick, so a reboot keeps it (#22).
+    NICKNAME_DIRTY.store(true, Ordering::SeqCst);
+    ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
+    p5!("ui: nickname set to {:?} — re-announcing", applied);
 }
 
 /// SEND: send the compose line to the selected conversation, and show it in the log.
@@ -4368,18 +5591,23 @@ async fn ui_loop(
     }
     .extend_to_edges(240, 320);
 
-    let mut typing = false;
-    let mut dropdown = false;
+    let mut mode = UiMode {
+        dropdown: false,
+        typing: false,
+        settings: false,
+        editing_nick: false,
+    };
     let mut layout = cyd_ui::Layout::chat();
     let mut dirty = true;
     let mut was_pressed = false;
     let mut caret_on = true;
     let mut last_blink = Instant::now();
     let mut seen_generation = ui_generation();
-    // Rows of the selected conversation currently painted, so an appended message can repaint
-    // its own row instead of the whole log band (bench, 2026-12-14: clear+redraw of ~84% of the
-    // panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
-    let mut shown_lines = 0usize;
+    // How much of the selected conversation is currently painted: the message count and
+    // the pixel extent the drawn stack occupies, so an appended message can repaint its
+    // own slot instead of the whole log band (bench, 2026-12-14: clear+redraw of ~84% of
+    // the panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
+    let mut shown = (0usize, 0i32);
     loop {
         // Anything the other tasks changed for the screen (a delivered message, an unread mark, a
         // group invite naming a room) bumps [`UI_GEN`]. Without this the chat only repainted on a
@@ -4388,53 +5616,83 @@ async fn ui_loop(
         let generation = ui_generation();
         if generation != seen_generation {
             seen_generation = generation;
-            if UI_FULL.swap(false, Ordering::SeqCst) {
-                // A message landed in the conversation on screen. If it simply appended (the log
-                // did not scroll), only the new bottom row changed — draw that row alone. A
-                // scroll, or a conversation switch, still repaints the whole log band. The
-                // compose strip goes with it — a send clears the line, and the cleared line has
-                // to be drawn, not just emptied in memory.
-                let lines = conversation();
-                let rows = layout.log_lines() as usize;
-                let shown = lines.len().min(rows);
-                if lines.len() <= rows && shown == shown_lines + 1 {
-                    let (mine, text) = &lines[lines.len() - 1];
-                    cyd_ui::Screen::draw_log_line(
-                        &mut display,
-                        &layout,
-                        (lines.len() - 1) as i32,
-                        text,
-                        *mine,
+            if mode.settings {
+                // The settings screen owns the log band; redraw the frame, don't row-paint
+                // a message bubble over the NICK/STEALTH/TTL rows.
+                dirty = true;
+            } else if UI_FULL.swap(false, Ordering::SeqCst) {
+                // A message landed in the conversation on screen. If it simply appended (the
+                // log did not scroll and the previous append left the log one message
+                // shorter), only the new message's rows changed — draw that message alone.
+                // A scroll, or a conversation switch, still repaints the whole log band. The
+                // compose strip goes with it — a send clears the line, and the cleared line
+                // has to be drawn, not just emptied in memory.
+                let talks = conversation(&layout);
+                // The fast path fires only when exactly ONE message was added to what is
+                // already painted, and the new message's slot still fits the band. Anything
+                // else (a scroll, a conversation switch) repaints the whole tail.
+                let (count, extent) = shown;
+                let last = talks.last();
+                let appends = talks.len() == count + 1;
+                if let (true, Some(talk)) = (appends, last) {
+                    let (top, ext) = (
+                        layout.log.y + cyd_ui::BUBBLE_MARGIN + extent,
+                        cyd_ui::BUBBLE_MARGIN + extent + talk.h(),
                     );
-                    shown_lines = shown;
-                    p5!("ui: one-row append repaint (new message in the open chat)");
+                    if ext <= layout.log.h {
+                        let lines: alloc::vec::Vec<&str> = talk
+                            .lines
+                            .iter()
+                            .map(alloc::string::String::as_str)
+                            .collect();
+                        cyd_ui::Screen::draw_log_message(
+                            &mut display,
+                            &layout,
+                            top,
+                            &lines,
+                            talk.mine,
+                            talk.status,
+                            &talk.ts,
+                        );
+                        shown = (count + 1, ext);
+                        p5!("ui: one-message append repaint (new message in the open chat)");
+                    } else {
+                        shown = ui_draw_log(&mut display, &layout);
+                        p5!("ui: log-only repaint (new message in the open chat)");
+                    }
                 } else {
-                    ui_draw_log(&mut display, &layout);
-                    shown_lines = shown;
+                    shown = ui_draw_log(&mut display, &layout);
                     p5!("ui: log-only repaint (new message in the open chat)");
                 }
                 let compose = compose_text();
                 cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
             } else {
-                // Only a mark moved (a message in another conversation, a new group): repaint the
-                // header band — and the dropdown, which carries the per-room `*` — not the frame.
+                // Only the count and the mark moved (a status tick, a message in another
+                // conversation, a new group): refresh those two in place — wiping and
+                // repainting the whole band made the header flicker on every tick. The
+                // dropdown, which carries the per-room counts, still goes with it.
                 let selected = SELECTED.with(|s| *s);
-                let name = room_name(selected);
-                cyd_ui::Screen::draw_header(&mut display, &layout, &name, unread_any());
-                if dropdown {
+                let (name, count) = header_parts(selected);
+                cyd_ui::Screen::draw_header_status(
+                    &mut display,
+                    &layout,
+                    &name,
+                    count,
+                    unread_any(),
+                );
+                if mode.dropdown {
                     ui_draw_dropdown(&mut display);
                 }
                 p5!(
                     "ui: mark-only repaint (header{}, no frame flash)",
-                    if dropdown { " + dropdown" } else { "" }
+                    if mode.dropdown { " + dropdown" } else { "" }
                 );
             }
         }
         if dirty {
             let t = Instant::now();
-            ui_draw(&mut display, &layout, dropdown);
+            shown = ui_draw(&mut display, &layout, mode.dropdown, mode.settings);
             p5!("ui: repaint {} ms", t.elapsed().as_millis());
-            shown_lines = conversation().len().min(layout.log_lines() as usize);
             dirty = false;
         }
         let pressed = touch.pressed();
@@ -4443,24 +5701,38 @@ async fn ui_loop(
             && let Some((x, y)) = touch.read_panel(&cal)
         {
             p5!("ui: tap at ({},{})", x, y);
-            let was_typing = typing;
-            if ui_tap(
-                &mut display,
-                &layout,
-                &mut dropdown,
-                &mut typing,
-                i32::from(x),
-                i32::from(y),
-            ) {
-                dirty = true;
-            }
-            if typing != was_typing {
-                layout = if typing {
-                    cyd_ui::Layout::typing()
-                } else {
-                    cyd_ui::Layout::chat()
-                };
-                dirty = true;
+            let was_typing = mode.typing;
+            match ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
+                TapOutcome::KeyboardClosed => {
+                    // SEND sent and dropped the keyboard. The layout changed, but only the
+                    // log band (now taller, covering the keys) and the compose strip moved;
+                    // the header is untouched. Repaint exactly those two — a full frame
+                    // clear here is the flash the bench complained about. The echo of our
+                    // own message is already in the log, so this paints it too; consume
+                    // UI_FULL so the next loop does not redraw the row again.
+                    layout = cyd_ui::Layout::chat();
+                    let t = Instant::now();
+                    shown = ui_draw_log(&mut display, &layout);
+                    cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                    UI_FULL.store(false, Ordering::SeqCst);
+                    p5!(
+                        "ui: send closed the keyboard in {} ms",
+                        t.elapsed().as_millis()
+                    );
+                }
+                outcome => {
+                    if outcome == TapOutcome::Full {
+                        dirty = true;
+                    }
+                    if mode.typing != was_typing {
+                        layout = if mode.typing {
+                            cyd_ui::Layout::typing()
+                        } else {
+                            cyd_ui::Layout::chat()
+                        };
+                        dirty = true;
+                    }
+                }
             }
             caret_on = true;
         }
@@ -4474,7 +5746,7 @@ async fn ui_loop(
         }
         // The caret blinks in both modes — an empty input line with a cursor is the only
         // thing that says the strip is an input.
-        if !dropdown && last_blink.elapsed() >= Duration::from_millis(500) {
+        if !mode.dropdown && !mode.settings && last_blink.elapsed() >= Duration::from_millis(500) {
             last_blink = Instant::now();
             caret_on = !caret_on;
             let compose = compose_text();
@@ -4738,12 +6010,12 @@ async fn accept_peripheral<'d>(
 /// share is keyed by `link` — the linked-peer table, the session peer, the relay destination and the
 /// MTU in [`Stats`].
 ///
-/// Stack, because it is the scarce resource on this board: about 2.5 KB per link, being `FRAME_BUF`
-/// (1088) plus `OUT_BUF` (1088) plus `ANNOUNCE_BUF` (320), and a future here is storage on the
+/// Stack, because it is the scarce resource on this board: about 1.7 KB per link, being `FRAME_BUF`
+/// (680) plus `OUT_BUF` (680) plus `ANNOUNCE_BUF` (320), and a future here is storage on the
 /// executor's stack,
 /// which `esp-rtos` puts on the 46,624-byte `.stack` (see [`HEAP_BYTES`]). Two peripheral links plus
-/// the central one is therefore about 7.5 KB of that region, where one peripheral link plus the
-/// central one was about 5 KB. That added 2.5 KB is the price of the second slot and is why these
+/// the central one is therefore about 5 KB of that region, where one peripheral link plus the
+/// central one was about 3.3 KB. That added 1.7 KB is the price of the second slot and is why these
 /// buffers were not made larger. If the guard ever trips (the panic line reads `write to the stack
 /// guard value on ProCpu`), the next lever is a `Box` for `frame`/`out` — the heap holds ~15 KB free
 /// and `STASH`/`OUTBOUND` already live there — and not a larger `HEAP_BYTES`, which would take the
@@ -5693,6 +6965,17 @@ fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
 }
 
 fn announce_frame(out: &mut [u8]) -> Option<usize> {
+    // Unsynced, our stamp is raw uptime (~1970) and stock peers drop the frame silently
+    // (±120 s window, research/03 §7 point 9). The clock comes from a persisted record
+    // (clock_load, #28) or the first peer announce — until then we listen but stay quiet.
+    if !CLOCK.with(|c| c.synced()) {
+        return None;
+    }
+    if STEALTH.load(Ordering::Relaxed) {
+        // Stealth mode (settings screen, #21): we still receive and relay, but we do not
+        // put our own name on the air.
+        return None;
+    }
     let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
     // The peer's time, not our uptime: `research/03` §7 point 9 has a stock peer drop stamps
     // more than 120 s from its own clock, so an uptime-stamped announce is invisible to the
@@ -5796,13 +7079,34 @@ async fn status_loop() {
         // key in the table that a later announce from a different device could be checked
         // against. The window is the mesh's own rule; the transport only has to call it, once,
         // with the clock it already passes to `on_frame`.
-        // wall_ms, not boot_ms: the peer table's last_seen stamps come from on_frame's
-        // wall clock, so expiring on boot_ms never fires once the clock is synced.
-        if let Some(gone) = node(|n| n.expire_peers(wall_ms()))
+        // boot_ms, not wall_ms: the peer table's last_seen stamps come from on_frame's
+        // monotonic clock (see node_on_frame), so expiring on wall_ms would age every
+        // peer out at once whenever the adopted clock offset jumps.
+        if let Some(gone) = node(|n| n.expire_peers(boot_ms()))
             && gone > 0
         {
             p5!("peer: {} stale entr(y/ies) expired", gone);
         }
+        // One flash write per status tick at most, no matter how many invites arrived.
+        if GROUP_STORE_DIRTY.swap(false, Ordering::SeqCst) {
+            group_store_save();
+        }
+        // Same debounce for the favourites (console `fav`/`unfav`).
+        if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
+            favourite_save();
+        }
+        // Persist the wall clock every tick while synced, so a reboot resumes the real-time
+        // line (#28).
+        clock_save();
+        // Same debounce for the nickname (settings screen edits).
+        if NICKNAME_DIRTY.swap(false, Ordering::SeqCst) {
+            nickname_save();
+        }
+        // The header carries the (active/total) user count, which changes as peers come and
+        // go with no message involved — bump the generation so the band repaints on this tick
+        // (mark-only: header + open dropdown, no log flash; bench showed (0/0) frozen at the
+        // boot value until a message arrived, 2026-12-14).
+        ui_wake();
         let s = snapshot();
         let heap = esp_alloc::HEAP.stats();
         // `bitchat_mesh::Stats` is not named here (the firmware does not depend on that crate),

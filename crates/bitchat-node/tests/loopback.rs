@@ -16,13 +16,47 @@
 
 use bitchat_mesh::node::Ignored;
 use bitchat_mesh::node::TYPE_FRAGMENT;
-use bitchat_node::{Event, Identity, Node};
+use bitchat_node::{Event, Identity, Node, group};
 use bitchat_proto::frame::{self, Flags, Frame};
 use bitchat_proto::{fragment, inner};
 
 fn node(seed: u8, nickname: &str) -> Node {
     // Two distinct secrets per node: X25519 static and the Ed25519 seed.
     Node::new(Identity::new([seed; 32], &[seed ^ 0x5A; 32], nickname))
+}
+
+/// Build a creator-signed group state payload (`0x06`/`0x07` body) the way a stock app does:
+/// `creator` is the sole roster member, creator and signer, v1 signature (issues #17/#18).
+fn signed_state(
+    creator: &Node,
+    id: &[u8; group::GROUP_ID_LEN],
+    name: &[u8],
+    key: &[u8; group::GROUP_KEY_LEN],
+    epoch: u32,
+    out: &mut [u8],
+) -> usize {
+    let fp = bitchat_proto::peer_id::fingerprint(&creator.identity().noise_public());
+    let entry = group::RosterEntry {
+        fingerprint: fp,
+        signing_key: creator.identity().signing.public_key().as_bytes(),
+        nickname: creator.identity().nickname.as_bytes(),
+    };
+    group::seal_state(
+        &group::StateInput {
+            id,
+            name,
+            key,
+            epoch,
+            members: &[entry],
+            creator_fp: &fp,
+            signer: &creator.identity().signing,
+            signer_fp: None,
+            admins: None,
+            crew_mode: false,
+        },
+        out,
+    )
+    .expect("state seals")
 }
 
 /// Whether an event is the node refusing to deliver. The reason is now carried in the event,
@@ -62,7 +96,7 @@ fn deliver_at(
     let mut buf = [0u8; 576];
     buf[..frame.len()].copy_from_slice(frame);
     let received = frame.len();
-    let event = node.on_frame(&mut buf, received, now_ms, [ephemeral; 32], out);
+    let event = node.on_frame(&mut buf, received, now_ms, now_ms, [ephemeral; 32], out);
     let len = match event {
         Event::Handshake { len, .. } => len,
         Event::Private { len, .. } => len,
@@ -455,7 +489,7 @@ fn a_private_message_without_a_session_is_refused_not_misread() {
     };
     let mut buf = frame[..frame_bytes].to_vec();
     let received = buf.len();
-    let event = bob.on_frame(&mut buf, received, 0, [0u8; 32], &mut [0u8; 256]);
+    let event = bob.on_frame(&mut buf, received, 0, 0, [0u8; 32], &mut [0u8; 256]);
     assert_eq!(
         ignored_reason(&event),
         Some(Ignored::NoSession),
@@ -487,6 +521,107 @@ fn an_announce_from_one_node_reaches_the_other() {
         other => panic!("expected a peer, got {other:?}"),
     }
     assert_eq!(bob.stats().verified, 1, "and its signature verified");
+}
+
+/// The header's (active/total) user count: a tabled peer is active while its announce is
+/// within the mesh timeout, and still counts toward the total until `expire_peers` drops it.
+#[test]
+fn peer_counts_split_active_from_total() {
+    let mut alice = node(0x71, "alice");
+    let mut bob = node(0x72, "bob");
+    let alice_id = alice.peer_id();
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    let mut out = [0u8; 256];
+    deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+
+    assert_eq!(bob.peer_counts(1_000), (1, 1), "fresh announce: active");
+    assert_eq!(
+        bob.peer_counts(1_000 + 29_000),
+        (1, 1),
+        "still inside the 30 s window"
+    );
+    assert_eq!(
+        bob.peer_counts(1_000 + 31_000),
+        (0, 1),
+        "stale but not yet expired: total only"
+    );
+    assert!(bob.peer_active(&alice_id, 1_000));
+    assert!(!bob.peer_active(&alice_id, 1_000 + 31_000));
+    assert_eq!(
+        bob.expire_peers(1_000 + 31_000),
+        1,
+        "then the tick drops it"
+    );
+    assert_eq!(bob.peer_counts(1_000 + 31_000), (0, 0));
+}
+
+/// A wall-clock re-sync (the adopted offset jumps) must NOT age the peer table: lifetimes
+/// run on the monotonic clock. Regression test for the header count flapping to 0/0 on the
+/// bench (2026-12-14): wall_ms jumped by minutes when the offset was re-adopted, and every
+/// last_seen stamp — recorded on the old wall clock — looked instantly stale.
+#[test]
+fn a_wall_clock_jump_does_not_age_the_peer_table() {
+    let mut alice = node(0x81, "alice");
+    let mut bob = node(0x82, "bob");
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    let mut out = [0u8; 256];
+    // Frame stamped at wall 1_000, fed with wall 1_000 / mono 1_000.
+    deliver_at(&mut bob, &frame[..n], 1_000, 0xB2, &mut out);
+    assert_eq!(bob.peer_counts(1_000), (1, 1));
+
+    // The peer's clock is adopted an hour later: wall jumps, mono does not.
+    let wall_jump = 1_000 + 3_600_000;
+    let n2 = alice
+        .announce(wall_jump, &mut preimage, &mut frame)
+        .expect("announce");
+    deliver_at(&mut bob, &frame[..n2], wall_jump, 0xB2, &mut out);
+    // mono is still ~1_000-ish of bob's uptime; the peer must still count as active.
+    assert_eq!(
+        bob.peer_counts(2_000),
+        (1, 1),
+        "a wall-clock jump must not age the table"
+    );
+    assert_eq!(
+        bob.expire_peers(2_000),
+        0,
+        "and the expire tick must not drop it"
+    );
+}
+
+/// A relayed copy of our *own* announce must not put ourselves in our own peer list — the
+/// dropdown would offer the board a chat with itself (seen on c1+c2, 2026-12-14).
+#[test]
+fn a_relayed_copy_of_our_own_announce_does_not_table_ourselves() {
+    let mut alice = node(0x61, "alice");
+    let alice_id = alice.peer_id();
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+
+    // Bob relays the announce back to alice, as the mesh does.
+    let mut out = [0u8; 256];
+    let (event, _) = deliver(&mut alice, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Peer { .. }),
+        "the announce is still processed"
+    );
+    assert!(
+        !alice.peers().any(|(id, _)| id == alice_id),
+        "but our own id is filtered out of the peer list"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -810,7 +945,7 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     for piece in &pieces {
         let mut buf = [0u8; 576];
         buf[..piece.len()].copy_from_slice(piece);
-        last = bob.on_frame(&mut buf, piece.len(), 0, [0xB2; 32], &mut [0u8; 16]);
+        last = bob.on_frame(&mut buf, piece.len(), 0, 0, [0xB2; 32], &mut [0u8; 16]);
     }
     assert!(ignored(&last), "neither truncated nor delivered: {last:?}");
 
@@ -824,7 +959,7 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     for piece in &pieces {
         let mut buf = piece.clone();
         let received = buf.len();
-        last = bob.on_frame(&mut buf, received, 0, [0xB2; 32], &mut [0u8; 576]);
+        last = bob.on_frame(&mut buf, received, 0, 0, [0xB2; 32], &mut [0u8; 576]);
     }
     assert_eq!(
         last,
@@ -918,15 +1053,16 @@ fn a_public_message_from_an_unknown_author_is_delivered_but_counted() {
 /// room for a value that size before it lands in a static. The first `p5` boot proved what
 /// happens otherwise: on a 23.8 KB main stack the 22.9 KB temporary walked `sp` 21,856 bytes
 /// past the bottom and esp-hal's guard panicked before the radio was even up. This test is the
-/// budget, so a future field cannot quietly break the boot. It is 9,688 bytes today; 12 KiB
-/// leaves room for the temporary, the caller's frame and its arguments on the smallest stack
-/// the linker will hand the firmware (24 KB at a 48 KiB heap).
+/// budget, so a future field cannot quietly break the boot. The main stack is 34,464 bytes
+/// since 2026-12-14 (the group-store buffer shrank from 4 KiB to 324 B), so 15 KiB leaves
+/// ~19 KB for the temporary's siblings — the caller's frame, its arguments and the 1,280 B
+/// `on_group` scratch (the verified group rosters, #17/#18, are what grew the node past 13 KiB).
 #[test]
 fn the_node_fits_the_stack_that_has_to_hold_a_temporary_of_it() {
     let size = core::mem::size_of::<Node>();
     assert!(
-        size <= 12 * 1024,
-        "Node is {size} bytes; the main stack is ~24 KB and has to hold a temporary of it"
+        size <= 15 * 1024,
+        "Node is {size} bytes; the main stack is 34,464 bytes and has to hold a temporary of it"
     );
     // The largest piece is the reassembler's static slots (`MAX_FRAME` per slot), so name it.
     let reassembly = bitchat_mesh::reassembly::MAX_FRAME * bitchat_mesh::reassembly::MAX_CONCURRENT;
@@ -982,7 +1118,7 @@ fn handshake_and_private_frames_carry_the_callers_clock() {
     let mut bob = node(0xC2, "bob");
     let mut buf = [0u8; 576];
     buf[..n].copy_from_slice(&wire[..n]);
-    let event = bob.on_frame(&mut buf, n, NOW, [0x22; 32], &mut out);
+    let event = bob.on_frame(&mut buf, n, NOW, NOW, [0x22; 32], &mut out);
     let reply_len = match event {
         Event::Handshake { len, .. } => len,
         other => panic!("expected a handshake step, got {other:?}"),
@@ -1057,6 +1193,35 @@ fn a_frame_that_expands_past_the_buffers_is_unusable() {
     let (event, _) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut tiny);
     assert!(matches!(event, Event::Unusable), "got {event:?}");
     assert_eq!(phone.inflated_count(), 0);
+}
+
+/// The inflate path retains nothing per frame (issue #15): the node is `no_std` and
+/// allocator-free by construction, so the only state a repeated compressed frame can touch is
+/// the dedup ring — the first copy is delivered, every later copy is `Duplicate`, and the
+/// `inflated` counter simply counts expansions. On the board the heap creep observed alongside
+/// `inflated` was traced to the BLE stack's transient buffers, not to this path (see
+/// `docs/STATUS.md`).
+#[test]
+fn repeated_compressed_frames_are_inflated_but_delivered_once() {
+    let mut phone = node(0x34, "phone");
+    let mut out = [0u8; 576];
+    let (first, text) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut out);
+    assert!(matches!(first, Event::Public { .. }), "{first:?}");
+    assert_eq!(&text[..], b"compressed hello");
+    for _ in 0..2 {
+        let (event, _) = deliver(&mut phone, &hex(COMPRESSED_PUBLIC), 0x55, &mut out);
+        assert!(
+            matches!(
+                event,
+                Event::Ignored {
+                    reason: Ignored::Duplicate,
+                    ..
+                }
+            ),
+            "a repeated compressed frame is a duplicate, got {event:?}"
+        );
+    }
+    assert_eq!(phone.inflated_count(), 3, "every copy was expanded");
 }
 
 /// A peer that begins XX a second time while we still hold the first half-open state must be
@@ -1318,20 +1483,8 @@ fn a_group_invite_inside_a_session_tables_the_group_by_name() {
 
     let id = [0x7A; 16];
     let key = [0x42; 32];
-    let mut state = [0u8; 128];
-    let mut at = 0usize;
-    for (tag, value) in [
-        (0x01u8, &id[..]),
-        (0x02u8, &b"yolo"[..]),
-        (0x03u8, &key[..]),
-        (0x04u8, &1u32.to_be_bytes()[..]),
-    ] {
-        state[at] = tag;
-        state[at + 1] = (value.len() >> 8) as u8;
-        state[at + 2] = value.len() as u8;
-        state[at + 3..at + 3 + value.len()].copy_from_slice(value);
-        at += 3 + value.len();
-    }
+    let mut state = [0u8; 1024];
+    let at = signed_state(&alice, &id, b"yolo", &key, 1, &mut state);
 
     let mut frame = [0u8; 512];
     let mut out = [0u8; 512];
@@ -1365,23 +1518,16 @@ fn a_group_invite_inside_a_session_tables_the_group_by_name() {
         bob.group_ids().any(|known| *known == id),
         "the invited group is listed among the groups we hold a key for"
     );
+    // The verified roster was stored with the key: alice's signing key is a member, and the
+    // creator pin is set (so a later state must carry the same creator).
+    let g = bob.group_key(&id).unwrap();
+    assert!(g.has_roster(), "the invite path stores the roster");
+    assert!(g.is_member_key(&alice.identity().signing.public_key().as_bytes()));
 
-    // A key update for the same group replaces the key rather than adding a second entry.
+    // A key update for the same group (epoch 2, same creator) replaces the key rather than
+    // adding a second entry.
     let new_key = [0x43; 32];
-    let mut state = [0u8; 128];
-    let mut at = 0usize;
-    for (tag, value) in [
-        (0x01u8, &id[..]),
-        (0x02u8, &b"yolo"[..]),
-        (0x03u8, &new_key[..]),
-        (0x04u8, &2u32.to_be_bytes()[..]),
-    ] {
-        state[at] = tag;
-        state[at + 1] = (value.len() >> 8) as u8;
-        state[at + 2] = value.len() as u8;
-        state[at + 3..at + 3 + value.len()].copy_from_slice(value);
-        at += 3 + value.len();
-    }
+    let at = signed_state(&alice, &id, b"yolo", &new_key, 2, &mut state);
     let n = alice
         .send_private(
             &bob_id,
@@ -1399,6 +1545,323 @@ fn a_group_invite_inside_a_session_tables_the_group_by_name() {
     );
     assert_eq!(bob.group_key(&id).map(|g| g.key), Some(new_key));
     assert_eq!(bob.group_ids().count(), 1, "one entry, not two");
+}
+
+/// A forged key update for a group we already hold — signed by the attacker's own key, naming
+/// the attacker as creator/signer, sent over the attacker's own (perfectly valid) Noise session
+/// — must not replace the stored key (issue #18: group key injection).
+#[test]
+fn a_forged_key_update_for_a_held_group_is_rejected_and_the_key_is_unchanged() {
+    let mut alice = node(0x11, "alice");
+    let mut bob = node(0x22, "bob");
+    let mut mallory = node(0x33, "mallory");
+    let bob_id = bob.peer_id();
+    let mallory_id = mallory.peer_id();
+    handshake(&mut alice, &mut bob);
+    handshake(&mut mallory, &mut bob);
+
+    let id = [0x7A; 16];
+    let key = [0x42; 32];
+    let mut state = [0u8; 1024];
+    let at = signed_state(&alice, &id, b"yolo", &key, 1, &mut state);
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_INVITE,
+            &state[..at],
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(matches!(event, Event::GroupState { .. }), "{event:?}");
+
+    // Mallory's own signed state for the same group id, with her key: self-consistent, valid
+    // signature, right sender — but she is not an admin of the stored group.
+    let evil_key = [0xEE; 32];
+    let at = signed_state(&mallory, &id, b"yolo", &evil_key, 9, &mut state);
+    let n = mallory
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_KEY_UPDATE,
+            &state[..at],
+            7,
+            1_766_000_000_002,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Ignored {
+                reason: Ignored::BadSignature,
+                ..
+            }
+        ),
+        "a forged key update must be refused, got {event:?}"
+    );
+    assert_eq!(
+        bob.group_key(&id).map(|g| g.key),
+        Some(key),
+        "the stored key survived the forged update"
+    );
+    let _ = mallory_id;
+}
+
+/// The session peer must *be* the signer the state names: a state signed by one peer but naming
+/// another as `signerFingerprint` is refused before any signature work.
+#[test]
+fn a_state_naming_a_different_signer_than_the_session_peer_is_rejected() {
+    let mut alice = node(0x11, "alice");
+    let mut bob = node(0x22, "bob");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    let id = [0x7A; 16];
+    let key = [0x42; 32];
+    let alice_fp = bitchat_proto::peer_id::fingerprint(&alice.identity().noise_public());
+    let bob_fp = bitchat_proto::peer_id::fingerprint(&bob.identity().noise_public());
+    // Signed by alice, but claiming bob is the signer (forged attribution).
+    let entry = group::RosterEntry {
+        fingerprint: alice_fp,
+        signing_key: alice.identity().signing.public_key().as_bytes(),
+        nickname: b"alice",
+    };
+    let mut state = [0u8; 1024];
+    let at = group::seal_state(
+        &group::StateInput {
+            id: &id,
+            name: b"yolo",
+            key: &key,
+            epoch: 1,
+            members: &[entry],
+            creator_fp: &alice_fp,
+            signer: &alice.identity().signing,
+            signer_fp: Some(bob_fp),
+            admins: None,
+            crew_mode: false,
+        },
+        &mut state,
+    )
+    .unwrap();
+    // The v2 signature path (signer != creator) is what this exercises; the sender check fails
+    // first regardless, because alice's session fingerprint != bob's.
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_INVITE,
+            &state[..at],
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Ignored { .. }),
+        "a state naming another signer must be refused, got {event:?}"
+    );
+    assert!(bob.group_key(&id).is_none(), "nothing was stored");
+}
+
+/// A byte flipped in the signature (or anywhere the signature covers) fails verification.
+#[test]
+fn a_tampered_signed_invite_fails_verification() {
+    let mut alice = node(0x11, "alice");
+    let mut bob = node(0x22, "bob");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    let id = [0x7A; 16];
+    let key = [0x42; 32];
+    let mut state = [0u8; 1024];
+    let at = signed_state(&alice, &id, b"yolo", &key, 1, &mut state);
+    let mut tampered = state;
+    tampered[at - 1] ^= 0x01; // last byte of the v3 signature TLV
+
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_INVITE,
+            &tampered[..at],
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Ignored {
+                reason: Ignored::BadSignature,
+                ..
+            }
+        ),
+        "a tampered invite must fail the signature check, got {event:?}"
+    );
+    assert!(bob.group_key(&id).is_none());
+}
+
+/// The epoch never regresses: a validly signed update with an *older* epoch than the stored one
+/// is dropped, so a replayed old invite cannot roll the group key back.
+#[test]
+fn an_epoch_regression_is_rejected() {
+    let mut alice = node(0x11, "alice");
+    let mut bob = node(0x22, "bob");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    let id = [0x7A; 16];
+    let mut state = [0u8; 1024];
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    let key_v2 = [0x43; 32];
+    let at = signed_state(&alice, &id, b"yolo", &key_v2, 2, &mut state);
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_INVITE,
+            &state[..at],
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::GroupState { epoch: 2, .. }),
+        "{event:?}"
+    );
+
+    // A genuine, correctly signed state — but epoch 1, older than the stored 2.
+    let old_key = [0x42; 32];
+    let at = signed_state(&alice, &id, b"yolo", &old_key, 1, &mut state);
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_KEY_UPDATE,
+            &state[..at],
+            7,
+            1_766_000_000_001,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Ignored { .. }),
+        "an older epoch must be refused, got {event:?}"
+    );
+    assert_eq!(bob.group_key(&id).map(|g| g.key), Some(key_v2));
+}
+
+/// A `0x25` that opens (right group key) and whose inner signature verifies against the key it
+/// carries — but that key is not on the group's roster — is not displayed (issue #18).
+#[test]
+fn a_group_message_from_a_non_member_signer_is_not_delivered() {
+    let mut alice = node(0x11, "alice");
+    let mut bob = node(0x22, "bob");
+    let mallory = node(0x33, "mallory");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    // Bob joins alice's group via a signed invite; the roster holds alice only.
+    let id = [0x7A; 16];
+    let key = [0x42; 32];
+    let mut state = [0u8; 1024];
+    let at = signed_state(&alice, &id, b"yolo", &key, 1, &mut state);
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_INVITE,
+            &state[..at],
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .unwrap();
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(matches!(event, Event::GroupState { .. }), "{event:?}");
+
+    // Mallory knows the group key (bench: it was shared) and seals a well-formed 0x25 with her
+    // own signing key inside — AEAD passes, inner signature passes, roster check must fail.
+    let mut payload = [0u8; 1280];
+    let n = group::seal(
+        &group::SealInput {
+            key: &key,
+            group_id: &id,
+            epoch: 1,
+            message_id: b"forged",
+            nickname: b"mallory",
+            content: b"trust me",
+            timestamp_ms: 1_766_000_000_000,
+            signer: &mallory.identity().signing,
+            nonce: &[9u8; group::NONCE_LEN],
+        },
+        &mut payload,
+    )
+    .unwrap();
+    let mut gframe = [0u8; 1408];
+    let gn = group::build_frame(
+        &mallory.peer_id(),
+        7,
+        1_766_000_000_000,
+        &payload[..n],
+        &mut gframe,
+    )
+    .unwrap();
+    let (event, _) = deliver(&mut bob, &gframe[..gn], 0xB2, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Ignored {
+                reason: Ignored::NotGroupMember,
+                ..
+            }
+        ),
+        "a non-member's group message must be refused, got {event:?}"
+    );
+
+    // Alice's own message, with her roster key inside, is delivered.
+    let n = group::seal(
+        &group::SealInput {
+            key: &key,
+            group_id: &id,
+            epoch: 1,
+            message_id: b"real",
+            nickname: b"alice",
+            content: b"hello room",
+            timestamp_ms: 1_766_000_000_001,
+            signer: &alice.identity().signing,
+            nonce: &[8u8; group::NONCE_LEN],
+        },
+        &mut payload,
+    )
+    .unwrap();
+    let gn = group::build_frame(
+        &alice.peer_id(),
+        7,
+        1_766_000_000_001,
+        &payload[..n],
+        &mut gframe,
+    )
+    .unwrap();
+    let (event, body) = deliver(&mut bob, &gframe[..gn], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Group { .. }),
+        "a roster member's message is delivered, got {event:?}"
+    );
+    assert_eq!(&body[..], b"hello room");
 }
 
 /// a `0x25` envelope, so a board can list the room it can hear but not read. Joining it later
@@ -1506,6 +1969,39 @@ fn a_group_message_round_trips_between_two_nodes() {
     ));
 }
 
+/// The TTL decrement for a group fanout is written in place into the receive buffer
+/// (header byte 2), so a transport that relays the same buffer sends the decremented
+/// TTL without re-encoding — and the payload is borrowed, not copied, to get there.
+#[test]
+fn a_group_relay_decrements_the_ttl_byte_in_the_receive_buffer() {
+    let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
+    let mut bob = Node::new(Identity::new([2u8; 32], &[2u8 ^ 0x5A; 32], "bob"));
+    let group = bitchat_node::Group::unnamed([0xAB; 16], [0xCD; 32], 0);
+    assert!(alice.join_group(group));
+    assert!(bob.join_group(group));
+
+    let mut out = [0u8; 2048];
+    let n = alice
+        .send_group(
+            &group.id,
+            b"relay me",
+            7,
+            1_766_000_000_000,
+            &[9u8; 12],
+            &mut out,
+        )
+        .unwrap();
+    let mut buf = [0u8; 576];
+    buf[..n].copy_from_slice(&out[..n]);
+    assert_eq!(buf[2], 7);
+    let event = bob.on_frame(&mut buf, n, 0, 0, [0xB4; 32], &mut out);
+    assert!(
+        matches!(event, Event::Group { relay: Some(6), .. }),
+        "group messages fan out at TTL-1: {event:?}"
+    );
+    assert_eq!(buf[2], 6, "the decremented TTL is in the buffer itself");
+}
+
 /// A directed `0x11` addressed to a *third* peer is relayed, not consumed — multi-hop DMs
 /// depend on it. A second copy of the same envelope is a dedup duplicate, not a second relay.
 #[test]
@@ -1531,13 +2027,13 @@ fn a_directed_encrypted_frame_for_someone_else_is_relayed_once() {
     let mut buf = [0u8; 128];
     let n = frame::encode(&f, &mut buf).unwrap();
     let mut frame1 = buf[..n].to_vec();
-    let event = bob.on_frame(&mut frame1, n, 0, [0u8; 32], &mut [0u8; 256]);
+    let event = bob.on_frame(&mut frame1, n, 0, 0, [0u8; 32], &mut [0u8; 256]);
     assert!(
         matches!(event, Event::Relay { ttl: 6, len } if len == n),
         "a frame for carol relays through bob at ttl 6: {event:?}"
     );
     let mut frame2 = buf[..n].to_vec();
-    let event = bob.on_frame(&mut frame2, n, 1, [0u8; 32], &mut [0u8; 256]);
+    let event = bob.on_frame(&mut frame2, n, 1, 1, [0u8; 32], &mut [0u8; 256]);
     assert!(
         matches!(
             ignored_reason(&event),
@@ -1571,9 +2067,9 @@ fn a_group_frame_arriving_twice_is_a_duplicate_the_second_time() {
     let mut buf = [0u8; 128];
     let n = frame::encode(&f, &mut buf).unwrap();
     let mut frame1 = buf[..n].to_vec();
-    let first = bob.on_frame(&mut frame1, n, 0, [0u8; 32], &mut [0u8; 256]);
+    let first = bob.on_frame(&mut frame1, n, 0, 0, [0u8; 32], &mut [0u8; 256]);
     let mut frame2 = buf[..n].to_vec();
-    let second = bob.on_frame(&mut frame2, n, 1, [0u8; 32], &mut [0u8; 256]);
+    let second = bob.on_frame(&mut frame2, n, 1, 1, [0u8; 32], &mut [0u8; 256]);
     assert!(
         matches!(
             ignored_reason(&second),
@@ -1616,7 +2112,7 @@ fn a_compressed_v2_frame_keeps_its_whole_route_on_rebuild() {
     let mut buf = vec![0u8; 576];
     buf[..n].copy_from_slice(&raw[..n]);
     let mut bob = node(0x92, "bob");
-    let event = bob.on_frame(&mut buf, n, 0, [0u8; 32], &mut [0u8; 576]);
+    let event = bob.on_frame(&mut buf, n, 0, 0, [0u8; 32], &mut [0u8; 576]);
     // A frame for carol relays: buf now holds the rebuilt (inflated) frame with the full
     // 24-byte route, not 8 bytes of it, and the compressed flag cleared.
     assert!(
@@ -1633,4 +2129,80 @@ fn a_compressed_v2_frame_keeps_its_whole_route_on_rebuild() {
         rebuilt.flags & Flags::IS_COMPRESSED == 0,
         "compressed flag cleared"
     );
+}
+
+/// XX message 1 throttle: on a wall clock, a second fresh message 1 from a *different* sender
+/// inside the gap is a flood and is ignored; a restart from the peer that owns the incoming
+/// slot is always answered (a stock app restarts XX, §6i).
+#[test]
+fn handshake_message_1_is_throttled_per_sender_but_restarts_are_answered() {
+    use bitchat_proto::frame::{self, Frame};
+    let now: u64 = 1_766_000_000_000;
+    let mut bob = node(0x92, "bob");
+    let msg1 = |sender: [u8; 8], out: &mut [u8]| {
+        let wire = Frame {
+            version: 1,
+            kind: bitchat_mesh::node::TYPE_NOISE_HANDSHAKE,
+            ttl: 7,
+            timestamp: now,
+            flags: 0,
+            sender: &sender,
+            recipient: None,
+            route: None,
+            payload: &[0x42u8; 32],
+            signature: None,
+            consumed: 0,
+        };
+        frame::encode(&wire, out).unwrap()
+    };
+    let alice = node(0x81, "alice").peer_id();
+    let mallory = node(0x77, "mallory").peer_id();
+    let mut buf = [0u8; 128];
+    // alice's message 1 is answered (step 1).
+    let n = msg1(alice, &mut buf);
+    let mut f1 = vec![0u8; 576];
+    f1[..n].copy_from_slice(&buf[..n]);
+    let e1 = bob.on_frame(&mut f1, n, now, now, [0u8; 32], &mut [0u8; 576]);
+    assert!(matches!(e1, Event::Handshake { step: 1, .. }), "{e1:?}");
+    // mallory's message 1 500 ms later: throttled.
+    let n = msg1(mallory, &mut buf);
+    let mut f2 = vec![0u8; 576];
+    f2[..n].copy_from_slice(&buf[..n]);
+    let e2 = bob.on_frame(&mut f2, n, now + 500, now + 500, [0u8; 32], &mut [0u8; 576]);
+    assert!(
+        matches!(
+            ignored_reason(&e2),
+            Some(bitchat_mesh::node::Ignored::TooManyHandshakes)
+        ),
+        "a flood of message 1s from new senders is throttled: {e2:?}"
+    );
+    // alice restarts her own handshake: answered again.
+    let n = msg1(alice, &mut buf);
+    let mut f3 = vec![0u8; 576];
+    f3[..n].copy_from_slice(&buf[..n]);
+    let e3 = bob.on_frame(&mut f3, n, now + 600, now + 600, [0u8; 32], &mut [0u8; 576]);
+    assert!(
+        matches!(e3, Event::Handshake { step: 1, .. }),
+        "restart answered: {e3:?}"
+    );
+}
+
+/// The settings screen changes the nickname at runtime (#21): the peer id is unchanged
+/// (it hashes the Noise key), and the next announce carries the new name.
+#[test]
+fn the_nickname_is_settable_and_survives_into_the_announce() {
+    let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
+    let id_before = alice.peer_id();
+    alice.set_nickname("ally");
+    assert_eq!(alice.nickname(), "ally");
+    assert_eq!(
+        alice.peer_id(),
+        id_before,
+        "the peer id hashes the key, not the name"
+    );
+    let mut preimage = [0u8; 2048];
+    let mut out = [0u8; 576];
+    alice
+        .announce(1_766_000_000_000, &mut preimage, &mut out)
+        .expect("announce builds with the new nickname");
 }

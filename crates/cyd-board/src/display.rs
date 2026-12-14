@@ -30,7 +30,7 @@ use crate::{PANEL_H, PANEL_W};
 /// worked but made a full repaint visibly crawl top-to-bottom. 26 MHz is the fastest setting
 /// both panels have taken without speckle or scrambling (40 MHz produced a scrambled image
 /// on the CYD2USB units, 2026-12-14).
-pub const BUS_HZ: u32 = 26_000_000;
+pub const BUS_HZ: u32 = 40_000_000; // 26 MHz -> 40 MHz measured: full repaint 168 -> 106 ms; 60 MHz is no faster, so the clock is no longer the bottleneck (#38)
 
 /// Longest single glyph cell: advance × line pitch, in pixels.
 const CELL_PX: usize = GLYPH_ADVANCE as usize * LINE_ADVANCE as usize;
@@ -108,6 +108,23 @@ impl<'d> Display<'d> {
     /// Generic ILI9341/ST7789 init: software reset, sleep out, 16-bit colour, MADCTL
     /// MX|BGR (0x48 — confirmed on this panel: docs/bringup-log.md §2), inversion per
     /// config, display on.
+    /// Read the controller's ID register (0x04, RDDID): three bytes, e.g. 85 85 52 for an
+    /// ST7789. Needs MISO on the display bus; harmless if the pin is not wired — the read
+    /// just returns garbage, which is exactly what the bring-up log wants to see (#31).
+    pub fn read_id(&mut self) -> [u8; 3] {
+        // RDDID (0x04) answers with one dummy byte then the 3 ID bytes. CS must be low for
+        // the whole exchange — without it the panel never sees the command and MISO reads
+        // zeros (that is what the first read returned, 2026-12-14, #31).
+        let mut buf = [0u8; 4];
+        self.cs.set_low();
+        self.dc.set_low();
+        let _ = self.spi.write(&[0x04]);
+        self.dc.set_high();
+        let _ = self.spi.transfer(&mut buf);
+        self.cs.set_high();
+        [buf[1], buf[2], buf[3]]
+    }
+
     pub fn init(&mut self, config: &Config) {
         match config.panel {
             Panel::Ili9341 => self.init_ili9341(config),

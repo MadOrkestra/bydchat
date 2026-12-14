@@ -42,12 +42,14 @@ use bitchat_proto::inner::Inner;
 use bitchat_proto::peer_id::PEER_ID_LEN;
 
 use crate::group;
-use crate::identity::{Identity, MAX_NICKNAME};
+use crate::identity::{Identity, MAX_NICKNAME, Nickname};
 use crate::session::{Error, Session};
 
 /// Sessions kept at once. One per link, and this board has one link at a time; four leaves
 /// room for a peer that re-handshakes without tearing the old session down first.
 pub const MAX_SESSIONS: usize = 4;
+/// Minimum gap between an answered XX message 1 and a *different* sender's message 1.
+const HANDSHAKE_MIN_GAP_MS: u64 = 2_000;
 
 /// TTL on the frames this node originates. Upstream's default is 7.
 pub const DEFAULT_TTL: u8 = 7;
@@ -141,8 +143,11 @@ pub enum Event {
         kind: u8,
         len: usize,
     },
-    /// A group state arrived inside a session: an invite (`0x06`) or a key update (`0x07`).
-    /// The group is now in the key table under this id, and `out[..name_len]` holds its name.
+    /// A group state arrived inside a session and **passed verification**: an invite (`0x06`) or
+    /// a key update (`0x07`) whose signer fingerprint matches the session peer, whose
+    /// creator/admin signature verified (against the pinned key for a group we already held), and
+    /// whose creator/epoch did not regress. The group is now in the key table under this id with
+    /// its roster stored, and `out[..name_len]` holds its name (issues #17/#18).
     GroupState {
         from: [u8; PEER_ID_LEN],
         group_id: [u8; group::GROUP_ID_LEN],
@@ -172,6 +177,9 @@ pub struct Node {
     seen_count: usize,
     outgoing: Option<Pending>,
     incoming: Option<Pending>,
+    /// Last answered XX message 1: (sender, at). A fresh message 1 from a *different* sender
+    /// inside the gap is a flood — any 32-byte blob resets the single incoming slot otherwise.
+    last_handshake_answer: Option<([u8; PEER_ID_LEN], u64)>,
     /// Compressed frames expanded since construction. Not mesh policy — the mesh never learns a
     /// frame was compressed — so it is counted here, where the work happens.
     inflated: u32,
@@ -189,6 +197,7 @@ impl Node {
             seen_count: 0,
             outgoing: None,
             incoming: None,
+            last_handshake_answer: None,
             inflated: 0,
         }
     }
@@ -385,8 +394,8 @@ impl Node {
     /// Drop peers that have gone quiet, returning how many. The window is the mesh layer's
     /// rule (`bitchat_mesh::node::PEER_TIMEOUT_MS`); a transport only has to call it on a
     /// timer, with the same clock it passes to [`Node::on_frame`].
-    pub fn expire_peers(&mut self, now_ms: u64) -> usize {
-        self.mesh.expire_peers(now_ms)
+    pub fn expire_peers(&mut self, mono_ms: u64) -> usize {
+        self.mesh.expire_peers(mono_ms)
     }
 
     /// Our own public message, signed. `out` receives the frame.
@@ -433,11 +442,16 @@ impl Node {
     /// `ephemeral` is used only when a handshake step needs an ephemeral secret from this
     /// side (answering message 1). It is ignored otherwise, so a caller can pass a fresh one
     /// on every call.
+    /// `wall_ms` feeds the ±120 s freshness check against peer stamps; `mono_ms` (uptime)
+    /// feeds every lifetime the mesh keeps — dedup, reassembly, peer last_seen — so a clock
+    /// re-sync never ages the peer table out in one jump (bench: header count flapped to
+    /// 0/0 whenever the offset was re-adopted, 2026-12-14).
     pub fn on_frame(
         &mut self,
         buf: &mut [u8],
         received: usize,
-        now_ms: u64,
+        wall_ms: u64,
+        mono_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
@@ -472,7 +486,7 @@ impl Node {
             .unwrap_or(false)
         {
             return match self.inflate_frame(buf, received, out) {
-                Some(len) => self.on_frame(buf, len, now_ms, ephemeral, out),
+                Some(len) => self.on_frame(buf, len, wall_ms, mono_ms, ephemeral, out),
                 None => Event::Unusable,
             };
         }
@@ -494,7 +508,7 @@ impl Node {
                         r.len() != PEER_ID_LEN || r[..n] != self.peer_id()[..n]
                     });
                 if directed_elsewhere {
-                    return match self.mesh.relay_outside_mesh(buf, now_ms) {
+                    return match self.mesh.relay_outside_mesh(buf, mono_ms) {
                         mesh::Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
                         mesh::Outcome::Ignored(reason) => Event::Ignored {
                             kind: Some(kind),
@@ -510,7 +524,7 @@ impl Node {
                 // second link carries the same frame — without this, one group message
                 // arriving on two links is displayed twice.
                 if kind == group::TYPE_GROUP_MESSAGE
-                    && self.mesh.dedup_only(&buf[..received], now_ms)
+                    && self.mesh.dedup_only(&buf[..received], mono_ms)
                 {
                     return Event::Ignored {
                         kind: Some(kind),
@@ -519,13 +533,13 @@ impl Node {
                 }
                 match kind {
                     mesh::TYPE_NOISE_HANDSHAKE => {
-                        self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
+                        self.on_handshake(&mut buf[..received], ephemeral, wall_ms, out)
                     }
                     mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
                     _ => self.on_group(buf, received, out),
                 }
             }
-            _ => self.on_mesh_frame(buf, received, now_ms, ephemeral, out),
+            _ => self.on_mesh_frame(buf, received, wall_ms, mono_ms, ephemeral, out),
         }
     }
 
@@ -562,9 +576,74 @@ impl Node {
         self.seen_count += 1;
     }
 
-    /// The peers we have tabled from announces: (peer id, nickname bytes).
+    /// The peers we have tabled from announces: (peer id, nickname bytes). Ourselves is never
+    /// listed: a relayed copy of our own announce upserts our own id into the mesh table, and a
+    /// board must not offer itself as a chat in the dropdown (seen on c1+c2, 2026-12-14).
     pub fn peers(&self) -> impl Iterator<Item = ([u8; PEER_ID_LEN], &[u8])> {
-        self.mesh.peers.iter().map(|p| (p.id, p.nickname()))
+        let own = self.identity.peer_id();
+        self.mesh
+            .peers
+            .iter()
+            .filter(move |p| p.id != own)
+            .map(|p| (p.id, p.nickname()))
+    }
+
+    /// (active, total) peers in the table at `now_ms`: active = announced within
+    /// [`mesh::PEER_TIMEOUT_MS`]. Total includes stale entries until `expire_peers` removes
+    /// them, which is exactly the active/total split a room header wants to show.
+    pub fn peer_counts(&self, mono_ms: u64) -> (usize, usize) {
+        let mut active = 0;
+        let mut total = 0;
+        for p in self.mesh.peers.iter() {
+            total += 1;
+            if mono_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS {
+                active += 1;
+            }
+        }
+        (active, total)
+    }
+
+    /// Is this peer active at `now_ms` (announced within the timeout)?
+    pub fn peer_active(&self, id: &[u8; PEER_ID_LEN], mono_ms: u64) -> bool {
+        self.mesh
+            .peers
+            .get(id)
+            .map(|p| mono_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS)
+            .unwrap_or(false)
+    }
+
+    /// (active, total) members of a group we hold, at `now_ms`: total is the stored roster
+    /// size, active counts roster members whose peer id is fresh in the peer table.
+    /// `None` when the group is unknown or was joined by key only (no roster to count).
+    pub fn group_counts(
+        &self,
+        id: &[u8; group::GROUP_ID_LEN],
+        mono_ms: u64,
+    ) -> Option<(usize, usize)> {
+        let g = self.group_key(id)?;
+        if !g.has_roster() {
+            return None;
+        }
+        let mut active = 0;
+        for m in &g.members[..g.member_count] {
+            let pid = bitchat_proto::peer_id::peer_id(&m.signing_key);
+            if self.peer_active(&pid, mono_ms) {
+                active += 1;
+            }
+        }
+        Some((active, g.member_count))
+    }
+
+    /// The nickname our announces carry (the settings screen edits this, #21).
+    pub fn nickname(&self) -> &str {
+        self.identity.nickname.as_str()
+    }
+
+    /// Replace the nickname, truncated to `MAX_NICKNAME` on a character boundary. The peer id
+    /// does not change (it hashes the Noise key, not the name); the next announce carries the
+    /// new one, which is why the caller re-announces.
+    pub fn set_nickname(&mut self, nick: &str) {
+        self.identity.nickname = Nickname::new(nick);
     }
 
     /// Store a group's shared key. Returns false when the table is full.
@@ -639,22 +718,25 @@ impl Node {
                 };
             }
         };
-        // The payload is copied out so the TTL decrement below can mutate `buf`.
-        let payload_start = received - payload_len;
-        let mut payload = [0u8; 1280];
-        if payload_len > payload.len() || payload_len > received {
+        // Fanout like a public message: decrement the TTL in place (byte 2 of the header) and
+        // relay unless it has reached 1. This happens *before* the payload is borrowed so the
+        // borrow checker is happy and so the payload is never copied out of `buf` — the header
+        // (byte 2 included) never overlaps the payload, which `frame::decode` guarantees starts
+        // after it.
+        if payload_len > received {
             return Event::Unusable;
         }
-        payload[..payload_len].copy_from_slice(&buf[payload_start..received]);
-        let payload = &payload[..payload_len];
-        // Fanout like a public message: decrement the TTL in place (byte 2 of the header) and
-        // relay unless it has reached 1.
+        let payload_start = received - payload_len;
         let relay = if ttl > 1 {
             buf[2] = ttl - 1;
             Some(ttl - 1)
         } else {
             None
         };
+        if payload_start < 3 {
+            return Event::Unusable;
+        }
+        let payload = &buf[payload_start..received];
         let envelope = match group::decode_envelope(payload) {
             Ok(e) => e,
             Err(_) => {
@@ -684,6 +766,15 @@ impl Node {
                 };
             }
         };
+        // Roster check (#18): the AEAD tag and the inner signature both passed, which proves the
+        // payload was authored by `sender_key` — now that key must be on the group's stored
+        // roster. A key-only join (`gjoin`, no invite) has no roster and skips this check.
+        if g.has_roster() && !g.is_member_key(plain.sender_key) {
+            return Event::Ignored {
+                kind: Some(group::TYPE_GROUP_MESSAGE),
+                reason: mesh::Ignored::NotGroupMember,
+            };
+        }
         // `plain` borrows `scratch`; copy what the event and `out` need before returning.
         let mut nickname = [0u8; 32];
         let nickname_len = core::cmp::min(plain.nickname.len(), nickname.len());
@@ -712,7 +803,8 @@ impl Node {
         &mut self,
         buf: &mut [u8],
         received: usize,
-        now_ms: u64,
+        wall_ms: u64,
+        mono_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
@@ -728,7 +820,7 @@ impl Node {
         // The type byte is only for the caller's log line; the mesh decides, and a frame that
         // does not decode is one it will reject anyway.
         let kind = frame::decode(frame).ok().map(|decoded| decoded.kind);
-        match self.mesh.on_frame(frame, now_ms, out) {
+        match self.mesh.on_frame(frame, wall_ms, mono_ms, out) {
             Outcome::Ignored(reason) => Event::Ignored { kind, reason },
             Outcome::Peer {
                 from,
@@ -775,7 +867,7 @@ impl Node {
             }
             Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
             Outcome::Reassembled(complete) => {
-                self.on_reassembled(buf, complete, now_ms, ephemeral, out)
+                self.on_reassembled(buf, complete, wall_ms, mono_ms, ephemeral, out)
             }
             // Unreachable through this router: a `0x11` frame goes to `on_encrypted` above, so
             // the mesh layer only sees one when it rebuilds a ciphertext frame from fragments,
@@ -889,7 +981,8 @@ impl Node {
         &mut self,
         buf: &mut [u8],
         complete: Complete,
-        now_ms: u64,
+        wall_ms: u64,
+        mono_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
@@ -901,7 +994,7 @@ impl Node {
             return Event::Unusable;
         }
         buf[..len].copy_from_slice(&out[..len]);
-        self.on_frame(buf, len, now_ms, ephemeral, out)
+        self.on_frame(buf, len, wall_ms, mono_ms, ephemeral, out)
     }
 
     /// One XX step.
@@ -1001,6 +1094,24 @@ impl Node {
         if frame.payload.len() != 32 {
             return Event::Unusable;
         }
+        // Throttle: a fresh message 1 from a sender other than the one we last answered,
+        // inside the gap, is a flood — it would reset the single incoming slot. Only on a
+        // wall clock (boot-relative ms cannot measure a gap), and a restart from the last
+        // answered peer is always allowed (a stock app restarts XX, §6i).
+        const WALL_CLOCK_FLOOR_MS: u64 = 86_400_000;
+        let throttled = now_ms >= WALL_CLOCK_FLOOR_MS
+            && match self.last_handshake_answer {
+                Some((peer, at)) => {
+                    peer != sender && now_ms.saturating_sub(at) < HANDSHAKE_MIN_GAP_MS
+                }
+                None => false,
+            };
+        if throttled {
+            return Event::Ignored {
+                kind: Some(mesh::TYPE_NOISE_HANDSHAKE),
+                reason: mesh::Ignored::TooManyHandshakes,
+            };
+        }
         let mut handshake = HandshakeState::new(Role::Responder, &[], self.identity.noise_static);
         handshake.set_ephemeral(ephemeral);
         if handshake.read_message(frame.payload, &mut message).is_err() {
@@ -1014,6 +1125,7 @@ impl Node {
             handshake,
             peer: Some(sender),
         });
+        self.last_handshake_answer = Some((sender, now_ms));
         match self.encode_handshake(&sender, &reply[..len], now_ms, out) {
             Ok(written) => Event::Handshake {
                 peer: Some(sender),
@@ -1057,6 +1169,9 @@ impl Node {
                 };
             }
         };
+        // The peer's Noise static key, authenticated by the handshake. Its full SHA-256 is the
+        // fingerprint the group-state checks compare against (upstream `meshFingerprint`).
+        let remote_static = session.remote_static();
 
         let mut plaintext = [0u8; MAX_INNER];
         let len = match session.open(frame.payload, &[], &mut plaintext) {
@@ -1085,42 +1200,113 @@ impl Node {
         }
         out[..inner.body.len()].copy_from_slice(inner.body);
         // A group invite (`0x06`) or key update (`0x07`) is creator-signed group state, and the
-        // only way a board ever learns a group's name and key: it arrives inside a session, so the
-        // sender is authenticated by the handshake that carried it. Upstream also verifies the
-        // roster signature before *changing* a group it already knows; this build takes the key and
-        // the name, which is what makes a group reachable at all (see `group::decode_state`).
+        // only way a board ever learns a group's name, key and roster. It arrives inside a
+        // session, but any radio peer can open an XX — so the session authenticates the sender,
+        // and `on_group_state` verifies the rest (issues #17/#18).
         let is_group_state = inner.kind == bitchat_proto::inner::TYPE_GROUP_INVITE
             || inner.kind == bitchat_proto::inner::TYPE_GROUP_KEY_UPDATE;
-        if is_group_state && let Some(state) = group::decode_state(inner.body) {
-            let mut name_len = state.name.len();
-            if out.len() < name_len {
-                name_len = out.len();
-            }
-            out[..name_len].copy_from_slice(&state.name[..name_len]);
-            let group = group::Group::unnamed(state.id, state.key, state.epoch);
-            // An existing entry is replaced: a key update is a *new* epoch key for a group we
-            // already know, and keeping the old one would leave the group unreadable.
-            match self
-                .groups
-                .iter_mut()
-                .find(|slot| slot.as_ref().map(|g| g.id == state.id).unwrap_or(false))
-            {
-                Some(slot) => *slot = Some(group),
-                None => {
-                    self.join_group(group);
-                }
-            }
-            return Event::GroupState {
-                from: sender,
-                group_id: state.id,
-                epoch: state.epoch,
-                name_len,
-            };
+        if is_group_state {
+            return self.on_group_state(sender, remote_static, inner.body, out);
         }
         Event::Private {
             from: sender,
             kind: inner.kind,
             len: inner.body.len(),
+        }
+    }
+
+    /// A group invite (`0x06`) or key update (`0x07`) from an established session with
+    /// `remote_static`. The full upstream check set (`ChatGroupCoordinator.applyGroupState`,
+    /// read 2026-12-14) before the key table is touched:
+    ///
+    /// 1. the session peer's fingerprint (SHA-256 of its Noise static key) must equal the state's
+    ///    `signerFingerprint` — the session peer must *be* the signer;
+    /// 2. for a group we already hold, the signer must be an admin of the *stored* group
+    ///    (creator ∪ stored admins) and the stored roster's key for that signer is the pinned key
+    ///    the signature must verify against; for a brand-new invite the signer must be the
+    ///    creator or in the state's own admin list;
+    /// 3. the creator/admin Ed25519 signature over the state TLV must verify
+    ///    (`group::verify_state`);
+    /// 4. for an existing group: same creator (fingerprint AND signing key), no epoch regression,
+    ///    and the deterministic equal-epoch tie-break (keep the lexicographically smaller key).
+    ///
+    /// Anything that fails is `Ignored` — never stored, never relayed, never shown. Not
+    /// implemented from upstream: the removal branch (a signed roster that no longer includes us
+    /// tears the group down) — a verified state without us still updates the key here, which only
+    /// the real creator can trigger.
+    fn on_group_state(
+        &mut self,
+        sender: [u8; PEER_ID_LEN],
+        remote_static: [u8; 32],
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Event {
+        let reject = |reason: mesh::Ignored| Event::Ignored {
+            kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
+            reason,
+        };
+        let Some(state) = group::decode_state(body) else {
+            return reject(mesh::Ignored::BadInner);
+        };
+        let sender_fp = bitchat_proto::peer_id::fingerprint(&remote_static);
+        if sender_fp != state.signer_fp {
+            // The session peer is not who the state names as its signer.
+            return reject(mesh::Ignored::BadSignature);
+        }
+        let existing = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|g| g.id == state.id)
+            .copied();
+        let (authorized, pinned) = match &existing {
+            Some(g) => (
+                Some((&g.creator_fp, &g.admins[..g.admin_count])),
+                g.signer_key(&state.signer_fp),
+            ),
+            None => (None, None),
+        };
+        if existing.is_some() && pinned.is_none() {
+            // The signer is not in the stored roster at all (upstream drops this too).
+            return reject(mesh::Ignored::BadSignature);
+        }
+        if group::verify_state(&state, authorized, pinned.as_ref()).is_err() {
+            return reject(mesh::Ignored::BadSignature);
+        }
+        if let Some(g) = &existing {
+            let creator_key = group::roster_find(state.roster, &state.creator_fp)
+                .map(|c| c.signing_key)
+                .unwrap_or([0u8; group::SIGNING_KEY_LEN]);
+            if !g.has_same_creator(&state.creator_fp, &creator_key)
+                || state.epoch < g.epoch
+                || (state.epoch == g.epoch && state.key != g.key && state.key > g.key)
+            {
+                return reject(mesh::Ignored::BadSignature);
+            }
+        }
+        let new_group = group::Group::from_state(&state);
+        // The event carries the name for display, truncated to the label column width; the
+        // signature was verified over the full wire name.
+        let mut name_len = core::cmp::min(state.name.len(), group::MAX_GROUP_NAME);
+        if out.len() < name_len {
+            name_len = out.len();
+        }
+        out[..name_len].copy_from_slice(&state.name[..name_len]);
+        match self
+            .groups
+            .iter_mut()
+            .find(|slot| slot.as_ref().map(|g| g.id == state.id).unwrap_or(false))
+        {
+            Some(slot) => *slot = Some(new_group),
+            None => {
+                self.join_group(new_group);
+            }
+        }
+        Event::GroupState {
+            from: sender,
+            group_id: state.id,
+            epoch: state.epoch,
+            name_len,
         }
     }
 

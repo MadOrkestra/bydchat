@@ -38,6 +38,7 @@ pub mod private_message;
 pub mod request_sync;
 #[cfg(feature = "selftest")]
 pub mod selftest;
+pub mod sha256;
 pub mod signing;
 pub mod tlv;
 

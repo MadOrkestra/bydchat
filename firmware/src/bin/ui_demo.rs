@@ -21,7 +21,10 @@
 use cyd_board::display::{Config as DisplayConfig, Display};
 use cyd_board::touch::Calibration;
 use cyd_board::xpt2046::Touch;
-use cyd_ui::{Item, Key, Layout, Screen, Tap, caret_rect, dropdown_hit, tap};
+use cyd_ui::{
+    BUBBLE_GAP, BUBBLE_MARGIN, Item, Key, Layout, Screen, Tap, bubble_height, caret_rect,
+    dropdown_hit, tap,
+};
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::main;
 use esp_hal::spi::master::{Config as SpiConfig, Spi};
@@ -121,6 +124,13 @@ impl Line {
         self.len = 0;
     }
 
+    /// Drop the last character (the backspace button).
+    fn pop_back(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+        }
+    }
+
     fn push(&mut self, c: char) {
         if self.len < LINE && c.is_ascii() {
             self.buf[self.len] = c as u8;
@@ -165,18 +175,6 @@ impl Log {
         self.mine[self.count] = mine;
         self.count += 1;
     }
-
-    /// Index into `lines` of the message drawn on row `row` of a layout with `rows` rows,
-    /// so the newest message is always on the bottom row.
-    fn at(&self, row: i32, rows: i32) -> Option<usize> {
-        let first = self.count as i32 - rows;
-        let i = first + row;
-        if i < 0 || i >= self.count as i32 {
-            None
-        } else {
-            Some(i as usize)
-        }
-    }
 }
 
 /// The conversations as dropdown rows: name, and a short right-hand detail. The detail is
@@ -202,12 +200,28 @@ fn paint_all(
     open: bool,
 ) {
     Screen::clear(display);
-    Screen::draw_header(display, layout, ROOM_NAME[current], current != 0);
+    Screen::draw_header(display, layout, ROOM_NAME[current], None, current != 0);
     let log = &logs[current];
-    for row in 0..layout.log_lines() {
-        if let Some(i) = log.at(row, layout.log_lines()) {
-            Screen::draw_log_line(display, layout, row, log.lines[i].as_str(), log.mine[i]);
+    // The tail that fits the band, top-down in flow position; one message per bubble.
+    // The oldest visible message is the first whose slot still fits.
+    let mut y = layout.log.y + BUBBLE_MARGIN;
+    let mut first = 0usize;
+    while first < log.count {
+        let next = y + bubble_height(1) + BUBBLE_GAP;
+        if next > layout.log.bottom() {
+            break;
         }
+        y = next;
+        first += 1;
+    }
+    let mut y = layout.log.y + BUBBLE_MARGIN;
+    for i in first..log.count {
+        let line = log.lines[i].as_str();
+        // Every demo message carries its stamp so both placements (ours: left edge,
+        // theirs: right edge) are visible on the glass. One message per bubble: the demo
+        // log does not wrap.
+        Screen::draw_log_message(display, layout, y, &[line], log.mine[i], 0, "12:34");
+        y += bubble_height(1) + BUBBLE_GAP;
     }
     // The caret blinks in both modes: it is the only cue that the strip is an input.
     Screen::draw_compose(display, layout, compose, true);
@@ -220,6 +234,12 @@ fn paint_all(
 #[main]
 fn main() -> ! {
     let p = esp_hal::init(esp_hal::Config::default());
+
+    // cyd-ui allocates now (wrap_text builds `Vec`s of rows, #48), so the demo needs a
+    // heap even though it runs no radio. Same allocator p3/p5 use; small, because the
+    // demo only wraps one log's worth of text at a time.
+    use esp_alloc as _;
+    esp_alloc::heap_allocator!(size: 24 * 1024);
 
     let _bl = Output::new(p.GPIO21, Level::High, OutputConfig::default());
     let dc = Output::new(p.GPIO2, Level::Low, OutputConfig::default());
@@ -383,6 +403,14 @@ fn main() -> ! {
                         Screen::draw_key(&mut display, &layout, key, false);
                         caret_on = true;
                         esp_println::println!("UI: key {} us", t.elapsed().as_micros());
+                    }
+                    Key::Bksp => {
+                        Screen::draw_key(&mut display, &layout, key, true);
+                        compose.pop_back();
+                        Screen::draw_compose(&mut display, &layout, compose.as_str(), true);
+                        Screen::draw_key(&mut display, &layout, key, false);
+                        caret_on = true;
+                        esp_println::println!("UI: bksp {} us", t.elapsed().as_micros());
                     }
                     Key::Send => {
                         Screen::draw_key(&mut display, &layout, key, true);

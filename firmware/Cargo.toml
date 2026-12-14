@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "bitchat-cyd firmware: ESP32 CYD port of bitchat (Phase P0 skeleton)"
 
 # The binary name is not cosmetic: dev.sh / flash-host.sh default to
@@ -52,7 +53,7 @@ u8g2-fonts = { version = "0.9.1", default-features = false, features = [
 ] }
 # The wire format itself. `no_std`, so it links; p4 uses it to replay upstream's vectors
 # on the board (host tests in that crate are the authority, target runs are the check).
-bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest"] }
+bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest", "hw-sha"] }
 # The node: identity, mesh tables and Noise sessions, i.e. everything that turns a byte
 # string into a conversation (`src/bin/p5.rs` is its first user on target). `no_std` and
 # allocator-free like the crates above, so it is inert for the bins that do not mention it —

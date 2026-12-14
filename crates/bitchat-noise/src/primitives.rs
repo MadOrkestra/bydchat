@@ -1,15 +1,17 @@
 //! The five primitives the Noise suite `25519_ChaChaPoly_SHA256` is built from, plus
 //! the two derivation functions Noise layers on top of them.
 //!
-//! `HMAC-SHA256` and `HKDF` are implemented here over `sha2` instead of pulling in the
-//! `hmac`/`hkdf` crates: the board has no allocator, and both are short, fixed-size,
-//! allocation-free constructions whose correctness is pinned by the Noise vectors in
-//! `tests/vectors.rs` (a wrong HMAC or a wrong HKDF label cannot produce the vectors'
-//! handshake hash and ciphertexts).
+//! `HMAC-SHA256` and `HKDF` are implemented here over the workspace's single SHA-256
+//! entry point ([`bitchat_proto::sha256`]) instead of pulling in the `hmac`/`hkdf`
+//! crates: the board has no allocator, and both are short, fixed-size, allocation-free
+//! constructions whose correctness is pinned by the Noise vectors in `tests/vectors.rs`
+//! (a wrong HMAC or a wrong HKDF label cannot produce the vectors' handshake hash and
+//! ciphertexts). Routing through the shared helper also means the firmware builds hash
+//! with the ESP32's hardware accelerator and `sha2` is not linked at all (issue #35).
 
+use bitchat_proto::sha256::sha256_parts;
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::Error;
@@ -28,11 +30,7 @@ const BLOCK_LEN: usize = 64;
 
 /// `HASH(data)` over the concatenation of `parts`, without allocating.
 pub(crate) fn hash(parts: &[&[u8]]) -> [u8; HASH_LEN] {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(part);
-    }
-    hasher.finalize().into()
+    sha256_parts(parts)
 }
 
 /// HMAC-SHA256, RFC 2104 / FIPS 198-1.
@@ -52,17 +50,16 @@ pub(crate) fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; HASH_LEN] {
         outer_pad[i] ^= byte;
     }
 
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    for part in parts {
-        inner.update(part);
-    }
-    let inner = inner.finalize();
+    // One HASH(inner_pad || parts...) — the parts are few and fixed by the call sites
+    // (never by radio content, so the count assert cannot be triggered by a peer).
+    const MAX_PARTS: usize = 16;
+    assert!(parts.len() <= MAX_PARTS, "hmac: too many parts");
+    let mut inner_input = [&[] as &[u8]; MAX_PARTS + 1];
+    inner_input[0] = &inner_pad;
+    inner_input[1..1 + parts.len()].copy_from_slice(parts);
+    let inner = sha256_parts(&inner_input[..1 + parts.len()]);
 
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner);
-    outer.finalize().into()
+    sha256_parts(&[&outer_pad, &inner])
 }
 
 /// `HKDF(ck, ikm, 2)` from Noise spec §4.2: extract with the chaining key as salt,

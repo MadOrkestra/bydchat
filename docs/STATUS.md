@@ -2,6 +2,69 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 22:00 (**#65 regression fixed and verified on hardware**).
+**The phone↔board handshake is back.** Root cause of the #65 regression: the #35 HW-SHA
+wrapper (`bitchat_proto::sha256::sha256_parts`, commit `e88da7b` 11:24 — after the last
+verified phone handshake) discarded esp-hal `ShaDigest::update`'s returned remainder, so
+every hash whose input crossed the engine's 64-byte chunk inside one `update()` lost its
+tail. In the XX responder's message 2 that is exactly `mix_hash` of the encrypted static
+key (`hash(h(32) || ct(48))`), so the transcript hash broke and our message 2's final tag
+was wrong — a correct peer (the stock app) rejects it and retries message 1 forever.
+**c1↔c2 kept working only because both boards compute the identical wrong transcript**
+(two wrongs cancel); announce signatures kept verifying because Ed25519 uses
+curve25519-dalek's SHA-512, not this wrapper. Proven by replaying all 22 captured
+message-2 transmissions on the host (dev-seed identity ⇒ keys derivable): all 22 match a
+host replay for bytes 0..80 and diverge at exactly byte 80. **Fix:** feed the remainder
+back until the part is consumed; boot self-test now covers the failing shape (32+48-byte
+parts) with a known-answer vector. **Verified on hardware 21:49–22:00:** phone→c1 XX
+`established=yes` + `SESSION UP` with no app-side cache clearing (the #65 stale-key
+hypothesis is disproven — the app re-learns keys from announces), c1→phone DM answered
+with a delivered receipt, c1↔c2 XX re-established post-flash. #65 closed; new issues:
+#66 (the `dev_seed_identity()` gate is dead code — found during this dig, unrelated to
+the regression), #67 (unknown frame type 0x21 from the phone after session setup).
+
+**Last updated:** 2026-12-14 (#20/#31/#36 session, host-verified). **Fuzz-lite landed**
+(`bitchat-proto/tests/fuzz_lite.rs` + the earlier router-level `bitchat-node` suite): every
+truncation, every single-byte flip and 256 seeded random mutations per seed across
+`frame::decode`, `fragment`, `inner`, `private_message`, `tlv` readers, capabilities and
+inflate — 2,390 cases, no panic, runs in CI as an ordinary test (#20). **Panel identified
+functionally as ST7789** (#31): RDDID (0x04) with CS properly toggled returns garbage on
+both boards (never `85 85 52`; MISO unreliable on these clones), so the boot log says so
+honestly — `docs/bringup-log.md` §6zq. **Ed25519 basepoint table decision** (#36): the
+`fast` feature's 30,720 B table stays — dropping it saves only 39,824 B of ELF (~1 % of
+the 4 MB part) and host verify is just ~13 % slower without it; confirmed in `.rodata`,
+not DRAM. All host suites (20 test binaries, 6 crates), fmt, host clippy, esp clippy
+`-D warnings` and the `--locked` p5 build are green.
+
+**Last updated:** 2026-12-14 (NVS identity persistence, #22 — hardware-verified). **The
+identity is no longer compiled in**: Noise static key, Ed25519 seed and nickname live in two
+sectors of the `nvs` partition (0xC000–0xDFFF) via `cyd_board::store`'s host-tested
+append-only log over esp-storage 0.11; first boot generates them from the TRNG and persists
+them (permanent #23 fix — dev seeds only with `ALLOW_DEV_IDENTITY=1` and an empty store, and
+gated). Nickname edits persist on the status tick. **Proven on hardware 2026-12-14:** c1
+flashed twice + rebooted → `nvs: identity loaded from flash at 0xc000` and the same peer ID
+(`ed13dfd8ce30ca6c`) every boot; c2 → `cb521c9d98e1dd6c`; c1↔c2 announce + Noise XX
+`established=yes sessions=1` both ways with the persisted identities; both paint
+(`ui: panel init Cyd2Usb`, `BITCHAT_UI=1`). esp-storage note: without its `bytewise-read`
+feature, `read_nor`/`write_nor` refuse unaligned offsets/lengths, so the adapter works word
+by word (read-modify-write, `current & new`); the log's sector erases are already aligned.
+Layout note: nvs sectors 0x9000–0xC000 hold vendor WiFi data — the
+log treats 0xC000 as a dirty sector and appends/compacts on the 0xD000 side. **Proven on
+hardware 2026-12-14 (#24):** the group store also lives on this log now (keys 4–7, 77-byte
+records: id+key+epoch+name), the legacy raw sector at 0xE000 is migrated once and erased.
+**Proven on hardware 2026-12-14 (#22):** favourites live on the log too (key 8, count+4×8-byte
+peer ids, console `fav`/`unfav`/`favs`, room list marks them "favourite"). Message history
+stays a capped RAM ring **by design** (`05` §2.1: no PSRAM; a flash record would compact the
+12 KiB log sector every ~30 messages — flash wear), so no history record key.
+
+**Last updated:** 2026-12-14 (group store + favourites on the NVS log, #24/#22, hardware-verified). **Creator-signed group invites/key
+updates (inner `0x06`/`0x07`) are now verified before the key table is touched — issues #17/#18
+closed** (session peer must be the named signer; stored-admin + pinned-key rules for held
+groups; Ed25519 over the v1/v2(/v3) content; creator pin and no epoch regression; `0x25` senders
+must be on the stored roster). Host-proven with forged-update/regression/non-member tests; esp
+build, clippy `-D warnings`, fmt and all host suites green. Node grew to 14,696 B (budget now
+15 KiB). See the group-invite paragraph below.
+
 **Last updated:** 2026-12-14 (issue-clearing session). PRs: #40 (one-row repaint, double-echo,
 relayed-announce link hang-up), #41 (audit fixes #4/#6/#7/#12), #42 (changelog/releases docs),
 #43 (mesh/node relay+dedup #8/#9/#11/#14/#5), #44 (freshness/signed-leave/XX throttle
@@ -9,7 +72,9 @@ relayed-announce link hang-up), #41 (audit fixes #4/#6/#7/#12), #42 (changelog/r
 #20), #48 (word-wrap #30), #49 (display SPI 40 MHz, repaint 168->106 ms #38),
 #50 (panel RDDID boot log #31), #51 (stack buffers right-sized #37:
 on_group payload copy gone, OUT_BUF 1088->680 pinned to the 673 B worst
-case). 39 audit issues filed and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
+case), #52 (all SHA-256 on the ESP32 hw accelerator #35, sha2 unlinked,
+ELF -11 KB, boot KAT + c1<->c2 XX session verified). 39 audit issues filed
+and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
 duplicate-link hang-up and double-echo all fixed and hardware-verified.** The relayed-announce
 bug: an announce *relayed* by the phone (c1's, arriving on the phone's link to c2) condemned
 that link as a "duplicate" and hung it up mid-XX, so c2 never verified with the phone —
@@ -51,12 +116,25 @@ withdrawn while an initiator is armed — the ESP32 controller asserts in `llc.c
 Retransmitted DMs are shown once (`SEEN_DM` ring of (sender, message id)); the delivered receipt
 still goes out on every copy.
 
-**Group discovery takes names now.** The inner `0x06`/`0x07` group state is decoded
-(`group::decode_state`, host-tested): group id, name and epoch key land in the node's key table
-and the name in a firmware-side label table, so the dropdown shows `#yolo` instead of `=7A7A`.
-The creator signature is deliberately not verified yet (the sender is authenticated by the Noise
-session the invite arrived in; a wrong key only yields frames that fail their own AEAD tag) —
-that check, with the roster it needs, is the next step.
+**Group invites are now verified, not just decoded (2026-12-14, issues #17/#18 closed).** The
+inner `0x06`/`0x07` group state is fully parsed (`group::decode_state`: roster blob, creator and
+signer fingerprints, admin list, legacy + v3 signatures) and checked the way upstream's
+`ChatGroupCoordinator.applyGroupState` checks it (`group::verify_state`): the Noise session peer's
+fingerprint must equal the state's `signerFingerprint`; for a held group the signer must be a
+stored admin and match the pinned stored signing key; the creator/admin Ed25519 signature must
+verify over the v1/v2 content (v3 when member routing is present); the creator pin (fingerprint
+AND key) must not change and the epoch must not regress (equal-epoch tie-break on the smaller
+key). Only then does the key/roster land in the table. Opened `0x25` messages are additionally
+checked against the stored roster: a message whose inner `senderSigningKey` is not a member is
+dropped (`Ignored::NotGroupMember`) even though its AEAD tag and inner signature are valid. A
+forged key update over a valid session is refused and the stored key is untouched (host-proven:
+forged update, forged signer attribution, tampered signature, epoch regression, non-member
+sender — `crates/bitchat-node/tests/loopback.rs`). Limits: roster storage is capped at
+`MAX_MEMBERS_PER_GROUP` = 6 per group (Node budget; a bigger group is accepted but only the first
+6 members pass the `0x25` check), wire admin lists at 8, and a key-only `gjoin` group has no
+roster, so it accepts no invite and skips the `0x25` membership check. Upstream's removal branch
+(a signed roster that drops us) is not implemented. The name still lands in the firmware-side
+label table, so the dropdown shows `#yolo` instead of `=7A7A`.
 
 Group invites are confirmed on hardware now: the phone's re-invite arrived as
 `group: invite … epoch=10 name="yolo"`, and a post in #yolo arrived as three fragments, was
@@ -72,8 +150,24 @@ unread dot was a visible flash (`UI_FULL` vs `UI_GEN`, log line `ui: mark-only r
 
 Open: the phone's own link to a board still drops within ~30 s when both boards are in the room
 (the app reports the board "reachable on mesh" but unverified until an XX with it completes);
-`inflated` frames grow the heap a little per frame on the board that relays them (unexplained);
-long messages elide instead of wrapping; unread counts are marks, not numbers.
+long messages elide instead of wrapping. **Unread counts are numbers now (2026-12-14, #29):**
+the dropdown shows the per-conversation count where the asterisk was; the header keeps its dot.
+The room list sorts newest-activity-first (#PUBLIC pinned on top), and the header, compose strip
+and keyboard keys carry the dropdown's 1 px ACCENT frame.
+
+**The per-`inflated`-frame heap growth is root-caused (2026-12-14, #15):** not a leak in our
+code. `bitchat-node`/`bitchat-mesh`/`bitchat-proto` are `#![no_std]` and allocator-free, so
+`Node::inflate_frame` physically cannot allocate; the p5 rx → relay → send path uses only task
+stack arrays and single static slots (`RELAY`, `STASH`, `OUTBOUND`), and trouble-host 0.8 takes
+its packets from a static pool. The log data agrees: `heap_used` steps up 32–380 B per burst and
+*decreases* again sometimes (`logs/fix-c1-20261214T024107Z.log`: 17,440 → 17,060 at t=140 s), i.e.
+high-water creep of transient allocations, not monotonic growth — +224 B over 133 rx frames on
+c1, +96 B on c2, flat 14,784 B in the idle `hw-*` runs. The transient allocator is the classic
+ESP32 BT binary blob inside esp-radio 1.0.0-rc.0, which mallocs HCI buffers from the same DRAM
+heap; it is outside this repo. Peak observed 17,440 of 32,768 B — ~15 KiB headroom — so the
+practical risk is low; watch `heap_used` in the status line and revisit if esp-radio ships a
+fixed RC. Host guard: `repeated_compressed_frames_are_inflated_but_delivered_once` pins that
+the inflate path retains nothing per frame.
 
 **Last updated:** 2026-12-14 (late session). **The P7 UI is rebuilt and in the live client.**
 `crates/cyd-ui` now owns the whole screen — layout table, hit-testing, drawing — on
@@ -117,7 +211,8 @@ the P7 touch UI runs on the primary board. Touch edge dead zone fixed 2026-12-14
 manufactured one) and **confirmed fixed by the owner on hardware**. Board variants are
 documented in `bringup-log.md` §1c: only the primary `6c:c8:40:5c:54:fc` has a working
 display+touch; both secondary boards are white-screen radio-only nodes. Remaining open
-work is P8: NVS persistence, invite/key-update frames, settings screen, fuzzing, and the
+work is P8: NVS persistence, sending invite/key-update frames (verification is done, #17/#18),
+settings screen (landed in f525cea), fuzzing, and the
 phone's ~25–30 s central-link drops (cause UNVERIFIED). The 2026-12-13 text below is kept
 for provenance. P0/P0.5/P1/P2/P3/P4 pass on hardware; `p5` is a real
 bitchat peer over BLE: it links to the phone, syncs the clock, announces, answers
@@ -270,6 +365,8 @@ peer, and the only reference implementation we can talk to. Plan of record:
 - `sha2` builds `no_std` for `xtensa-esp32-none-elf`; it is the crate's only runtime
   dependency (peer IDs *are* a SHA-256 prefix).
 - `espflash save-image --chip esp32 --flash-size 4mb` accepts the ELF (85 KB app at P0).
+- **`compose.macos.yaml`'s `!reset` tags parse**: owner-reported on macOS 2026-12-14 with
+  Docker Compose **v5.8.1** (`docker compose version`; ≥ 2.24 required — #32 closed).
 
 **Assumed, not verified (do not build on these silently):**
 - ~~`p4` has never run on target~~ — it has, 11/11 on 2026-12-13.
@@ -278,7 +375,6 @@ peer, and the only reference implementation we can talk to. Plan of record:
   once, and with one board and one phone there is no way to find out. Do not depend on it.
 - `esp-radio`'s BLE for `esp32` works: it is what `p3` runs on, and it has been flashed and
   run. What it has *not* been asked to do is hold two links at once (decision 0a).
-- `compose.macos.yaml` uses Compose `!reset` tags → needs Compose ≥ 2.24.
 - The panel controller is still unknown; nothing needs it, but a future panel-specific init
   sequence would.
 
@@ -305,12 +401,30 @@ peer, and the only reference implementation we can talk to. Plan of record:
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
    byte, so "battle-tested" is a test result rather than a dependency. `snow` stays the
    reference implementation to diff against when a vector disagrees.
-2. **Persistence:** the log format is decided and host-tested
-   (`crates/cyd-board/src/store.rs`: append-only records over a `Flash` trait, two 4 KiB
-   sectors, CRC-32/ISO-HDLC, commit byte programmed last, 15 tests covering torn writes and
-   an interrupted compaction). What is missing is the `esp-storage` `impl` of `Flash`
-   against a real partition, and wiring it into `bitchat_node::identity`. Favourites and
-   message history have no record keys yet.
+2. **Persistence — identity and nickname done 2026-12-14 (#22, hardware verification pending).**
+   The log format is host-tested (`crates/cyd-board/src/store.rs`: append-only records over a
+   `Flash` trait, two 4 KiB sectors, CRC-32/ISO-HDLC, commit byte programmed last, 17 tests),
+   and is now wired to the board: `p5` keeps the identity log in sectors 0xC000–0xDFFF of the
+   unused `nvs` partition through a bounds-checked `store::Region` window over esp-storage
+   0.11 (`firmware/src/bin/p5.rs` `identity_init`). First boot with an empty store generates
+   both secrets from the TRNG and persists them — the permanent fix for #23; the compiled-in
+   dev seeds are used only when the store is empty AND `ALLOW_DEV_IDENTITY=1`, and such a
+   boot is gated (`dev_seed_identity`) and warned about. A persisted identity survives reboot
+   *and* reflash. The nickname (settings screen) is persisted the same way, debounced on the
+   status tick. **Keys at rest are plaintext (open, #24):** the remaining half of #24 is ESP32
+   flash encryption (eFuse `FLASH_CRYPT_CNT`/`FLASH_CRYPT_CONFIG`) — the only mechanism that
+   fits (NVS encryption doesn't apply to our raw esp-storage sectors; per-boot keys break
+   persistence). Deliberately NOT burned on the dev boards yet: they run dev-seed identities
+   (public by construction, gated by #23), so encrypting them protects nothing, and the eFuse
+   burn is irreversible — espflash 4.7.0 also can't flash encrypted images, so this needs
+   espefuse/esp-idf tooling plus an encryption-enabled bootloader build. Sequenced for
+   deployment day after #16/#28 and moving off dev seeds; plan written up on #24 (2026-12-14).
+   **Proven on hardware 2026-12-14 (#24):** `gnew`/`gjoin`/invites persist on the
+   status tick to the NVS log and reload on boot (incl. across reflash); the legacy 0xE000
+   sector is migrated once, then erased. Group names from invites display as `#name` in the
+   room list and survive reboot. **Favourites persist the same way (key 8, #22 remainder,
+   hardware-verified 2026-12-14).** Message history remains a RAM ring by design (see the
+   layout note above).
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
 4. **Compressed payloads — answered (2026-12-13), by the wire rather than by preference.**
@@ -415,6 +529,12 @@ peer, and the only reference implementation we can talk to. Plan of record:
       does not scan for us).
    2. `P5 clock: adopted the peer's time, offset … ms` — the phone stamped a frame and our
       timestamps are now inside its ±120 s window (`clock=synced` in the status line).
+      **2026-12-14 (#28):** the clock is also persisted to the NVS log (`Key::Clock`, saved on
+      the status tick, restored at boot), so a reboot starts synced instead of at ~1970;
+      announces and XX initiation are gated on `clock=synced`. Hardware-verified: reflash
+      boots with `nvs: clock restored from the log … — synced`. Long power-off still needs
+      RTC/SNTP (no RTC on this board) — the residual downtime error is corrected by the first
+      peer sample.
    3. `P5 noise: starting XX with …` then `P5 noise: handshake role=central step=2 …
       established=yes sessions=1` — **XX completed and a session exists.** `step=3` is the
       same thing when the *app* opens the handshake and we answer; `step=1` means we answered
@@ -459,8 +579,9 @@ peer, and the only reference implementation we can talk to. Plan of record:
    received posts log `channel=#…`), and group chats (`0x25` frames with a ChaCha20-Poly1305
    envelope and Ed25519 signatures inside, shared-key table, `gnew`/`gjoin`/`gdm` — verified
    board-to-board: c2 decrypted c1's group message). Still owed by P6/P8: persistence (NVS
-   identity, group keys, favourites) and the invite/key-update (inner 0x06/0x07) path — the
-   console `gjoin` stands in for now.
+   identity, group keys, favourites) — the invite/key-update (inner 0x06/0x07) path is now
+   signature-verified (#17/#18, see the group-invite paragraph at the top of this file), and the
+   console `gjoin` stands in for *sending* invites.
 6. **P7 — done 2026-12-13** (commit after that): the touch UI behind `BITCHAT_UI=1` — peer
    list, message log, on-screen keyboard, SND sends a DM to the tapped peer or a public digest.
    Boots clean with the mesh live; heap lowered to 32 KiB because the UI future shares the main

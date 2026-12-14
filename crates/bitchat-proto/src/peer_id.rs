@@ -36,8 +36,7 @@ impl PeerId {
 /// The full fingerprint, as hex would be shown to a human. Used to display and to compare
 /// peers exactly; identity comparisons on the wire use the short ID.
 pub fn fingerprint(public_key: &[u8]) -> [u8; FINGERPRINT_LEN] {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(public_key);
+    let digest = crate::sha256::sha256(public_key);
     let mut out = [0u8; FINGERPRINT_LEN];
     out.copy_from_slice(&digest);
     out

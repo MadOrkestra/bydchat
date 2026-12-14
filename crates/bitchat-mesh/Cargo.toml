@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "Mesh behaviour above the wire format: dedup, fragment reassembly, peer table, relay policy. no_std, host-tested."
 
 [features]
@@ -14,4 +15,3 @@ selftest = []
 # Only for the dedup key, which upstream defines as SHA-256 of the payload. Same reasoning
 # and same crate as bitchat-proto: no allocator, no_std, default features off.
 bitchat-proto = { path = "../bitchat-proto" }
-sha2 = { version = "0.11", default-features = false }

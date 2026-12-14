@@ -49,9 +49,9 @@
 //!
 //! [`SECTOR_LEN`] is 4096 bytes, the ESP32 erase block and the size of an ESP-IDF NVS sector.
 //! The log uses [`SECTORS`] = 2 of them, because compaction needs somewhere to write. The
-//! whole record set is 11 + 32 (Noise) + 11 + 32 (signing) + 11 + 24 (nickname) = 121 bytes,
-//! so a sector is ~97 % free for updates when the log is mounted, and compaction happens
-//! roughly every 3.7 KB of appends.
+//! whole record set is 11+32 (Noise) + 11+32 (signing) + 11+24 (nickname) + 4×(11+77) (group
+//! slots) + 11+33 (favourites) + 11+16 (clock) = 544 bytes, so a sector is ~87 % free for updates when the log
+//! is mounted, and compaction happens roughly every 3.6 KB of appends.
 //!
 //! Compaction, in order:
 //!
@@ -120,8 +120,29 @@ pub const SIGNING_SEED_LEN: usize = 32;
 /// repeated here and a test in `bitchat-node` is the place to keep them honest.
 pub const MAX_NICKNAME: usize = 24;
 
-/// Largest payload any key stores: the longest of the three.
-const MAX_PAYLOAD: usize = NOISE_STATIC_LEN;
+/// Longest group name stored with a group, in bytes. Matches
+/// `bitchat_node::group::MAX_GROUP_NAME` (same reason as above).
+pub const MAX_GROUP_NAME: usize = 24;
+
+/// How many group slots the log carries. A bench room never has more groups than that.
+pub const GROUP_SLOTS: usize = 4;
+
+/// One stored group record: id(16) + key(32) + epoch(4, LE) + name_len(1) + name(24).
+pub const GROUP_RECORD_LEN: usize = 16 + 32 + 4 + 1 + MAX_GROUP_NAME;
+
+/// How many favourite peer slots the log carries. A favourite is a peer id (8 bytes) the user
+/// pinned; upstream uses favourites to decide who gets store-and-forward mail.
+pub const FAVOURITE_SLOTS: usize = 4;
+
+/// One stored favourites record: count(1) + up to [`FAVOURITE_SLOTS`] peer ids (8 each).
+pub const FAVOURITE_RECORD_LEN: usize = 1 + FAVOURITE_SLOTS * 8;
+
+/// One stored clock record: wall_ms(8, LE) + boot_ms at save(8, LE) — lets the board resume
+/// the real-time line after a reboot (#28).
+pub const CLOCK_RECORD_LEN: usize = 16;
+
+/// Largest payload any key stores: the longest of the identity keys and a group record.
+const MAX_PAYLOAD: usize = GROUP_RECORD_LEN;
 
 const KEY_LEN: usize = 1;
 const LEN_LEN: usize = 1;
@@ -172,7 +193,8 @@ pub enum Error {
     RegionTooSmall,
 }
 
-/// The three things worth keeping across a power cycle.
+/// The things worth keeping across a power cycle: the identity triple plus one slot per group
+/// (a group record is fixed-width, [`GROUP_RECORD_LEN`], with the name length inside it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Key {
@@ -182,14 +204,39 @@ pub enum Key {
     SigningSeed = 2,
     /// Nickname shown in the announce, UTF-8, at most [`MAX_NICKNAME`] bytes.
     Nickname = 3,
+    /// Group slot 0: id(16) + key(32) + epoch(4 LE) + name_len(1) + name(24).
+    Group0 = 4,
+    /// Group slot 1.
+    Group1 = 5,
+    /// Group slot 2.
+    Group2 = 6,
+    /// Group slot 3.
+    Group3 = 7,
+    /// Favourites: count(1) + up to [`FAVOURITE_SLOTS`] peer ids (8 bytes each).
+    Favourites = 8,
+    /// Clock: wall_ms(8 LE) + boot_ms at save(8 LE).
+    Clock = 9,
 }
 
 impl Key {
     /// Every key, in a fixed order so a scan or a compaction is deterministic.
-    pub const ALL: [Key; 3] = [Key::NoiseStatic, Key::SigningSeed, Key::Nickname];
+    pub const ALL: [Key; 9] = [
+        Key::NoiseStatic,
+        Key::SigningSeed,
+        Key::Nickname,
+        Key::Group0,
+        Key::Group1,
+        Key::Group2,
+        Key::Group3,
+        Key::Favourites,
+        Key::Clock,
+    ];
 
     /// How many keys there are; the size of the in-RAM index.
-    pub const COUNT: usize = 3;
+    pub const COUNT: usize = 9;
+
+    /// The group slots, in order — what a group-store migration iterates.
+    pub const GROUPS: [Key; GROUP_SLOTS] = [Key::Group0, Key::Group1, Key::Group2, Key::Group3];
 
     /// The byte this key is stored as. Never `0xFF`, which is how a blank slot reads.
     pub const fn as_u8(self) -> u8 {
@@ -203,6 +250,12 @@ impl Key {
             1 => Some(Key::NoiseStatic),
             2 => Some(Key::SigningSeed),
             3 => Some(Key::Nickname),
+            4 => Some(Key::Group0),
+            5 => Some(Key::Group1),
+            6 => Some(Key::Group2),
+            7 => Some(Key::Group3),
+            8 => Some(Key::Favourites),
+            9 => Some(Key::Clock),
             _ => None,
         }
     }
@@ -218,6 +271,12 @@ impl Key {
             Key::NoiseStatic => "noise_static",
             Key::SigningSeed => "signing_seed",
             Key::Nickname => "nickname",
+            Key::Group0 => "group0",
+            Key::Group1 => "group1",
+            Key::Group2 => "group2",
+            Key::Group3 => "group3",
+            Key::Favourites => "favourites",
+            Key::Clock => "clock",
         }
     }
 
@@ -237,6 +296,9 @@ impl Key {
             Key::NoiseStatic => len == NOISE_STATIC_LEN,
             Key::SigningSeed => len == SIGNING_SEED_LEN,
             Key::Nickname => len <= MAX_NICKNAME,
+            Key::Group0 | Key::Group1 | Key::Group2 | Key::Group3 => len == GROUP_RECORD_LEN,
+            Key::Favourites => len == FAVOURITE_RECORD_LEN,
+            Key::Clock => len == CLOCK_RECORD_LEN,
         }
     }
 }
@@ -272,6 +334,56 @@ impl<T: Flash + ?Sized> Flash for &mut T {
 
     fn len(&self) -> usize {
         (**self).len()
+    }
+}
+
+/// A bounds-checked window onto a larger flash device.
+///
+/// The store's offsets are relative to `base`; anything whose end runs past `len` is refused
+/// with [`Error::Flash`] *before* the device is touched, so a log that lives in two sectors of
+/// a partition the firmware does not own outright (the tail of the `nvs` partition) can never
+/// read, write or erase outside its window — a bug in the log's offset arithmetic becomes a
+/// refused call, not a write into a neighbouring partition.
+pub struct Region<F> {
+    inner: F,
+    base: usize,
+    len: usize,
+}
+
+impl<F> Region<F> {
+    /// Wrap `inner`, exposing `len` bytes starting at absolute offset `base`.
+    pub fn new(inner: F, base: usize, len: usize) -> Self {
+        Self { inner, base, len }
+    }
+}
+
+impl<F: Flash> Flash for Region<F> {
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset.checked_add(buf.len()).ok_or(Error::Flash)?;
+        if end > self.len {
+            return Err(Error::Flash);
+        }
+        self.inner.read(self.base + offset, buf)
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), Error> {
+        let end = offset.checked_add(data.len()).ok_or(Error::Flash)?;
+        if end > self.len {
+            return Err(Error::Flash);
+        }
+        self.inner.write(self.base + offset, data)
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), Error> {
+        let end = offset.checked_add(len).ok_or(Error::Flash)?;
+        if end > self.len {
+            return Err(Error::Flash);
+        }
+        self.inner.erase(self.base + offset, len)
+    }
+
+    fn len(&self) -> usize {
+        self.len
     }
 }
 
@@ -848,7 +960,7 @@ mod tests {
         flash.write(offset, &record[..len]).expect("plant");
     }
 
-    fn read32<const N: usize>(store: &mut Store<MemFlash<N>>, key: Key) -> Result<[u8; 32], Error> {
+    fn read32<F: Flash>(store: &mut Store<F>, key: Key) -> Result<[u8; 32], Error> {
         let mut buf = [0u8; 32];
         let len = store.read_into(key, &mut buf)?;
         buf[..len].try_into().map_err(|_| Error::Absent)
@@ -1303,5 +1415,140 @@ mod tests {
         let mut nick = [0u8; MAX_NICKNAME];
         assert_eq!(store.read_into(Key::Nickname, &mut nick), Ok(3));
         assert_eq!(&nick[..3], b"cyd");
+    }
+
+    #[test]
+    fn a_region_maps_offsets_and_refuses_anything_past_its_end() {
+        // A window at base 0x1000 over an 8 KiB device, as the identity log sits at 0xC000 in
+        // the `nvs` partition: every access must land at base+offset, and anything whose end
+        // passes the window's len must be refused without touching the device.
+        let mut region = Region::new(MemFlash::<0x4000>::erased(), 0x1000, 0x2000);
+        assert_eq!(region.len(), 0x2000);
+
+        region.write(0x10, &[0xAB; 4]).expect("in-window write");
+        let mut back = [0u8; 4];
+        region.read(0x10, &mut back).expect("in-window read");
+        // NOR rule: writing 0xAB over erased 0xFF reads back 0xAB.
+        assert_eq!(back, [0xAB; 4]);
+
+        // The bytes really landed at the absolute offset 0x1010, not 0x10.
+        let mut raw = [0u8; 4];
+        region.inner.read(0x1010, &mut raw).unwrap();
+        assert_eq!(raw, [0xAB; 4]);
+        let mut before = [0u8; 4];
+        region.inner.read(0x10, &mut before).unwrap();
+        assert_eq!(before, [ERASED; 4], "nothing leaked below the window");
+
+        // Past the end: refused, and the device is untouched past the window.
+        assert_eq!(region.read(0x2000, &mut back), Err(Error::Flash));
+        assert_eq!(region.write(0x1FFF, &[0x00; 2]), Err(Error::Flash));
+        assert_eq!(region.erase(0x1FF0, 0x20), Err(Error::Flash));
+        // An offset that overflows usize arithmetic is refused too, not wrapped.
+        assert_eq!(region.read(usize::MAX, &mut back), Err(Error::Flash));
+        let mut past = [0u8; 4];
+        region.inner.read(0x3000, &mut past).unwrap();
+        assert_eq!(past, [ERASED; 4], "the refusal wrote nothing");
+    }
+
+    #[test]
+    fn group_records_round_trip_and_tombstone() {
+        let mut store = Store::mount(MemFlash::<0x4000>::erased()).expect("mount");
+        // One group record: id(16) + key(32) + epoch(4 LE) + name_len(1) + name(24).
+        let mut rec = [0u8; GROUP_RECORD_LEN];
+        rec[..16].copy_from_slice(&[0x7A; 16]);
+        rec[16..48].copy_from_slice(&[0x42; 32]);
+        rec[48..52].copy_from_slice(&7u32.to_le_bytes());
+        rec[52] = 4;
+        rec[53..57].copy_from_slice(b"yolo");
+        store.write(Key::Group0, &rec).expect("write group");
+        store.write(Key::Group2, &rec).expect("write group");
+        // A wrong length is refused, not truncated.
+        assert_eq!(store.write(Key::Group1, &rec[..70]), Err(Error::BadLength));
+
+        let mut back = [0u8; GROUP_RECORD_LEN];
+        assert_eq!(
+            store.read_into(Key::Group0, &mut back),
+            Ok(GROUP_RECORD_LEN)
+        );
+        assert_eq!(&back, &rec);
+        assert_eq!(store.read_into(Key::Group1, &mut back), Err(Error::Absent));
+        assert_eq!(
+            store.read_into(Key::Group2, &mut back),
+            Ok(GROUP_RECORD_LEN)
+        );
+
+        // Tombstone the slot, remount, and it stays gone.
+        store.erase_key(Key::Group2).expect("erase");
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(store.read_into(Key::Group2, &mut back), Err(Error::Absent));
+        assert_eq!(
+            store.read_into(Key::Group0, &mut back),
+            Ok(GROUP_RECORD_LEN)
+        );
+    }
+
+    #[test]
+    fn favourites_round_trip_and_tombstone() {
+        let mut store = Store::mount(MemFlash::<0x4000>::erased()).expect("mount");
+        // count(1) + 4 peer ids (8 each); a short count means the tail is unused zeros.
+        let mut rec = [0u8; FAVOURITE_RECORD_LEN];
+        rec[0] = 2;
+        rec[1..9].copy_from_slice(&[0x11; 8]);
+        rec[9..17].copy_from_slice(&[0x22; 8]);
+        store.write(Key::Favourites, &rec).expect("write favs");
+        // A wrong length is refused, not truncated.
+        assert_eq!(
+            store.write(Key::Favourites, &rec[..20]),
+            Err(Error::BadLength)
+        );
+
+        let mut back = [0u8; FAVOURITE_RECORD_LEN];
+        assert_eq!(
+            store.read_into(Key::Favourites, &mut back),
+            Ok(FAVOURITE_RECORD_LEN)
+        );
+        assert_eq!(&back, &rec);
+
+        // Tombstone, remount, and it stays gone.
+        store.erase_key(Key::Favourites).expect("erase");
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(
+            store.read_into(Key::Favourites, &mut back),
+            Err(Error::Absent)
+        );
+    }
+
+    #[test]
+    fn clock_record_round_trips() {
+        let mut store = Store::mount(MemFlash::<0x4000>::erased()).expect("mount");
+        // wall_ms(8 LE) + boot_ms at save(8 LE).
+        let mut rec = [0u8; CLOCK_RECORD_LEN];
+        rec[..8].copy_from_slice(&1_700_000_000_000u64.to_le_bytes());
+        rec[8..].copy_from_slice(&60_000u64.to_le_bytes());
+        store.write(Key::Clock, &rec).expect("write clock");
+        assert_eq!(store.write(Key::Clock, &rec[..10]), Err(Error::BadLength));
+
+        let mut back = [0u8; CLOCK_RECORD_LEN];
+        assert_eq!(store.read_into(Key::Clock, &mut back), Ok(CLOCK_RECORD_LEN));
+        assert_eq!(&back, &rec);
+
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(store.read_into(Key::Clock, &mut back), Ok(CLOCK_RECORD_LEN));
+        assert_eq!(&back, &rec);
+    }
+
+    #[test]
+    fn a_store_runs_inside_a_region_without_escaping_it() {
+        // The firmware use case: the log lives in the window, and a compaction's erase stays
+        // inside it as well.
+        let region = Region::new(MemFlash::<0x4000>::erased(), 0x1000, 2 * SECTOR_LEN);
+        let mut store = Store::mount(region).expect("mount in the window");
+        store.write(Key::NoiseStatic, &NOISE_A).expect("write");
+        store.write(Key::Nickname, b"cyd").expect("write");
+        let mut buf = [0u8; 32];
+        assert_eq!(store.read_into(Key::NoiseStatic, &mut buf), Ok(32));
+        assert_eq!(&buf, &NOISE_A);
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(read32(&mut store, Key::NoiseStatic), Ok(NOISE_A));
     }
 }

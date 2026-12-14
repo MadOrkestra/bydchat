@@ -1400,6 +1400,268 @@ All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6
   `pm: … text="hello-from-c1"` → c2 delivered receipt → c1 `pm: delivered receipt …`, and c2's
   screen repainted immediately (`ui: repaint 109 ms` after the `pm:` line).
 
+## 6zf. NVS identity store on hardware (2026-12-14, #22)
+
+`p5` built with `BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1` flashed to both CYD2USB boards
+(`espflash flash --chip esp32 --port /dev/ttyUSB0|1 …/release/p5`):
+
+- First boot on each board: the store at 0xC000–0xDFFF was empty, so the dev-seed branch ran
+  (flag set) and **persisted** the generation-3/4 dev identity — verified by dumping the
+  region: records at 0xD000 (c1) / 0xC000 (c2), key 1 payload starting with the ASCII
+  `p5/cyd-noise-static-dev-seed…` constant, all CRC-valid, nickname records `c1`/`c2`.
+- Reflash + reboot (c1 flashed twice): every boot logs `nvs: identity loaded from flash at
+  0xc000` + `nickname loaded from flash`, and the peer ID is **stable across reflashes**
+  (c1 `ed13dfd8ce30ca6c`, c2 `cb521c9d98e1dd6c`) — NVS survives the app reflash, which is the
+  point. c1↔c2 then announce and complete XX (`established=yes sessions=1` both ways).
+- Both paint with `BITCHAT_UI=1` (`ui: panel init Cyd2Usb`, repaint 109 ms).
+- esp-storage 0.11 gotcha found the hard way: without its `bytewise-read` feature,
+  `read_nor`/`write_nor` return `NotAligned` for unaligned offsets/lengths — the first build's
+  mount failed (`nvs: identity store mount failed (Flash)`) and fell back to a non-persisted
+  TRNG identity. Fixed by a word-wise read-modify-write adapter (`RawFlash` in p5.rs;
+  `current & new` per word, NOR clears bits only). Sector erases were already aligned.
+- nvs partition map on c1 (read 2026-12-14): 0x9000–0xBFFF vendor WiFi NVS data, 0xC000 vendor
+  tail (310 non-FF bytes), 0xD000 identity log (99 B), 0xE000 group store (magic only).
+  The log treats 0xC000 as dirty and appends on the 0xD000 side; phy_init (0xF000) untouched.
+
+## 6zg. Group store on the NVS log (2026-12-14, #24)
+
+The raw 0xE000 sector store is replaced by 77-byte records (id 16 + key 32 + epoch 4 +
+name_len 1 + name 24) under log keys 4–7 in the same 0xC000–0xDFFF region. Verified on both
+boards (`BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1`, espflash 4.7.0):
+
+- c1 `gnew` over UART0 → next status tick logs `group store: wrote 1 group(s) to the NVS
+  log`; flash dump of 0xD000 shows the key=4 record; **reflash + boot logs
+  `group store: loaded [d2,80,…] epoch=0`** — the group survives an app reflash.
+- c2 `gjoin <id> <key>` → `wrote 3 group(s)`; reboot reloads all of them from the log.
+- Legacy migration: a hand-built `CYDGRP01` sector written to c2's 0xE000 booted as
+  `group store: migrated 1 group(s) from the legacy 0xE000 sector into the NVS log, sector
+  erased`; next boot loads it from the log (`name="test"`) and a 0xE000 dump is all 0xFF.
+- Group-name display: a temporary boot log of the room list on c2 showed
+  `("#PUBLIC","public"), ("#test","group"), ("#D280","group")` — invite names render as
+  `#name`, unnamed groups as `#<id prefix>` (debug line removed after the check).
+- Bug found by this test: `group_store_save` originally called `n_group()` inside a `node()`
+  closure, but `NODE` is a `NonReentrantMutex` → `panic: lock is not reentrant` on the first
+  tick after `gnew`. Fixed by reading the key inside the single closure.
+- Test-harness note: on these CH340 boards DTR **high** = EN high = run; dropping DTR holds
+  the board in reset (a python logger that cleared DTR recorded 0 bytes from a healthy
+  board). Keep DTR asserted while logging.
+- Wire-side name propagation (invite `0x06` → `Event::GroupState` name) is host-proven by
+  `a_group_invite_inside_a_session_tables_the_group_by_name` in bitchat-node's loopback
+  tests; boards cannot originate a named invite (pairwise session with the phone app), so
+  board-to-board name propagation is not exercisable with only c1+c2.
+- Dropdown self-listing (2026-12-14): both boards showed themselves as a chat (`@c1` on c1)
+  because a relayed copy of our own announce upserts our own id into the mesh peer table.
+  Fixed in `bitchat-node`: `peers()` filters out our own id. Host test
+  `a_relayed_copy_of_our_own_announce_does_not_table_ourselves`; hardware-verified via a
+  temporary room-list log — c1 shows `#PUBLIC, @anon3095, @c2, #D280`, c2 shows
+  `#PUBLIC, @c1, @anon3095, #test, #D280, …` — neither lists itself.
+
+## 6zh. Favourites on the NVS log (2026-12-14, #22 remainder)
+
+`Key::Favourites` = 8, record count(1) + 4×8-byte peer ids (33 B), console `fav`/`unfav`/
+`favs`, persisted on the status tick, marked "favourite" in the room list. Verified on c1:
+`fav cb521c9d98e1dd6c` → `pinned favourite … persisted on the next status tick`, key=8
+record with c2's id visible in a 0xD000 dump, and **reflash + boot logs
+`favourites: loaded 1 from the NVS log`**. `unfav` writes a count=0 record (next boot:
+`loaded 0`); c2, never pinned, boots with no favourites line and no panic. Message history
+stays a capped RAM ring by design (05 §2.1 — no PSRAM, and a flash record would compact the
+12 KiB log sector every ~30 messages), so no history record key; decision recorded in
+STATUS.md.
+
+## 6zi. Dropdown sorting, unread counts, chrome frames (2026-12-14, #29 + UI request)
+
+- Room list sorts newest-activity-first (`#PUBLIC` pinned on top) via a monotonic
+  last-activity stamp recorded in `ui_push`. Hardware-verified: c2 sent `pub #bench …`,
+  `pub #zebra …`, `pub plain…`; c1's room list read
+  `#PUBLIC, #ZEBRA(1), #BENCH(1), @anon3095, #D280` — newest room first, unread counts shown.
+- Unread indicators are per-conversation counts in the dropdown (#29), not asterisks;
+  `Item.unread` is now a `u8`. Header keeps the any-unread dot.
+- The dropdown's 1 px ACCENT frame is now drawn on the header, the compose strip and every
+  keyboard key (same `frame()` helper in cyd-ui), so the interactive chrome reads as one
+  family. Visual — confirmed no repaint regressions on the bench (`ui: mark-only repaint`,
+  `ui: log-only repaint`, no panics).
+- Bug found by this test: `pub #tag text` panicked (`copy_from_slice` length mismatch) — the
+  channel tag is `text[1..end]` (end-1 bytes) but was copied into `[..end]`. Off-by-one also
+  made duplicate detection compare mismatched slices. Fixed in `ui_push`.
+
+## 6zj. Header/compose centering, dropdown seam, own-post echo (2026-12-14)
+
+- Header room name: baseline was hardcoded `header.y + 16` in a 22 px band with a 9 px glyph
+  (ascent 7) — visibly low once the 1 px frame landed. Now centred:
+  `y + (HEADER_H - BODY_H)/2 + BODY_ASCENT` (= y+13), and the left edge moved from 4 to
+  `DROPDOWN_PAD + 6` (= 8), the same left padding as dropdown entries. Compose strip and the
+  settings header use the same formula.
+- Dropdown moved up 1 px (`dropdown_rect` y = HEADER_H - 1), so its frame line coincides with
+  the header's bottom frame line: one 1 px separator when open, not two. Layout tests updated
+  (panel may start 1 px into the header; the covered log rows are unaffected — that pixel is
+  the header's, not a log row's).
+- Own public post shown hashed on the sender: the wire carries only the SHA-256 digest
+  (public rule), and the relayed copy of our own frame was pushed to the chat log as a 64-hex
+  line next to the plaintext echo. The `Event::Public` handler now skips frames whose sender
+  is our own peer id. Verified on c1+c2: `pub hello-plain-test` on c1 shows the plaintext echo
+  only; the only digest in c1's log is the console send line; c2 receives the digest frame as
+  designed. NOTE: the air payload stays a digest per the standing public-traffic rule
+  (AGENTS.md §4) — "real posts unhashed" would be a deliberate change to that rule, not made
+  here.
+
+## 6zk. (active/total) user count in the header (2026-12-14)
+
+The header title now carries `#ROOM (active/total)`: public/channel counts the mesh peer
+table (active = announced within `PEER_TIMEOUT_MS` = 30 s; total includes stale entries until
+the 10 s expire tick drops them), a DM counts the peer itself (1/1 or 0/1), and a group with
+a stored roster counts fresh roster members / member count (key-only groups show no count).
+New `bitchat-node` APIs `peer_counts` / `peer_active` / `group_counts`, host-tested by
+`peer_counts_split_active_from_total` (39 node tests green). Note the count includes the
+board itself (the raw table does; only the dropdown's chat list filters self). Hardware-
+verified on c1: header read `#PUBLIC (3/3)` with c1+c2+phone around, then `(2/2)` after the
+phone's announce aged past 30 s.
+
+## 6zl. Header count was frozen at boot (2026-12-14)
+
+Bench saw `#PUBLIC (0/0)` on the displays with c1+c2+phone in the room. The count itself was
+correct (tick-time log read `(3/3)`, then `(2/2)` as the phone aged out) — but the header band
+only repaints when `UI_GEN` changes (message/mark/invite), so the count stayed at its boot
+value until a message arrived. Fix: the status tick now bumps `UI_GEN` (`ui_wake()`), a
+mark-only repaint of header + open dropdown every 10 s — verified on c1: `ui: mark-only
+repaint` now fires once per status tick (4 ticks / 4 repaints in a 45 s capture).
+
+## 6zm. Peer lifetimes moved to the monotonic clock (2026-12-14)
+
+Bench: the header `(active/total)` flapped — 3/3, then 2/2, then 0/0 — whenever the adopted
+clock offset was re-adopted (c2 logged a 1.79e12 ms offset jump at sync). Cause: the mesh
+stamped peer `last_seen` with `wall_ms()`, so a wall-clock jump made every entry look
+instantly stale and the next expire tick wiped the table. Fix: `on_frame` now takes two
+clocks — `wall_ms` for the ±120 s freshness check only, `mono_ms` (uptime) for dedup,
+reassembly and peer `last_seen`; `expire_peers` and the header counts use `mono_ms`.
+Regression test `a_wall_clock_jump_does_not_age_the_peer_table` (40 node tests green).
+Hardware-verified: c2 adopted a 1.79e12 ms offset mid-run and its count stayed 2/2 — no
+mass expiry; c1 climbed 1/1 → 2/2 → 3/3 and stayed. Related: the status tick now bumps
+UI_GEN so the header repaints every 10 s (§6zl) — without that the count froze at boot.
+
+## 6zn. Stash replay ordering fixed via arrival sequence (2026-12-14, #3)
+
+Parked (no-session) 0x11 frames were replayed after newer frames that arrived meanwhile, so
+an older message could draw below a newer one. Fix: every frame gets a monotonic arrival seq
+when it enters `node_on_frame`; the stash stores that seq with the parked frame and the drain
+replays under it (`PENDING_ARRIVAL` → `CURRENT_ARRIVAL`), and `conversation()` sorts the log
+by seq instead of ring order. Local console echoes (no frame in progress) take a fresh seq.
+Hardware check on c1+c2: DMs `first-dm`, `second-dm` from c2 arrived in order
+(`pm: … text="first-dm"` before `second-dm`, sessions=1, no panic); the stash path itself
+needs a mid-flight session drop (the phone's ~25–30 s drops, #16) to trigger — seq carriage
+through push/drain is code-reviewed, display order on the bench confirms the sort.
+
+## 6zo. Clock persisted to the NVS log + sends gated on synced clock (2026-12-14, #28)
+
+The announce/frame timestamp was boot-relative until a peer clock was adopted, so frames
+sent in that window were silently dropped by stock peers (±120 s freshness, research/03 §7
+point 9 — the §6t handshake failure and likely contributor to #16). Fix, two parts:
+
+- `Key::Clock` (9) in the log: wall_ms(8 LE) + boot_ms-at-save(8 LE), saved on every status
+  tick while synced, restored at boot via the new `Clock::restore` (offset = wall −
+  boot_at_save). Power-off time is not counted (no RTC): the estimate is stale by exactly the
+  downtime, and the first peer sample beyond the 5 s jitter threshold corrects it. Host test
+  `restore_reestablishes_the_real_time_line_after_a_reboot`; store test
+  `clock_record_round_trips` (45 cyd-board tests green).
+- Announces (`announce_frame`) and XX initiation (both `begin_handshake` sites) are now
+  gated on `clock synced` — unsynced we listen but stay quiet, instead of sending frames the
+  peer must drop.
+
+Hardware-verified on c1: after one synced run, a reflash boots with
+`nvs: clock restored from the log (wall=1797271325006, saved at uptime 50965 ms) — synced`
+*before* any peer frame, and the next peer sample only trimmed the ~24 s of downtime
+(offset 1797271274041 → 1797271349526). Long-term (RTC/SNTP over WiFi) remains the real fix
+for long power-off; this closes the reboot case.
+
+## 6zp. Bubble usernames/timestamps + read receipts (2026-12-14, #62)
+
+- Bubbles now carry `@nick ` (public, others' messages) and a `HH:MM` stamp (from the frame's
+  wall timestamp, or wall clock at arrival). `UiLine` keeps `ts: u32` (seconds) and a u64
+  FNV hash of our own DM's message id — deliberately small: the first version with a 16-byte
+  id per line grew UI_LOG past the DRAM/stack budget and crashed at boot with "write to the
+  stack guard value on ProCpu" (the stash comment in p5.rs documents the same constraint).
+- Read receipts (upstream inner 0x02 read / 0x03 delivered, body = message id): we track sent
+  DMs (`SENT_STATUS`, 1=sent/2=delivered/3=read), bump on incoming receipts, send 0x02 when a
+  DM arrives in the open conversation or when the conversation is opened from the dropdown
+  (suppressed in stealth, like upstream). Our own bubbles render ✓/✓✓/ACCENT ✓✓ at the
+  right edge (`Screen::draw_receipt`, polylines — the 5×7 font has no ✓ glyph).
+- Hardware-verified on c1+c2: c2 `dmto` → queued, c1 logged the DM and its delivered receipt
+  came back to c2 (`pm: from=[ed,13,…] delivered receipt for message id …`), note_receipt
+  path exercised, no panic, sessions=1. Read-on-open needs a screen tap (bench-only).
+- Harness note: after `espflash flash` the CH340 leaves the board in reset — a DTR low→high
+  pulse boots it reliably (uart2.py updated).
+
+## 6zq. Panel controller ID read (RDDID) — garbage on both boards; identified functionally as ST7789 (2026-12-14, #31)
+
+`read_id()` now asserts CS low/high around the RDDID (0x04) exchange — the first attempt
+omitted the CS toggling and read zeros. With CS handled, both boards still return
+nonsense, never ST7789's expected `85 85 52`:
+
+- c1: pre-init `00 0c 03`, post-init `02 01 c0`
+- c2: `02 02 00`
+
+MISO on these CYD clones is unreliable for the display, so the panel is identified
+**functionally as ST7789** (the CYD2USB init sequence drives it correctly — P1 proved
+RGB order, MADCTL and inversion behaviour). The `p5` boot log says this honestly instead
+of printing a bogus ID. Panel selection for new boards stays a two-candidate sweep
+(`05` R6); no panel-specific init is hard-coded from an ID read.
+
+## 6zr. Phone↔board XX regression: the HW SHA wrapper dropped `update()` remainders (2026-12-14, #65)
+
+**Symptom.** After the #35 HW-SHA session, no board could complete Noise XX with the
+stock phone app: the app sent XX message 1 every ~15–30 s, the board answered with a
+96-byte message 2, and the app never sent message 3 (`logs/relayK/L/M-c1.log`). At the
+same time c1↔c2 XX still established — the fact that made the bug hard to see.
+
+**Root cause.** `bitchat_proto::sha256::sha256_parts` (the `hw-sha` path added by #35,
+commit `e88da7b` at 11:24 — after the last verified phone handshake on 12-13) called
+
+```rust
+let _ = nb::block!(digest.update(part));
+```
+
+but esp-hal 1.3.0's `ShaDigest::update` **returns the tail of the input that did not fit
+the engine's 64-byte chunk**, and the caller must feed it back (esp-hal does exactly that
+internally: `remaining = nb::block!(Self::update(self, remaining))` in a loop, sha.rs
+`fn update(&mut self, mut remaining: &[u8])`). Discarding the tail truncated every hash
+whose input crossed a chunk boundary inside one `update()` call. In the XX responder's
+message 2 that is exactly `mix_hash` of the encrypted static key — `hash(h(32) || ct(48))`,
+whose boundary falls inside the 48-byte part — so the transcript hash `h` was wrong from
+there on and the message 2's final 16-byte tag (empty-payload AEAD over `AD = h`) was
+wrong. A correct peer (the app) rejects message 2 and retries message 1 forever.
+
+**Why c1↔c2 still worked.** Both boards run the same truncated hash, so each computes the
+*identical* wrong `h` and the wrong tags cancel: two wrong implementations agree with each
+other and disagree with the spec. The bench had no true cross-check of the handshake — the
+stock app was the only correct reference. Announce signatures kept verifying throughout
+because Ed25519 verify uses curve25519-dalek's own SHA-512, not this wrapper.
+
+**Proof (host replay, no board needed).** c1 ran the dev-seed generation-3 identity, so
+its Noise static key is derivable from the repo. Replaying all 22 message-2 transmissions
+captured in `relayM-c1.log`: every on-wire message 2 matches a host `bitchat-noise` replay
+for bytes 0..80 (ephemeral + encrypted static, tag included — proving the message-1
+ephemeral, our ephemeral, the static key and the hash state to that point were all
+correct) and diverges at exactly byte 80, the final tag. 22/22.
+
+**Fix.** `sha256_parts` feeds `update`'s remainder back until the part is consumed. The
+boot self-test gained a known-answer vector for the failing shape (32-byte + 48-byte
+parts, boundary inside the second part, NIST-independent digest computed offline) — the
+old "abc" vector (3 bytes, one part) cannot catch this class.
+
+**Verified on hardware (2026-12-14 21:49–22:00).** Both boards flashed with the fix;
+NVS identities preserved (c1 `ed13dfd8ce30ca6c`, c2 `cb521c9d98e1dd6c`):
+
+- boot: `hw sha256 self-test ok (NIST abc + 32+48 chunk-boundary vectors)`;
+- phone→c1 XX completed with **no cache clearing and no app restart**:
+  `handshake link=peripheral0 step=2 ... established=yes sessions=1` and
+  `SESSION UP: [e0, ab, ...] authenticated us (inner 0x21)`. This also disproves #65's
+  stale-key hypothesis — the app re-learns a peer's new key from the announce, nothing to
+  forget;
+- a console DM from c1 reached the app, which answered with the delivered receipt
+  (inner 0x03) — message round trip verified in both directions;
+- c1↔c2 XX re-established post-flash (`sessions=1`, relay counters moving).
+
+The NVS erase earlier that evening was a red herring for the handshake failure.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
