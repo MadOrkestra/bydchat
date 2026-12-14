@@ -1737,12 +1737,9 @@ fn the_nickname_is_settable_and_survives_into_the_announce() {
         id_before,
         "the peer id hashes the key, not the name"
     );
-    let mut nick_scratch = [0u8; bitchat_node::MAX_NICKNAME];
     let mut preimage = [0u8; 2048];
     let mut out = [0u8; 576];
-    let n = alice
+    alice
         .announce(1_766_000_000_000, &mut preimage, &mut out)
-        .expect("announce builds");
-    let _ = n;
-    let _ = nick_scratch;
+        .expect("announce builds with the new nickname");
 }
