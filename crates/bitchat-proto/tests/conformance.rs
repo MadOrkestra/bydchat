@@ -603,3 +603,54 @@ fn wire_padded_preimage_is_the_legacy_form() {
     assert_eq!(first_len, 512);
     assert_eq!(second_len, None, "one preimage when the buckets agree");
 }
+
+/// Fuzz-lite (#20): every golden frame, truncated at every length and with every single
+/// byte flipped, must never panic and never read past its buffer — the parser returns a
+/// typed error instead. A simple deterministic PRNG (xorshift) keeps this reproducible
+/// without a fuzz harness; each vector also gets 64 random multi-byte mutations.
+#[test]
+fn mutated_frames_never_panic_and_never_overread() {
+    let vectors: serde_json::Value = serde_json::from_str(VECTORS).expect("vectors parse");
+    let frames = vectors["binaryProtocol"]["frames"]
+        .as_array()
+        .expect("frames array");
+    let mut rng: u64 = 0x9E3779B97F4A7C15;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut checked = 0usize;
+    for case in frames {
+        let name = case["name"].as_str().unwrap_or("<unnamed>");
+        let expected = hex_to_bytes(case["unpaddedHex"].as_str().expect("unpaddedHex"));
+        // Every truncation.
+        for cut in 0..expected.len() {
+            let _ = decode(&expected[..cut]);
+            checked += 1;
+        }
+        // Every single-byte flip.
+        for i in 0..expected.len() {
+            for bit in 0..8 {
+                let mut m = expected.clone();
+                m[i] ^= 1 << bit;
+                let _ = decode(&m);
+                checked += 1;
+            }
+        }
+        // Random multi-byte mutations.
+        for _ in 0..64 {
+            let mut m = expected.clone();
+            let flips = 1 + (next() as usize % 4).min(m.len());
+            for _ in 0..flips {
+                let i = (next() as usize) % m.len();
+                m[i] ^= (next() & 0xff) as u8;
+            }
+            let _ = decode(&m);
+            checked += 1;
+        }
+        let _ = name;
+    }
+    assert!(checked > 2_000, "mutation sweep ran {checked} cases");
+}

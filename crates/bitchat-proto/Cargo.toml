@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "bitchat wire format: frame header, padding, TLVs. no_std, host-tested against upstream vectors."
 
 [features]

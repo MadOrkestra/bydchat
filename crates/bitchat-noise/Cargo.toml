@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "Noise XX (Noise_XX_25519_ChaChaPoly_SHA256) handshake and transport for bitchat. #![no_std], no allocator, host-tested against the official vectors."
 
 [dependencies]
