@@ -605,10 +605,11 @@ const PANEL: cyd_board::display::Panel = match option_env!("BITCHAT_PANEL") {
     None => cyd_board::display::Panel::Ili9341,
 };
 
-/// One line of the on-screen message log.
+/// One line of the on-screen message log. `target` is the conversation it belongs to, so a
+/// room, a direct chat and a group each show their own messages instead of one mixed stream.
 struct UiLine {
+    target: Target,
     peer: [u8; 8],
-    kind: u8,
     len: usize,
     text: [u8; 64],
 }
@@ -646,13 +647,16 @@ type ChannelTag = ([u8; 24], usize);
 static CHANNELS: NonReentrantMutex<([ChannelTag; 4], usize)> =
     NonReentrantMutex::new(([([0u8; 24], 0); 4], 0));
 
-/// Record one delivered message for the screen (public, DM, group).
-fn ui_push(peer: [u8; 8], kind: u8, text: &[u8]) {
+/// Record one delivered message for the screen, in the conversation it belongs to.
+fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
     if !UI_ENABLED {
         return;
     }
-    // A public post with a leading #tag names a room; remember it so the UI can select it.
-    if kind == 0x02 && text.first() == Some(&b'#') {
+    let mut target = target_in;
+    let mut body = text;
+    // A public post with a leading #tag names a room: remember the room, retarget the line
+    // to it, and drop the tag from the body (the header already says which room this is).
+    if target == Target::Public && text.first() == Some(&b'#') {
         let end = text.iter().position(|&b| b == b' ').unwrap_or(text.len());
         if end > 1 && end <= 24 {
             CHANNELS.with(|c| {
@@ -666,12 +670,21 @@ fn ui_push(peer: [u8; 8], kind: u8, text: &[u8]) {
                     c.1 += 1;
                 }
             });
+            let mut tag = [0u8; 24];
+            tag[..end].copy_from_slice(&text[1..end]);
+            target = Target::Channel(tag, end);
+            body = if end < text.len() {
+                &text[end + 1..]
+            } else {
+                &[]
+            };
         }
     }
+    let text = body;
     let len = core::cmp::min(text.len(), 64);
     let mut line = UiLine {
+        target,
         peer,
-        kind,
         len,
         text: [0u8; 64],
     };
@@ -1795,7 +1808,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     return Action::Nothing;
                 }
             };
-            ui_push(from, kind, &text[..n]);
+            ui_push(Target::Dm(from), from, &text[..n]);
             p5!(
                 "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
                 from,
@@ -1896,7 +1909,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 }
                 _ => ("", ascii(&text[..n])),
             };
-            ui_push(from, 0x02, &out[..len]);
+            ui_push(Target::Public, from, &out[..len]);
             if channel.is_empty() {
                 p5!(
                     "public: from={:02x?} ts={} len={} text=\"{}\"",
@@ -1990,7 +2003,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // A decrypted private group message (frame 0x25): the content is in `out[..len]`.
             let mut text = [0u8; TEXT_LOG];
             let n = sanitise(&out[..len], &mut text);
-            ui_push(from, 0x25, &text[..n]);
+            ui_push(Target::Group(group_id), from, &text[..n]);
             p5!(
                 "group: from={:02x?} group={:02x?} nick=\"{}\" text=\"{}\"",
                 from,
@@ -2711,7 +2724,7 @@ async fn main(_spawner: Spawner) {
         let cs = Output::new(peripherals.GPIO15, Level::High, OutputConfig::default());
         let lcd_spi = Spi::new(
             peripherals.SPI2,
-            SpiConfig::default().with_frequency(Rate::from_mhz(10)),
+            SpiConfig::default().with_frequency(Rate::from_hz(cyd_board::display::BUS_HZ)),
         )
         .expect("display spi")
         .with_sck(peripherals.GPIO14)
@@ -3244,239 +3257,212 @@ async fn halt() -> ! {
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// P7: the touch UI. Peer list on top, message log in the middle, an on-screen
-// keyboard at the bottom; SND sends the compose line as a DM to the selected
-// peer (or as a public digest when no peer is selected — the owner's rule that
-// a board never publishes content), CLR clears the line, << backspaces.
+// P7: the touch UI, on `cyd-ui`. The design is locked in `crates/cyd-ui/src/lib.rs`:
+// the header names the conversation and opens a dropdown of rooms, direct chats and
+// groups; messages are bubbles in that conversation; the input line is empty until it is
+// tapped, with a blinking caret; the keyboard exists only while typing. This file owns no
+// pixels — every rect and every hit test comes from `cyd_ui::Layout` and `cyd_ui::tap`.
 // ---------------------------------------------------------------------------
 
-// UPPERCASE only: cyd-board's 5x7 font has glyphs for digits, A-Z, space, :-. — lowercase
-// letters have no glyph and draw as blank keys (the first UI build showed exactly that).
-const KEY_ROWS: [&[u8]; 4] = [b"1234567890", b"QWERTYUIOP", b"ASDFGHJKL", b"ZXCVBNM,."];
-/// Bottom row: wide keys, 60 px each: space, backspace, clear, send.
-const KEY_ROW4: [(&str, u8); 4] = [("_", b' '), ("<<", 8), ("CLR", 255), ("SND", 254)];
-const KEY_H: u16 = 24;
-const KEY_W: u16 = 24;
-const KEY_Y: u16 = 176;
-const ROOM_ROWS: u16 = 6;
-const ROOM_Y: u16 = 10;
-const LOG_Y: u16 = 76;
-const LOG_ROWS: u16 = 10;
-const COMPOSE_Y: u16 = 168;
+/// How many conversations the dropdown offers at once: eight 22 px rows fit under the
+/// header without reaching the input line.
+const ROOM_ROWS: usize = 8;
 
-fn ui_draw(display: &mut cyd_board::display::Display<'_>) {
-    let black = 0x0000u16;
-    let white = 0xFFFFu16;
-    let yellow = 0xFFE0u16;
-    let grey = 0x8410u16;
-    display.fill_screen(black);
-
-    // Header: which room the compose line sends to.
-    let selected = SELECTED.with(|s| *s);
-    let header = match selected {
-        Target::Public => alloc::format!("{} IN: PUBLIC", NICKNAME),
-        Target::Channel(tag, len) => {
-            alloc::format!("{} IN: #{} (PUBLIC CHANNEL)", NICKNAME, ascii(&tag[..len]))
+/// The conversation list — public, every #channel seen, every peer we know, every group —
+/// as (target, label, detail). Drawing and hit-testing both walk this list in this order, so
+/// a row that is visible is a row that can be tapped.
+fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::String)> {
+    use alloc::string::String;
+    let mut out: alloc::vec::Vec<(Target, String, String)> = alloc::vec::Vec::new();
+    out.push((
+        Target::Public,
+        String::from("#PUBLIC"),
+        String::from("public"),
+    ));
+    CHANNELS.with(|c| {
+        for (tag, len) in c.0.iter().take(c.1) {
+            let mut label = String::from("#");
+            label.push_str(&ascii(&tag[..*len]).to_uppercase());
+            out.push((Target::Channel(*tag, *len), label, String::from("room")));
         }
-        Target::Dm(peer) => {
-            let nick = node(|n| {
-                n.peers()
-                    .find(|(id, _)| *id == peer)
-                    .map(|(_, nick)| alloc::string::String::from_utf8_lossy(nick).to_uppercase())
-                    .unwrap_or_else(|| alloc::format!("{:02X?}", peer))
-            })
-            .unwrap_or_else(|| alloc::format!("{:02X?}", peer));
-            alloc::format!("{} IN: DM {}", NICKNAME, nick)
-        }
-        Target::Group(id) => alloc::format!("{} IN: GROUP {:02X?}", NICKNAME, id),
-    };
-    display.draw_text(2, 0, &header, yellow, black);
-
-    // Room list: PUBLIC, seen #channels, DM peers, groups. Tap selects.
-    let channels: alloc::vec::Vec<alloc::string::String> = CHANNELS.with(|c| {
-        c.0.iter()
-            .take(c.1)
-            .map(|(t, l)| alloc::format!("#{}", ascii(&t[..*l])))
-            .collect()
     });
-    let peers: alloc::vec::Vec<([u8; 8], alloc::string::String)> = node(|n| {
+    let peers: alloc::vec::Vec<([u8; 8], String)> = node(|n| {
         n.peers()
-            .map(|(id, nick)| {
-                (
-                    id,
-                    alloc::string::String::from_utf8_lossy(nick).to_uppercase(),
-                )
-            })
+            .map(|(id, nick)| (id, String::from_utf8_lossy(nick).to_uppercase()))
             .collect()
     })
     .unwrap_or_default();
+    for (id, nick) in peers {
+        let label = if nick.is_empty() {
+            alloc::format!("@{:02X?}", id)
+        } else {
+            alloc::format!("@{}", nick)
+        };
+        out.push((Target::Dm(id), label, String::from("direct")));
+    }
     let groups: alloc::vec::Vec<[u8; 16]> =
         node(|n| n.group_ids().copied().collect()).unwrap_or_default();
-    let mut rooms: alloc::vec::Vec<(Target, alloc::string::String)> = alloc::vec::Vec::new();
-    rooms.push((Target::Public, alloc::string::String::from("PUBLIC")));
-    for ch in &channels {
-        // re-derive the Target for the channel string
-        if let Some((tag, len)) = CHANNELS.with(|c| {
-            c.0.iter()
-                .take(c.1)
-                .find(|(t, l)| alloc::format!("#{}", ascii(&t[..*l])) == *ch)
-                .map(|(t, l)| (*t, *l))
-        }) {
-            rooms.push((Target::Channel(tag, len), ch.clone()));
+    for id in groups {
+        out.push((
+            Target::Group(id),
+            alloc::format!("={:02X}{:02X}", id[0], id[1]),
+            String::from("group"),
+        ));
+    }
+    out.truncate(ROOM_ROWS);
+    out
+}
+
+/// The name the header shows: this target's label in the conversation list.
+fn room_name(target: Target) -> alloc::string::String {
+    for (t, label, _) in rooms() {
+        if t == target {
+            return label;
         }
     }
-    for (id, nick) in &peers {
-        rooms.push((Target::Dm(*id), alloc::format!("DM {}", nick)));
-    }
-    for id in &groups {
-        rooms.push((Target::Group(*id), alloc::format!("GROUP {:02X?}", id)));
-    }
-    for (i, (target, label)) in rooms.iter().take(ROOM_ROWS as usize).enumerate() {
-        let y = ROOM_Y + i as u16 * 10;
-        let (fg, bg) = if *target == selected {
-            (black, yellow)
-        } else {
-            (white, grey)
-        };
-        display.draw_text(2, y, label, fg, bg);
-    }
+    alloc::string::String::from("#PUBLIC")
+}
 
-    // Message log, newest last.
-    display.draw_text(2, LOG_Y - 8, "LOG:", grey, black);
-    let log: alloc::vec::Vec<([u8; 8], u8, alloc::string::String)> = UI_LOG.with(|log| {
+/// The compose line as text, for drawing and for measuring the caret.
+fn compose_text() -> alloc::string::String {
+    let (buf, len) = COMPOSE.with(|c| *c);
+    alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+/// Repaint everything for `layout`, with the dropdown over it when `dropdown`.
+///
+/// Only called when a band moved: a mode change, a room switch, a new message, the dropdown
+/// opening or closing. Typing a key redraws that key and the input line instead.
+fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout, dropdown: bool) {
+    use cyd_ui::{Item, Screen};
+
+    let selected = SELECTED.with(|s| *s);
+    let name = room_name(selected);
+    Screen::clear(display);
+    Screen::draw_header(display, layout, &name);
+
+    // Messages of *this* conversation, newest at the bottom, tail that fits.
+    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+    let lines: alloc::vec::Vec<(bool, alloc::string::String)> = UI_LOG.with(|log| {
         let mut v = alloc::vec::Vec::new();
         for slot in log.lines.iter().flatten() {
-            v.push((
-                slot.peer,
-                slot.kind,
-                alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
-            ));
+            if slot.target == selected {
+                v.push((
+                    slot.peer == ours,
+                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
+                ));
+            }
         }
         v
     });
-    for (i, (peer, kind, text)) in log.iter().rev().take(LOG_ROWS as usize).enumerate() {
-        let y = LOG_Y + i as u16 * 10;
-        let tag = match kind {
-            0x02 => "PUB",
-            0x25 => "GRP",
-            _ => "DM ",
-        };
-        let line = alloc::format!("{} {:02X?} {}", tag, peer, text);
-        display.draw_text(2, y, &line, white, black);
+    let rows = layout.log_lines() as usize;
+    let shown = lines.len().min(rows);
+    let start = lines.len() - shown;
+    for (i, (mine, text)) in lines[start..].iter().enumerate() {
+        Screen::draw_log_line(display, layout, i as i32, text, *mine);
     }
 
-    // Compose line.
-    let (buf, len) = COMPOSE.with(|c| *c);
-    let text = alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned();
-    let line = alloc::format!("> {}", text);
-    display.draw_text(2, COMPOSE_Y, &line, yellow, black);
+    let compose = compose_text();
+    Screen::draw_compose(display, layout, &compose, true);
+    Screen::draw_keyboard(display, layout);
 
-    // Keyboard.
-    for (r, row) in KEY_ROWS.iter().enumerate() {
-        for (c, ch) in row.iter().enumerate() {
-            let x = c as u16 * KEY_W;
-            let y = KEY_Y + r as u16 * KEY_H;
-            display.fill(
-                cyd_board::geom::Rect::new(x + 1, y + 1, KEY_W - 2, KEY_H - 2),
-                grey,
-            );
-            let label = alloc::format!("{}", *ch as char);
-            display.draw_text(x + 8, y + 8, &label, white, grey);
-        }
-    }
-    let y = KEY_Y + 4 * KEY_H;
-    for (i, (label, _code)) in KEY_ROW4.iter().enumerate() {
-        let x = i as u16 * 60;
-        display.fill(
-            cyd_board::geom::Rect::new(x + 1, y + 1, 58, KEY_H - 2),
-            grey,
-        );
-        display.draw_text(x + 14, y + 8, label, white, grey);
+    if dropdown {
+        let list = rooms();
+        let items: alloc::vec::Vec<Item> = list
+            .iter()
+            .map(|(_, label, detail)| Item::new(label.as_str(), detail.as_str()))
+            .collect();
+        let open = list
+            .iter()
+            .position(|(t, _, _)| *t == selected)
+            .unwrap_or(0) as i32;
+        Screen::draw_dropdown(display, &items, open);
     }
 }
 
-/// Handle one tap at panel coords; returns true if the screen changed.
-fn ui_tap(x: u16, y: u16) -> bool {
-    // Room rows: select the target the compose line sends to.
-    if (ROOM_Y..ROOM_Y + ROOM_ROWS * 10).contains(&y) {
-        let idx = ((y - ROOM_Y) / 10) as usize;
-        let mut rooms: alloc::vec::Vec<Target> = alloc::vec::Vec::new();
-        rooms.push(Target::Public);
-        let chans = CHANNELS.with(|c| {
-            c.0.iter()
-                .take(c.1)
-                .copied()
-                .collect::<alloc::vec::Vec<_>>()
-        });
-        for (tag, len) in chans {
-            rooms.push(Target::Channel(tag, len));
+/// Handle one tap. Returns true when a band moved and the whole screen must be repainted; a
+/// keypress repaints only its own key and the input line, and does that here.
+fn ui_tap(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    dropdown: &mut bool,
+    typing: &mut bool,
+    x: i32,
+    y: i32,
+) -> bool {
+    use cyd_ui::{Key, Screen, Tap, dropdown_hit, tap};
+
+    // With the dropdown open the whole screen belongs to it: a row switches conversation,
+    // anything else closes it, and nothing leaks through to the keys underneath.
+    if *dropdown {
+        let list = rooms();
+        if let Some(i) = dropdown_hit(list.len(), x, y) {
+            let target = list[i].0;
+            SELECTED.with(|s| *s = target);
+            p5!("ui: conversation selected: {:?}", target);
         }
-        let peers: alloc::vec::Vec<[u8; 8]> =
-            node(|n| n.peers().map(|(id, _)| id).collect()).unwrap_or_default();
-        for id in &peers {
-            rooms.push(Target::Dm(*id));
-        }
-        let groups: alloc::vec::Vec<[u8; 16]> =
-            node(|n| n.group_ids().copied().collect()).unwrap_or_default();
-        for id in &groups {
-            rooms.push(Target::Group(*id));
-        }
-        if let Some(target) = rooms.get(idx) {
-            SELECTED.with(|s| *s = *target);
-            p5!("ui: room selected: {:?}", target);
-            return true;
-        }
-        return false;
-    }
-    if (KEY_Y..KEY_Y + 4 * KEY_H).contains(&y) {
-        let r = ((y - KEY_Y) / KEY_H) as usize;
-        let c = (x / KEY_W) as usize;
-        if let Some(ch) = KEY_ROWS.get(r).and_then(|row| row.get(c)) {
-            COMPOSE.with(|comp| {
-                if comp.1 < comp.0.len() {
-                    comp.0[comp.1] = *ch;
-                    comp.1 += 1;
-                }
-            });
-            return true;
-        }
-        return false;
-    }
-    if (KEY_Y + 4 * KEY_H..KEY_Y + 5 * KEY_H).contains(&y) {
-        let i = (x / 60) as usize;
-        let Some((_label, code)) = KEY_ROW4.get(i) else {
-            return false;
-        };
-        match *code {
-            b' ' => COMPOSE.with(|c| {
-                if c.1 < c.0.len() {
-                    c.0[c.1] = b' ';
-                    c.1 += 1;
-                }
-            }),
-            8 => COMPOSE.with(|c| {
-                if c.1 > 0 {
-                    c.1 -= 1;
-                }
-            }),
-            255 => COMPOSE.with(|c| c.1 = 0),
-            254 => return ui_send(),
-            _ => {}
-        }
+        *dropdown = false;
         return true;
     }
-    false
+
+    match tap(layout, x, y) {
+        Tap::Header => {
+            *dropdown = true;
+            true
+        }
+        Tap::Compose => {
+            if *typing {
+                false
+            } else {
+                *typing = true;
+                true
+            }
+        }
+        Tap::Dismiss => {
+            if *typing {
+                *typing = false;
+                true
+            } else {
+                false
+            }
+        }
+        Tap::Key(Key::Send) => ui_send(),
+        Tap::Key(key) => {
+            Screen::draw_key(display, layout, key, true);
+            if let Some(c) = key.ch()
+                && c.is_ascii()
+            {
+                COMPOSE.with(|comp| {
+                    if comp.1 < comp.0.len() {
+                        comp.0[comp.1] = c as u8;
+                        comp.1 += 1;
+                    }
+                });
+            }
+            let compose = compose_text();
+            Screen::draw_compose(display, layout, &compose, true);
+            Screen::draw_key(display, layout, key, false);
+            false
+        }
+    }
 }
 
-/// SND: send the compose line to the selected room.
+/// SEND: send the compose line to the selected conversation, and show it in the log.
 fn ui_send() -> bool {
-    let (buf, len) = COMPOSE.with(|c| *c);
-    if len == 0 {
+    let text = compose_text();
+    if text.is_empty() {
         return false;
     }
-    let text = alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned();
     COMPOSE.with(|c| c.1 = 0);
-    match SELECTED.with(|s| *s) {
+    let target = SELECTED.with(|s| *s);
+
+    // Local echo first: the log then reads as both halves of a conversation. This is what we
+    // *typed*, drawn on our own screen; what leaves the board is unchanged below — a digest
+    // for anything public.
+    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+    ui_push(target, ours, text.as_bytes());
+
+    match target {
         Target::Public => {
             p5!("ui: posting digest of: {}", text);
             console_pub(&text);
@@ -3523,7 +3509,7 @@ fn ui_log_changed() -> bool {
     })
 }
 
-/// The P7 loop: draw, poll the touchscreen, redraw only after a change.
+/// The P7 loop: draw, poll the touchscreen, redraw only what changed.
 async fn ui_loop(
     mut display: cyd_board::display::Display<'static>,
     mut touch: cyd_board::xpt2046::Touch<'static>,
@@ -3531,10 +3517,8 @@ async fn ui_loop(
     use cyd_board::touch::Calibration;
     // Touch calibration. The anchors are the inset targets p2 draws (panel 24/216 x 24/296),
     // and the raw ranges come from `BITCHAT_CAL="x_min,x_max,y_min,y_max"` — the numbers p2
-    // prints on that board — defaulting to the yellow board's measured values (bringup-log
-    // §3 run 2). Extended to the panel edges: the panel has no dead zone, but `map` clamps
-    // raw to the anchor span, which made the outer 24 px unreachable (left keyboard column,
-    // top room row).
+    // prints on that board — defaulting to the green board's measured values (bringup-log §2).
+    // Extended to the panel edges: the panel has no dead zone.
     let [x_min, x_max, y_min, y_max] = panel_calibration();
     let cal = Calibration {
         x_min,
@@ -3550,11 +3534,19 @@ async fn ui_loop(
         invert_y: false,
     }
     .extend_to_edges(240, 320);
+
+    let mut typing = false;
+    let mut dropdown = false;
+    let mut layout = cyd_ui::Layout::chat();
     let mut dirty = true;
     let mut was_pressed = false;
+    let mut caret_on = true;
+    let mut last_blink = Instant::now();
     loop {
         if dirty {
-            ui_draw(&mut display);
+            let t = Instant::now();
+            ui_draw(&mut display, &layout, dropdown);
+            p5!("ui: repaint {} ms", t.elapsed().as_millis());
             dirty = false;
         }
         let pressed = touch.pressed();
@@ -3563,15 +3555,48 @@ async fn ui_loop(
             && let Some((x, y)) = touch.read_panel(&cal)
         {
             p5!("ui: tap at ({},{})", x, y);
-            if ui_tap(x, y) {
+            let was_typing = typing;
+            if ui_tap(
+                &mut display,
+                &layout,
+                &mut dropdown,
+                &mut typing,
+                i32::from(x),
+                i32::from(y),
+            ) {
                 dirty = true;
             }
+            if typing != was_typing {
+                layout = if typing {
+                    cyd_ui::Layout::typing()
+                } else {
+                    cyd_ui::Layout::chat()
+                };
+                dirty = true;
+            }
+            caret_on = true;
         }
         was_pressed = pressed;
         if pressed {
+            // Wait for the finger to lift: one tap, one key, no key repeat.
             while touch.pressed() {
                 Timer::after(Duration::from_millis(20)).await;
             }
+            was_pressed = false;
+        }
+        // The caret blinks in both modes — an empty input line with a cursor is the only
+        // thing that says the strip is an input.
+        if !dropdown && last_blink.elapsed() >= Duration::from_millis(500) {
+            last_blink = Instant::now();
+            caret_on = !caret_on;
+            let compose = compose_text();
+            let r = cyd_ui::caret_rect(&layout, &compose);
+            let colour = if caret_on {
+                cyd_ui::ACCENT
+            } else {
+                cyd_ui::HEADER
+            };
+            cyd_ui::Screen::fill_rect(&mut display, r, colour);
         }
         Timer::after(Duration::from_millis(40)).await;
         if ui_log_changed() {

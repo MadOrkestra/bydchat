@@ -1182,6 +1182,75 @@ clippy --release --locked -- -D warnings` and `cargo +esp fmt --check` clean. Im
   c2"` → receipt → `ack:` echo → receipt, ids matching both ways), and c2 at `links=2 … sessions=2
   … disconnects=0` with both peripheral slots up.
 
+## 6zd. P7 UI rebuilt on `cyd-ui` — the design, locked (2026-12-14)
+
+The hand-drawn P7 screen was rejected on the bench ("I am unhappy with the UI"), and the
+first `embedded-graphics` attempt with it. Three requests shaped what replaced it: no product
+name in the header, the keyboard only when the input is tapped, and equal padding.
+
+**Why not LVGL.** Measured, not assumed (`docs/research/05` §2): `oxivgl` 0.9.2 does build
+for xtensa — gcc and esp-clang are in the Espressif toolchain — but it needs `lv_conf.h` via
+`DEP_LV_CONFIG_PATH`, the `CC_/AR_/RANLIB_xtensa_esp32_none_elf` overrides, `BINDGEN_EXTRA_CLANG_ARGS`
+and roughly 48 KB of heap. This part has 32 KiB and no PSRAM. Rejected.
+
+**Fonts.** `embedded-graphics` ships only fixed-advance `MonoFont`s, which set a chat UI in
+the look of a serial console. `u8g2-fonts` 0.9.1 provides proportional bitmap fonts with the
+properties that matter here — bitmaps, no allocator, no rasteriser, no C toolchain — plus a
+`TextRenderer` shim, so `Text`/`TextBox` keep working. The face was chosen *on the glass*
+from an eight-font sheet (`firmware/src/bin/fontdemo.rs`), not from metrics:
+**Boutique Bitmap 9×9**, bold cut for key caps and the header. Metrics, asserted by host
+test: 9 px glyph box, 12 px line pitch, 78 px for `hello mesh 123` (~39 chars per line).
+
+**Two real bugs the rebuild exposed.**
+
+1. `DrawTarget::fill_contiguous` streamed pixel colours **without opening a window**, so
+   every filled rounded rectangle (all 40 keys, every bubble) landed wherever the RAM pointer
+   had been left. A plain `Rectangle` was unaffected — that is why the old UI looked right and
+   the new one came up scrambled. It now clips, opens its own window and consumes the colour
+   stream positionally (`crates/cyd-board/src/display.rs`).
+2. The first new demo put the spacebar at `y = 241`, one pixel into the second letter row,
+   because it computed the bottom row instead of owning a layout. Fixed by deletion: the
+   geometry is a table (`cyd_ui::Layout`) and a host test asserts the bands tile 320 px.
+
+**The design, locked** (`crates/cyd-ui/src/lib.rs` carries the same list in the crate docs):
+
+| band | heights | notes |
+|---|---|---|
+| header | 22 | conversation name, elided to `PANEL_W − CHEVRON_W − 8` with `..`, chevron right |
+| log | 276 chat / 142 typing | bubbles, `mine` right, 15 / 7 rows |
+| input | 22 | text + 2 px blinking caret; empty until tapped |
+| keys | — / 134 | four 24 px rows of ten, then SPACE 166 / SEND 74 |
+
+* **Bubble padding is one number, four sides**: `BUBBLE_PAD = 4`, bubble height
+  `9 + 2×4 = 17`, `BUBBLE_GAP = 4`. Both the height and the baseline derive from it, and a
+  test asserts all four sides come out equal.
+* **The keyboard is a mode, not furniture.** `Layout::chat()` gives the conversation the
+  panel; `Layout::typing()` shrinks the log and puts the input line above the keys. Tapping
+  the input raises it, tapping the conversation drops it.
+* **The dropdown replaced a list screen.** Tapping the header drops a panel over the
+  conversation: rooms, direct chats and groups, 22 px rows, the open one marked, a dimmed
+  detail on the right. A row opens it; any other tap closes it; while open nothing underneath
+  responds. The conversation stays visible behind it, so switching is one tap each way.
+
+**What it costs** (green board, 26 MHz): full repaint 108–140 ms depending on mode, a
+keypress one key plus the input line, caret blink 58–72 µs. Arms-length rule kept: a region
+is repainted, never a frame, except on a mode change or a room switch where every band moved.
+
+**Into the live client.** `p5` no longer draws anything itself: `ui_draw`/`ui_tap` ask
+`cyd_ui` for every rect and every hit test. The log now remembers which conversation each
+line belongs to (`UiLine::target`), so a room, a DM and a group each show their own messages
+instead of one mixed stream; a `#tag` public post retargets to that room and drops the tag
+from the body. Sending echoes locally into the log **on our own screen only** — what leaves
+the board is unchanged (a digest for anything public, per the standing rule). 14 host tests
+cover the crate: both layouts tile, keys don't overlap, spacebar/SEND own the bottom row,
+taps match drawn rects per mode, bubbles mirror and are inset, padding is symmetric, the
+caret stays in the strip however long the line, dropdown rows are tappable where drawn, and
+elision never reaches the chevron.
+
+**Still open in P7.** Long messages are elided, not wrapped (a 64-hex digest is cut); unread
+counts have a slot in the dropdown detail but nothing feeds it yet; the redraw after a new
+message repaints the whole screen rather than shifting the log by one row.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

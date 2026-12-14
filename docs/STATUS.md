@@ -1,5 +1,18 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 (late session). **The P7 UI is rebuilt and in the live client.**
+`crates/cyd-ui` now owns the whole screen — layout table, hit-testing, drawing — on
+proportional U8g2 fonts (Boutique Bitmap 9×9, chosen on the glass from an eight-font sheet),
+and `p5` draws nothing itself any more. The locked design: header = current room/chat/group
+name plus a chevron that drops a conversation list; messages as bubbles with 4 px padding on
+all four sides; an empty input line with a blinking caret that raises the keyboard only when
+tapped; SPACE/SEND on the bottom row. Full repaint 108–140 ms, keypress one key + the input
+line, caret 58–72 µs. Two bugs died on the way: `fill_contiguous` wrote pixels without
+opening a window (that is what "still scrambled" was), and the old bottom row was *computed*
+instead of tabulated. See `bringup-log.md` §6zd. Both bench boards run this build.
+Open in P7: no word-wrap (long messages elide), no unread counts in the dropdown detail,
+and a new message repaints the screen instead of shifting the log by one row.
+
 **Last updated:** 2026-12-14 (late session). **Display solved for all three boards**: the
 green (`ec:64:c9:90:f9:28`) and black (`c0:cd:d6:85:75:9c`) boards are the **CYD2USB**
 flavour — same pins as the yellow board but an **ST7789** panel that needs the CYD2USB

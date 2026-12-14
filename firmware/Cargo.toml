@@ -36,6 +36,16 @@ esp-println = { version = "0.18.0", default-features = false, features = [
 # Board support: pin map, display driver, touch decode. The hardware feature pulls in
 # esp-hal; without it the crate's pure parts build and test on the host.
 cyd-board = { path = "../crates/cyd-board", features = ["hardware"] }
+# P7 UI drawing: real primitives + real text layout, pure Rust (no C toolchain, no
+# allocator). Chosen over LVGL — see `docs/bringup-log.md` §2.
+embedded-graphics = "0.8.2"
+# The UI's layout table, hit-testing and region drawing. Host-tested, so the geometry is
+# proven off-target and the bins only paint.
+cyd-ui = { path = "../crates/cyd-ui" }
+# Re-exported by cyd-ui for the bins that draw their own text (the font sheet).
+u8g2-fonts = { version = "0.9.1", default-features = false, features = [
+    "embedded_graphics_textstyle",
+] }
 # The wire format itself. `no_std`, so it links; p4 uses it to replay upstream's vectors
 # on the board (host tests in that crate are the authority, target runs are the check).
 bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest"] }

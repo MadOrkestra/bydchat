@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "firmware",
     "crates/cyd-board",
+    "crates/cyd-ui",
     "crates/bitchat-proto",
     "crates/bitchat-noise",
     "crates/bitchat-mesh",

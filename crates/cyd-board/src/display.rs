@@ -8,6 +8,14 @@
 //! so every operation is a clipped rectangle streamed in 128-byte chunks. That is why
 //! full-screen animated content is out of scope — a fill is visible as it is written.
 
+use core::convert::Infallible;
+
+use embedded_graphics::Pixel;
+use embedded_graphics::draw_target::DrawTarget;
+use embedded_graphics::geometry::{OriginDimensions, Point, Size};
+use embedded_graphics::pixelcolor::IntoStorage;
+use embedded_graphics::pixelcolor::Rgb565;
+use embedded_graphics::primitives::Rectangle as EgRect;
 use esp_hal::Blocking;
 use esp_hal::gpio::Output;
 use esp_hal::spi::master::Spi;
@@ -16,6 +24,13 @@ use esp_hal::time::{Duration, Instant};
 use crate::font::{self, GLYPH_COLS};
 use crate::geom::{CHUNK_PX, GLYPH_ADVANCE, GLYPH_H, LINE_ADVANCE, Rect, fill_run};
 use crate::{PANEL_H, PANEL_W};
+
+/// SPI clock for the display bus. The CYD's ST7789/ILI9341 panels are specified far above
+/// this (the CYD2USB reference config uses 55 MHz, TFT_eSPI's CYD config 40 MHz); 10 MHz
+/// worked but made a full repaint visibly crawl top-to-bottom. 26 MHz is the fastest setting
+/// both panels have taken without speckle or scrambling (40 MHz produced a scrambled image
+/// on the CYD2USB units, 2026-12-14).
+pub const BUS_HZ: u32 = 26_000_000;
 
 /// Longest single glyph cell: advance × line pitch, in pixels.
 const CELL_PX: usize = GLYPH_ADVANCE as usize * LINE_ADVANCE as usize;
@@ -47,6 +62,10 @@ pub struct Display<'d> {
     spi: Spi<'d, Blocking>,
     dc: Output<'d>,
     cs: Output<'d>,
+    /// The window currently open on the panel, so consecutive draws on the same rectangle do
+    /// not resend `0x2A`/`0x2B` (each pair costs a command phase at 10 MHz, and text draws
+    /// dozens of runs per line).
+    window: Option<Rect>,
 }
 
 fn wait_ms(ms: u32) {
@@ -59,7 +78,12 @@ impl<'d> Display<'d> {
     /// Take ownership of the bus and the two control lines. The caller builds the SPI
     /// peripheral with its pins, because those types are chip-specific.
     pub fn new(spi: Spi<'d, Blocking>, dc: Output<'d>, cs: Output<'d>) -> Self {
-        Self { spi, dc, cs }
+        Self {
+            spi,
+            dc,
+            cs,
+            window: None,
+        }
     }
 
     pub fn panel_size(&self) -> (u16, u16) {
@@ -92,6 +116,7 @@ impl<'d> Display<'d> {
     }
 
     fn init_ili9341(&mut self, config: &Config) {
+        self.window = None;
         self.cs.set_low();
         wait_ms(20);
         self.cmd(0x01); // software reset
@@ -113,6 +138,7 @@ impl<'d> Display<'d> {
     /// sequence paints red first, before the sleep-out; kept, because the panel was
     /// confirmed to come up with it on hardware (bringup-log §2, 2026-12-14).
     fn init_cyd2usb(&mut self, config: &Config) {
+        self.window = None;
         self.cs.set_low();
         // The reference sequence paints red before waking the panel. `fill` releases CS on
         // the way out, so take it back — otherwise everything below is sent to a
@@ -157,7 +183,18 @@ impl<'d> Display<'d> {
         self.cs.set_high();
     }
 
+    /// Select the write window. When the same window is already selected, re-issuing `0x2C`
+    /// restarts the write pointer at the window's origin — cheaper than repeating the two
+    /// address commands, and correct, which the earlier "skip everything" version was not:
+    /// the RAM pointer advances with every pixel written, so a stream after a skipped
+    /// address command lands somewhere else (that is what scrambled the panel on
+    /// 2026-12-14).
     fn set_window(&mut self, r: Rect) {
+        if self.window == Some(r) {
+            self.cmd(0x2C);
+            return;
+        }
+        self.window = Some(r);
         let (x0, y0) = (r.x, r.y);
         let x1 = r.x + r.w - 1;
         let y1 = r.y + r.h - 1;
@@ -185,7 +222,8 @@ impl<'d> Display<'d> {
             self.data(&buf[..px * 2]);
             remaining -= px as u32;
         }
-        self.cs.set_high();
+        // Leaving the window open is deliberate: the next draw is usually the same rectangle
+        // (a fill then its text), and `set_window` skips redundant commands.
         true
     }
 
@@ -242,5 +280,177 @@ impl<'d> Display<'d> {
             Rect::new(PANEL_W - thickness, 0, thickness, PANEL_H),
             colour,
         );
+    }
+}
+
+/// `embedded-graphics` support: the P7 UI draws with real primitives (rectangles, lines,
+/// circles, and `embedded-text`'s text boxes) instead of hand-placed glyph cells.
+///
+/// Colour conversion is `Rgb565` — the panel's native 16-bit format — so no colour
+/// bookkeeping happens between the UI and the bus. The driver has no framebuffer, so every
+/// call ends up as a window plus a stream: `fill_solid` maps to the existing `fill`, and
+/// `draw_iter` batches consecutive pixels on the same row into runs so glyph-sized work
+/// does not pay a window command per pixel.
+impl OriginDimensions for Display<'_> {
+    fn size(&self) -> Size {
+        Size::new(PANEL_W as u32, PANEL_H as u32)
+    }
+}
+
+impl DrawTarget for Display<'_> {
+    type Color = Rgb565;
+    type Error = Infallible;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        // Pixels arrive in scan order for most primitives, so collect them into runs along
+        // one row and flush each run with a single window command.
+        const RUN: usize = 64;
+        let mut run = [0u16; RUN];
+        let mut n = 0usize;
+        let mut run_x = 0u16;
+        let mut run_y = 0u16;
+        let mut active = false;
+
+        for Pixel(Point { x, y }, colour) in pixels {
+            if x < 0 || y < 0 || x >= PANEL_W as i32 || y >= PANEL_H as i32 {
+                continue;
+            }
+            let (x, y) = (x as u16, y as u16);
+            let value = colour.into_storage();
+            if active && y == run_y && x == run_x + n as u16 && n < RUN {
+                run[n] = value;
+                n += 1;
+                continue;
+            }
+            if active && n > 0 {
+                self.blit_run(run_x, run_y, &run[..n]);
+            }
+            run[0] = value;
+            run_x = x;
+            run_y = y;
+            n = 1;
+            active = true;
+        }
+        if active && n > 0 {
+            self.blit_run(run_x, run_y, &run[..n]);
+        }
+        Ok(())
+    }
+
+    fn fill_solid(&mut self, area: &EgRect, colour: Self::Color) -> Result<(), Self::Error> {
+        self.fill_pixels(area, colour.into_storage());
+        Ok(())
+    }
+
+    /// A filled shape whose pixel colours arrive in row-major order over `area` — which is
+    /// how `embedded-graphics` draws a filled circle or rounded rectangle: the area is the
+    /// shape's bounding box and each colour belongs to the next point of it, some of which
+    /// (the corners) are dropped from the iterator entirely.
+    ///
+    /// This must open its own window. The earlier version streamed the colours straight at
+    /// the panel, relying on whatever window the previous draw had left open: correct only
+    /// by accident, and the reason the `embedded-graphics` UI came up scrambled on
+    /// 2026-12-14 while the plain `fill`-based UI did not.
+    fn fill_contiguous<I>(&mut self, area: &EgRect, colours: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Self::Color>,
+    {
+        let w = area.size.width as i64;
+        let h = area.size.height as i64;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+
+        // Clip to the panel, in `i64` so a UI element placed off the left/top edge cannot
+        // wrap into a huge `u16`.
+        let (ax, ay) = (i64::from(area.top_left.x), i64::from(area.top_left.y));
+        let x0 = ax.max(0);
+        let y0 = ay.max(0);
+        let x1 = (ax + w).min(i64::from(PANEL_W));
+        let y1 = (ay + h).min(i64::from(PANEL_H));
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(()); // entirely off panel
+        }
+        let on_panel = x0 == ax && y0 == ay && x1 == ax + w && y1 == ay + h;
+
+        self.cs.set_low();
+        self.set_window(Rect::new(
+            x0 as u16,
+            y0 as u16,
+            (x1 - x0) as u16,
+            (y1 - y0) as u16,
+        ));
+
+        let mut buf = [0u8; CHUNK_PX * 2];
+        let mut used = 0usize;
+        let mut src = colours.into_iter();
+        for row in 0..h {
+            let y = ay + row;
+            for col in 0..w {
+                // Consume unconditionally: the colour stream is positional, so skipping an
+                // off-panel pixel must not shift the rest of the area.
+                let Some(colour) = src.next() else {
+                    break;
+                };
+                let x = ax + col;
+                if !on_panel && (y < y0 || y >= y1 || x < x0 || x >= x1) {
+                    continue;
+                }
+                let [hi, lo] = colour.into_storage().to_be_bytes();
+                buf[used] = hi;
+                buf[used + 1] = lo;
+                used += 2;
+                if used == buf.len() {
+                    self.data(&buf);
+                    used = 0;
+                }
+            }
+        }
+        if used > 0 {
+            self.data(&buf[..used]);
+        }
+        Ok(())
+    }
+}
+
+impl Display<'_> {
+    /// Stream one horizontal run at `(x, y)`.
+    fn blit_run(&mut self, x: u16, y: u16, pixels: &[u16]) {
+        if pixels.is_empty() {
+            return;
+        }
+        let w = core::cmp::min(pixels.len() as u16, PANEL_W - x.min(PANEL_W - 1));
+        self.cs.set_low();
+        self.set_window(Rect::new(x, y, w, 1));
+        let mut buf = [0u8; CHUNK_PX * 2];
+        let mut used = 0usize;
+        for &px in pixels.iter().take(w as usize) {
+            let [hi, lo] = px.to_be_bytes();
+            buf[used] = hi;
+            buf[used + 1] = lo;
+            used += 2;
+            if used == buf.len() {
+                self.data(&buf);
+                used = 0;
+            }
+        }
+        if used > 0 {
+            self.data(&buf[..used]);
+        }
+    }
+
+    /// Fill an `embedded-graphics` rectangle, clipped to the panel.
+    fn fill_pixels(&mut self, area: &EgRect, colour: u16) {
+        let x = area.top_left.x.clamp(0, PANEL_W as i32 - 1) as u16;
+        let y = area.top_left.y.clamp(0, PANEL_H as i32 - 1) as u16;
+        let w = area.size.width.min(u32::from(PANEL_W - x)) as u16;
+        let h = area.size.height.min(u32::from(PANEL_H - y)) as u16;
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.fill(Rect::new(x, y, w, h), colour);
     }
 }

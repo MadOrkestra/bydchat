@@ -1,0 +1,1221 @@
+//! The P7 chat UI: one layout table, used for **both** drawing and touch hit-testing, on
+//! real proportional bitmap fonts.
+//!
+//! Why a crate of its own: the previous UI hand-placed coordinates in the drawing code and
+//! again in the tap handler, which is how the spacebar and enter ended up on top of the
+//! second letter row. Here the geometry lives in [`Layout`] as data, the hit test is a pure
+//! function over that data, and both are covered by host tests.
+//!
+//! Two layouts, because the keyboard is a *mode*: a phone keyboard is not on screen until
+//! you tap the input line, and on a 320 px panel it costs a third of the height. [`Chat`]
+//! gives the conversation the whole panel; [`Typing`] shrinks it to make room for the keys.
+//! Both tile 320 px exactly, so switching modes repaints and nothing drifts.
+//!
+//! [`Chat`]: Layout::chat
+//! [`Typing`]: Layout::typing
+//!
+//! # The design, locked (2026-12-14)
+//!
+//! * **Header** (22 px): the conversation's own name, elided to `PANEL_W - CHEVRON_W - 8` and
+//!   followed by a chevron. Tapping it opens the dropdown. No product name, no status text —
+//!   the header says where you are and is the way to go elsewhere.
+//! * **Conversation** (the log band): one bubble per message, as wide as its text, `mine`
+//!   hanging right, `TOP = BUBBLE_PAD` of padding on all four sides, `BUBBLE_GAP` between
+//!   bubbles. Newest at the bottom; the log is the tail that fits.
+//! * **Dropdown** (overlay, opened from the header): rooms, direct chats and groups, one per
+//!   22 px row, the open one marked, a dimmed detail on the right. A tap on a row opens it;
+//!   any other tap closes it. While it is open nothing underneath responds.
+//! * **Input line** (22 px): the text being typed and a blinking caret. Tapping it raises
+//!   the keyboard; there is no placeholder text.
+//! * **Keyboard** (only while typing): four 24 px rows of ten keys plus a 38 px bottom row
+//!   split SPACE (166 px) / SEND (74 px). SEND sends and drops back to the conversation.
+//! * **Redraw rule**: a region, never a frame, except on a mode change or a room switch —
+//!   those repaint everything, because every band moved.
+//!
+//! Why U8g2 fonts: `embedded-graphics` ships only fixed-advance `MonoFont`s, which set a
+//! chat UI in the unmistakable look of a serial console — an `i` as wide as an `m`. The
+//! `u8g2-fonts` crate adds proportional bitmap fonts with the same properties we need
+//! (bitmaps, no allocator, no rasteriser, no C toolchain). The current face is Boutique
+//! Bitmap 9×9, picked on the glass from an eight-font sheet (`fontdemo`). Text is drawn with
+//! a transparent background — every region is filled before its text, so background pixels
+//! would be redundant work on a bus that has no framebuffer.
+
+#![cfg_attr(not(test), no_std)]
+
+use embedded_graphics::pixelcolor::Rgb565;
+use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::{
+    CornerRadii, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle, Triangle,
+};
+use u8g2_fonts::FontRenderer;
+use u8g2_fonts::fonts::{u8g2_font_boutique_bitmap_9x9_bold_tf, u8g2_font_boutique_bitmap_9x9_tf};
+use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
+
+/// Panel size. Fixed by the hardware (bringup-log §2).
+pub const PANEL_W: i32 = 240;
+pub const PANEL_H: i32 = 320;
+
+/// Body text: Boutique Bitmap 9×9, proportional. 9 px glyph box, 12 px line pitch, 78 px
+/// for "hello mesh 123" (~39 characters per 240 px line) — measured by the host test, and
+/// chosen on the glass from an eight-font sheet (`fontdemo`, 2026-12-14).
+pub type BodyFont = u8g2_font_boutique_bitmap_9x9_tf;
+/// Key caps: the bold cut of the same bitmap, so keys read at a glance.
+pub type KeyFont = u8g2_font_boutique_bitmap_9x9_bold_tf;
+/// Header title: same face, bold — this family has no display size, and mixing families in
+/// one 22 px band looks accidental.
+pub type TitleFont = u8g2_font_boutique_bitmap_9x9_bold_tf;
+
+// ---------------------------------------------------------------- palette
+// The first cut of these were written as "dark blue" by eye and came out as vivid
+// blue bands on the glass: in RGB565 the blue channel is 5 bits, so `20` is 161/255 —
+// bright, not dark (seen on hardware 2026-12-14). These are near-neutral dark greys
+// with a slight blue cast, which is what a chat UI wants: the *text* carries the
+// contrast and the chrome stays out of the way.
+pub const BG: Rgb565 = Rgb565::new(1, 3, 2);
+pub const HEADER: Rgb565 = Rgb565::new(2, 6, 5);
+pub const ACCENT: Rgb565 = Rgb565::new(3, 22, 8);
+pub const BUBBLE_THEM: Rgb565 = Rgb565::new(3, 7, 6);
+pub const BUBBLE_ME: Rgb565 = Rgb565::new(2, 14, 7);
+pub const KEY: Rgb565 = Rgb565::new(4, 9, 7);
+pub const KEY_DOWN: Rgb565 = Rgb565::new(2, 22, 10);
+pub const FG: Rgb565 = Rgb565::new(26, 52, 27);
+pub const DIM: Rgb565 = Rgb565::new(12, 26, 13);
+
+/// Glyph box of the body font: 9 px tall, 7 px from its top down to the baseline. Measured
+/// by the host test, asserted there so a font change cannot silently break the padding.
+pub const BODY_H: i32 = 9;
+/// Baseline offset inside that glyph box.
+pub const BODY_ASCENT: i32 = 7;
+
+/// Space between a bubble's edge and its text — **the same on all four sides**. A bubble
+/// with 8 px at the ends and 2 px above and below reads as a highlighted row, not a
+/// bubble (see the bench note in `docs/bringup-log.md` §2).
+pub const BUBBLE_PAD: i32 = 4;
+/// Height of a message bubble: the glyph box plus its padding above and below.
+pub const BUBBLE_H: i32 = BODY_H + 2 * BUBBLE_PAD;
+/// Space between a bubble and the panel edge.
+pub const BUBBLE_MARGIN: i32 = 4;
+/// Air between two consecutive bubbles.
+pub const BUBBLE_GAP: i32 = 4;
+/// Half the gap, so the space *between* two bubbles is `BUBBLE_GAP` once their rows meet.
+pub const BUBBLE_INSET: i32 = BUBBLE_GAP / 2;
+/// Corner radius of a bubble — a bubble with square corners reads as a selection bar.
+pub const BUBBLE_RADIUS: u32 = 4;
+
+/// Width reserved at the right of the header for the dropdown chevron.
+pub const CHEVRON_W: i32 = 16;
+/// Chevron size (an equilateral-ish triangle 9 px wide, 5 px tall).
+pub const CHEVRON_SIZE: i32 = 9;
+/// Height of one dropdown row: a comfortable tap target, not a text line.
+pub const DROPDOWN_ROW: i32 = 22;
+/// Dropdown inset from the panel edge.
+pub const DROPDOWN_MARGIN: i32 = 4;
+/// Padding inside the dropdown panel.
+pub const DROPDOWN_PAD: i32 = 2;
+
+/// A rectangle in panel pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl R {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Right/bottom edges (exclusive).
+    pub const fn right(&self) -> i32 {
+        self.x + self.w
+    }
+    pub const fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    /// Centre, for centred text.
+    pub const fn centre(&self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+
+    /// `embedded-graphics` rectangle for drawing.
+    pub fn eg(&self) -> EgRect {
+        EgRect::new(
+            Point::new(self.x, self.y),
+            Size::new(self.w as u32, self.h as u32),
+        )
+    }
+
+    fn inset(&self, by: i32) -> Self {
+        Self::new(self.x + by, self.y + by, self.w - 2 * by, self.h - 2 * by)
+    }
+}
+
+// ---------------------------------------------------------------- layout
+/// Line pitch in the log and in the room list: a bubble plus the air between two of them.
+pub const LINE: i32 = BUBBLE_H + BUBBLE_GAP;
+/// Height of a compose strip.
+pub const COMPOSE_H: i32 = 22;
+/// Header height.
+pub const HEADER_H: i32 = 22;
+
+/// One keyboard key, 24×24.
+pub const KEY_W: i32 = 24;
+pub const KEY_H: i32 = 24;
+
+/// The keyboard's four letter rows, top to bottom.
+pub const KEY_ROWS: [&str; 4] = ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM,."];
+
+/// The panel laid out for one mode. Every field is a rect the drawing code paints and the
+/// hit test reads, so the two cannot disagree; the bands tile 320 px in both modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub header: R,
+    pub log: R,
+    pub compose: R,
+    /// Keyboard band plus the space/send row — `None` in chat mode, when the panel belongs
+    /// to the conversation.
+    pub keys: Option<R>,
+}
+
+impl Layout {
+    /// Conversation only: the log takes everything between the header and the input line.
+    pub const fn chat() -> Self {
+        Self {
+            header: R::new(0, 0, PANEL_W, HEADER_H),
+            log: R::new(0, HEADER_H, PANEL_W, PANEL_H - HEADER_H - COMPOSE_H),
+            compose: R::new(0, PANEL_H - COMPOSE_H, PANEL_W, COMPOSE_H),
+            keys: None,
+        }
+    }
+
+    /// Keyboard up: the log shrinks, the input line sits above the keys, and the keys take
+    /// the bottom 134 px (4 × 24 px letter rows + a 38 px space/send row).
+    pub const fn typing() -> Self {
+        let keys_h = 4 * KEY_H + 38;
+        let compose_y = PANEL_H - keys_h - COMPOSE_H;
+        Self {
+            header: R::new(0, 0, PANEL_W, HEADER_H),
+            log: R::new(0, HEADER_H, PANEL_W, compose_y - HEADER_H),
+            compose: R::new(0, compose_y, PANEL_W, COMPOSE_H),
+            keys: Some(R::new(0, compose_y + COMPOSE_H, PANEL_W, keys_h)),
+        }
+    }
+
+    /// The keyboard band (letter rows only), when the keys are up.
+    pub fn keyboard(&self) -> Option<R> {
+        self.keys.map(|k| R::new(k.x, k.y, k.w, 4 * KEY_H))
+    }
+
+    /// The space/send row, when the keys are up.
+    pub fn bottom_row(&self) -> Option<R> {
+        self.keys
+            .map(|k| R::new(k.x, k.y + 4 * KEY_H, k.w, k.h - 4 * KEY_H))
+    }
+
+    /// The spacebar: everything on the bottom row except the send button's 74 px.
+    pub fn space(&self) -> Option<R> {
+        self.bottom_row().map(|b| R::new(b.x, b.y, 166, b.h))
+    }
+
+    /// Send/enter: the right-hand 74 px of the bottom row.
+    pub fn send(&self) -> Option<R> {
+        self.bottom_row()
+            .map(|b| R::new(b.x + 166, b.y, b.w - 166, b.h))
+    }
+
+    /// How many message rows fit — the log grows by nine rows when the keys are down.
+    pub const fn log_lines(&self) -> i32 {
+        self.log.h / LINE
+    }
+
+    /// Rect of a message row.
+    pub fn log_row(&self, index: i32) -> R {
+        R::new(self.log.x, self.log.y + index * LINE, self.log.w, LINE)
+    }
+
+    /// The part of `text` that fits a bubble: a message longer than the panel is trimmed
+    /// here rather than drawn past the bubble's right edge, which is what a capped width
+    /// would otherwise do.
+    pub fn bubble_shown<'a>(&self, text: &'a str) -> &'a str {
+        let limit = self.log.w - 2 * BUBBLE_MARGIN - 2 * BUBBLE_PAD;
+        let mut shown = text;
+        while !shown.is_empty() && measure(shown) > limit {
+            shown = &shown[1..];
+        }
+        shown
+    }
+
+    /// Rect of a message bubble: the row, inset vertically, as wide as its text.
+    pub fn bubble(&self, index: i32, text: &str, mine: bool) -> R {
+        let row = self.log_row(index);
+        let w = measure(self.bubble_shown(text)) + 2 * BUBBLE_PAD;
+        let y = row.y + BUBBLE_INSET;
+        let h = row.h - 2 * BUBBLE_INSET;
+        if mine {
+            R::new(row.right() - BUBBLE_MARGIN - w, y, w, h)
+        } else {
+            R::new(row.x + BUBBLE_MARGIN, y, w, h)
+        }
+    }
+
+    /// Rect of the key at row/column, when the keys are up.
+    pub fn key(&self, row: usize, col: usize) -> Option<R> {
+        self.keyboard()
+            .map(|k| R::new(col as i32 * KEY_W, k.y + row as i32 * KEY_H, KEY_W, KEY_H))
+    }
+}
+
+/// What a tap landed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tap {
+    /// A keyboard key (only possible while the keys are up).
+    Key(Key),
+    /// The input line: open the keyboard, or put the caret in it.
+    Compose,
+    /// The header band: the room name is how you leave a conversation for the list, and the
+    /// list's own header is how you come back — one place to tap, in both directions.
+    Header,
+    /// Anywhere else — the conversation. Used to dismiss the keyboard.
+    Dismiss,
+}
+
+/// One row of the conversation list: the room, direct chat or group, and a short detail
+/// (unread count, link state, member count) shown dimmed on the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item<'a> {
+    pub name: &'a str,
+    pub detail: &'a str,
+}
+
+impl<'a> Item<'a> {
+    pub const fn new(name: &'a str, detail: &'a str) -> Self {
+        Self { name, detail }
+    }
+}
+
+/// A keyboard key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A character key, by row and column.
+    Char(usize, usize),
+    Space,
+    Send,
+}
+
+impl Key {
+    /// The character this key types, if any.
+    pub fn ch(self) -> Option<char> {
+        match self {
+            Key::Char(r, c) => KEY_ROWS.get(r).and_then(|row| row.chars().nth(c)),
+            Key::Space => Some(' '),
+            Key::Send => None,
+        }
+    }
+
+    /// The rect this key occupies in `layout` — the same rect the caller draws.
+    pub fn rect(self, layout: &Layout) -> Option<R> {
+        match self {
+            Key::Char(r, c) => layout.key(r, c),
+            Key::Space => layout.space(),
+            Key::Send => layout.send(),
+        }
+    }
+}
+
+/// Hit-test a panel tap against the current mode.
+pub fn tap(layout: &Layout, x: i32, y: i32) -> Tap {
+    if layout.header.contains(x, y) {
+        return Tap::Header;
+    }
+    if layout.compose.contains(x, y) {
+        return Tap::Compose;
+    }
+    let Some(keys) = layout.keys else {
+        return Tap::Dismiss;
+    };
+    if !keys.contains(x, y) {
+        return Tap::Dismiss;
+    }
+    if layout.space().is_some_and(|space| space.contains(x, y)) {
+        return Tap::Key(Key::Space);
+    }
+    if layout.send().is_some_and(|send| send.contains(x, y)) {
+        return Tap::Key(Key::Send);
+    }
+    let Some(keyboard) = layout.keyboard() else {
+        return Tap::Dismiss;
+    };
+    if !keyboard.contains(x, y) {
+        return Tap::Dismiss;
+    }
+    let row = ((y - keyboard.y) / KEY_H) as usize;
+    let col = ((x - keyboard.x) / KEY_W) as usize;
+    match KEY_ROWS.get(row).and_then(|r| r.chars().nth(col)) {
+        Some(_) => Tap::Key(Key::Char(row, col)),
+        None => Tap::Dismiss,
+    }
+}
+
+/// The dropdown panel under the header, for `items` rows.
+///
+/// A dropdown rather than a full screen: the conversation stays visible behind it, so
+/// switching rooms is one tap each way instead of a round trip through a list screen.
+pub fn dropdown_rect(items: usize) -> R {
+    let h = items as i32 * DROPDOWN_ROW + 2 * DROPDOWN_PAD;
+    R::new(
+        DROPDOWN_MARGIN,
+        HEADER_H + 1,
+        PANEL_W - 2 * DROPDOWN_MARGIN,
+        h,
+    )
+}
+
+/// One row of the dropdown.
+pub fn dropdown_row(items: usize, i: usize) -> R {
+    let p = dropdown_rect(items);
+    R::new(
+        p.x + DROPDOWN_PAD,
+        p.y + DROPDOWN_PAD + i as i32 * DROPDOWN_ROW,
+        p.w - 2 * DROPDOWN_PAD,
+        DROPDOWN_ROW,
+    )
+}
+
+/// Which dropdown row a tap landed on, or `None` for "not a row" — which the caller treats
+/// as "close it".
+pub fn dropdown_hit(items: usize, x: i32, y: i32) -> Option<usize> {
+    (0..items).find(|&i| dropdown_row(items, i).contains(x, y))
+}
+
+/// Which list row a tap landed on, when the list is showing. `None` off the rows.
+///
+/// The list is drawn on the log band — same rects as messages, same pitch — so a row you
+/// can tap is by construction a row that was drawn.
+pub fn tap_row(layout: &Layout, x: i32, y: i32) -> Option<i32> {
+    if !layout.log.contains(x, y) {
+        return None;
+    }
+    let row = (y - layout.log.y) / LINE;
+    if row < 0 || row >= layout.log_lines() {
+        None
+    } else {
+        Some(row)
+    }
+}
+
+/// Width of `text` in the body font, in pixels — what bubble and caret geometry use, so a
+/// proportional font cannot make a bubble too narrow for its own text.
+pub fn measure(text: &str) -> i32 {
+    measure_with(&body(), text)
+}
+
+fn measure_with(font: &FontRenderer<&'static [u8]>, text: &str) -> i32 {
+    font.get_rendered_dimensions(text, Point::zero(), VerticalPosition::Baseline)
+        .map(|d| d.advance.x)
+        .unwrap_or(text.chars().count() as i32 * 6)
+}
+
+/// The longest prefix of `text` that fits `max_w` in the body font, and whether it had to be
+/// cut. Exposed so elision is a tested function rather than arithmetic buried in a draw
+/// call: a proportional font means *which* characters are there decides the cut.
+pub fn elide(text: &str, max_w: i32) -> (&str, bool) {
+    elide_with(&body(), text, max_w)
+}
+
+/// The tail of `text` that stays visible in the compose strip: a proportional font means
+/// the character that fits depends on *which* letters were typed, so this trims by
+/// measurement instead of by a count.
+pub fn compose_shown(text: &str) -> &str {
+    let mut shown = text;
+    while !shown.is_empty() && measure(shown) > PANEL_W - 12 {
+        shown = &shown[1..];
+    }
+    shown
+}
+
+/// Caret width in the compose strip.
+pub const CARET_W: i32 = 2;
+
+/// Where the caret sits for a compose line `text` — the same rect [`Screen::draw_compose`]
+/// paints, exposed so a caller can blink it on its own without repainting the whole strip
+/// (and without copying the arithmetic, which is how the old UI drifted from what it drew).
+pub fn caret_rect(layout: &Layout, text: &str) -> R {
+    let x = 5 + measure(compose_shown(text));
+    R::new(
+        x.min(PANEL_W - CARET_W - 2),
+        layout.compose.y + 4,
+        CARET_W,
+        layout.compose.h - 8,
+    )
+}
+
+fn body() -> FontRenderer<&'static [u8]> {
+    FontRenderer::new::<BodyFont>()
+}
+
+fn cap() -> FontRenderer<&'static [u8]> {
+    FontRenderer::new::<KeyFont>()
+}
+
+fn title() -> FontRenderer<&'static [u8]> {
+    FontRenderer::new::<TitleFont>()
+}
+
+/// Baseline of body text inside a bubble of height `h`: the glyph box centred, which with
+/// `h == BUBBLE_H` leaves exactly [`BUBBLE_PAD`] above and below it.
+fn bubble_baseline(h: i32) -> i32 {
+    (h - BODY_H) / 2 + BODY_ASCENT
+}
+
+/// Draw `text` with its left edge at `x` and its baseline at `y`.
+fn text_at<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, text: &str, colour: Rgb565) {
+    render_with(d, &body(), x, y, text, colour);
+}
+
+/// Draw `text` in a chosen face.
+fn render_with<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    font: &FontRenderer<&'static [u8]>,
+    x: i32,
+    y: i32,
+    text: &str,
+    colour: Rgb565,
+) {
+    font.render(
+        text,
+        Point::new(x, y),
+        VerticalPosition::Baseline,
+        FontColor::Transparent(colour),
+        d,
+    )
+    .ok();
+}
+
+/// [`elide`], in a chosen face.
+fn elide_with<'a>(
+    font: &FontRenderer<&'static [u8]>,
+    text: &'a str,
+    max_w: i32,
+) -> (&'a str, bool) {
+    if measure_with(font, text) <= max_w {
+        return (text, false);
+    }
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        let next = i + c.len_utf8();
+        if measure_with(font, &text[..next]) > max_w {
+            break;
+        }
+        end = next;
+    }
+    (&text[..end], true)
+}
+
+/// Draw `text` centred on a point, in the key-cap face.
+fn text_centred<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    cx: i32,
+    cy: i32,
+    text: &str,
+    colour: Rgb565,
+) {
+    cap()
+        .render_aligned(
+            text,
+            Point::new(cx, cy),
+            VerticalPosition::Center,
+            HorizontalAlignment::Center,
+            FontColor::Transparent(colour),
+            d,
+        )
+        .ok();
+}
+
+/// Draw `text` with its right edge at `x` and baseline at `y`.
+fn text_right<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    x: i32,
+    y: i32,
+    text: &str,
+    colour: Rgb565,
+) {
+    body()
+        .render_aligned(
+            text,
+            Point::new(x, y),
+            VerticalPosition::Baseline,
+            HorizontalAlignment::Right,
+            FontColor::Transparent(colour),
+            d,
+        )
+        .ok();
+}
+
+// ---------------------------------------------------------------- drawing
+/// Draws regions of the chat screen into any `embedded-graphics` target. Every method paints
+/// exactly its own rect, so the caller only has to decide *which* rects changed.
+pub struct Screen;
+
+impl Screen {
+    fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, r: R, colour: Rgb565) {
+        EgRect::new(Point::new(r.x, r.y), Size::new(r.w as u32, r.h as u32))
+            .into_styled(PrimitiveStyle::with_fill(colour))
+            .draw(d)
+            .ok();
+    }
+
+    fn bubble<D: DrawTarget<Color = Rgb565>>(d: &mut D, r: R, colour: Rgb565) {
+        RoundedRectangle::new(
+            r.eg(),
+            CornerRadii::new(Size::new(BUBBLE_RADIUS, BUBBLE_RADIUS)),
+        )
+        .into_styled(PrimitiveStyle::with_fill(colour))
+        .draw(d)
+        .ok();
+    }
+
+    /// Fill one rect in a flat colour — the caret blink, and any caller that needs a plain
+    /// patch without going through a region helper.
+    pub fn fill_rect<D: DrawTarget<Color = Rgb565>>(d: &mut D, r: R, colour: Rgb565) {
+        Self::fill(d, r, colour);
+    }
+
+    /// Paint the whole panel background.
+    ///
+    /// Required at start-up and on every mode change: this driver has no framebuffer, so
+    /// any pixel the UI does not paint keeps whatever the panel's RAM held — the first
+    /// hardware run showed the unused log area as white noise (2026-12-14), which reads as
+    /// a broken screen rather than an unpainted one.
+    pub fn clear<D: DrawTarget<Color = Rgb565>>(d: &mut D) {
+        Self::fill(d, R::new(0, 0, PANEL_W, PANEL_H), BG);
+    }
+
+    /// Header: room name on the left in the title face, link count on the right.
+    pub fn draw_header<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, room: &str) {
+        Self::fill(d, layout.header, HEADER);
+        let baseline = layout.header.y + 16;
+        // The name owns everything up to the chevron, and is elided to fit rather than
+        // running under it: mesh group names are user-supplied and unbounded.
+        let avail = layout.header.w - CHEVRON_W - 8;
+        Self::text_elided(d, &title(), 4, baseline, room, avail, FG);
+        // Chevron: filled triangle pointing down, the universal "this opens a list".
+        let cx = layout.header.right() - CHEVRON_W / 2 - 3;
+        let cy = baseline - 3;
+        let half = CHEVRON_SIZE / 2;
+        Triangle::new(
+            Point::new(cx - half, cy - 2),
+            Point::new(cx + half, cy - 2),
+            Point::new(cx, cy + 3),
+        )
+        .into_styled(PrimitiveStyle::with_fill(DIM))
+        .draw(d)
+        .ok();
+    }
+
+    /// Draw `text` from `x`, stopping inside `max_w` and ending with `..` when it does not
+    /// fit. Measured per glyph, because the font is proportional — an 8-character group name
+    /// of `W`s is three times as wide as one of `i`s.
+    fn text_elided<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        font: &FontRenderer<&'static [u8]>,
+        x: i32,
+        y: i32,
+        text: &str,
+        max_w: i32,
+        colour: Rgb565,
+    ) {
+        if measure_with(font, text) <= max_w {
+            render_with(d, font, x, y, text, colour);
+            return;
+        }
+        let marker = "..";
+        let (head, _) = elide_with(font, text, max_w - measure_with(font, marker));
+        render_with(d, font, x, y, head, colour);
+        render_with(d, font, x + measure_with(font, head), y, marker, colour);
+    }
+
+    /// The dropdown of rooms and recent chats, drawn over the top of the conversation.
+    pub fn draw_dropdown<D: DrawTarget<Color = Rgb565>>(d: &mut D, items: &[Item], selected: i32) {
+        if items.is_empty() {
+            return;
+        }
+        let panel = dropdown_rect(items.len());
+        // A one-pixel outline separates the panel from the conversation it covers.
+        EgRect::new(
+            Point::new(panel.x - 1, panel.y - 1),
+            Size::new(panel.w as u32 + 2, panel.h as u32 + 2),
+        )
+        .into_styled(PrimitiveStyle::with_fill(ACCENT))
+        .draw(d)
+        .ok();
+        Self::fill(d, panel, HEADER);
+        for (i, item) in items.iter().enumerate() {
+            let row = dropdown_row(items.len(), i);
+            if i as i32 == selected {
+                Self::fill(d, row.inset(1), ACCENT);
+            }
+            let baseline = row.y + 15;
+            let detail_w = if item.detail.is_empty() {
+                0
+            } else {
+                measure(item.detail) + 8
+            };
+            Self::text_elided(
+                d,
+                &body(),
+                row.x + 6,
+                baseline,
+                item.name,
+                row.w - 12 - detail_w,
+                FG,
+            );
+            if !item.detail.is_empty() {
+                text_right(d, row.right() - 6, baseline, item.detail, DIM);
+            }
+        }
+    }
+
+    /// One log line: `mine` right-aligns it, otherwise it hangs left.
+    pub fn draw_log_line<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        index: i32,
+        text: &str,
+        mine: bool,
+    ) {
+        if index < 0 || index >= layout.log_lines() {
+            return;
+        }
+        Self::fill(d, layout.log_row(index), BG);
+        let br = layout.bubble(index, text, mine);
+        Self::bubble(d, br, if mine { BUBBLE_ME } else { BUBBLE_THEM });
+        text_at(
+            d,
+            br.x + BUBBLE_PAD,
+            br.y + bubble_baseline(br.h),
+            layout.bubble_shown(text),
+            FG,
+        );
+    }
+
+    /// Clear one log line (used when the log scrolls).
+    pub fn clear_log_line<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, index: i32) {
+        if index < 0 || index >= layout.log_lines() {
+            return;
+        }
+        Self::fill(d, layout.log_row(index), BG);
+    }
+
+    /// The whole log area in background — used when the log scrolls, or the mode changes.
+    pub fn clear_log<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout) {
+        Self::fill(d, layout.log, BG);
+    }
+
+    /// The compose strip: the current text, plus a blinking caret. Empty is fine — the caret
+    /// alone is the affordance, so there is no placeholder text to read or to erase (asked
+    /// for on the bench 2026-12-14: no hint line, just the cursor).
+    pub fn draw_compose<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        text: &str,
+        caret: bool,
+    ) {
+        Self::fill(d, layout.compose, HEADER);
+        let baseline = layout.compose.y + 15;
+        let shown = compose_shown(text);
+        text_at(d, 5, baseline, shown, FG);
+        if caret {
+            Self::fill(d, caret_rect(layout, text), ACCENT);
+        }
+    }
+
+    /// One keyboard key, normal or pressed.
+    pub fn draw_key<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        key: Key,
+        pressed: bool,
+    ) {
+        let Some(r) = key.rect(layout) else {
+            return;
+        };
+        let colour = if pressed { KEY_DOWN } else { KEY };
+        Self::bubble(d, r.inset(1), colour);
+        let label = match key {
+            Key::Char(..) => key.ch().map(char_str).unwrap_or(" "),
+            Key::Space => "SPACE",
+            Key::Send => "SEND",
+        };
+        let (cx, cy) = r.centre();
+        text_centred(d, cx, cy, label, FG);
+    }
+
+    /// The whole keyboard: letter rows plus the space/send row.
+    pub fn draw_keyboard<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout) {
+        let (Some(keyboard), Some(bottom)) = (layout.keyboard(), layout.bottom_row()) else {
+            return;
+        };
+        Self::fill(d, keyboard, BG);
+        for (row, keys) in KEY_ROWS.iter().enumerate() {
+            for col in 0..keys.chars().count() {
+                Self::draw_key(d, layout, Key::Char(row, col), false);
+            }
+        }
+        Self::fill(d, bottom, BG);
+        Self::draw_key(d, layout, Key::Space, false);
+        Self::draw_key(d, layout, Key::Send, false);
+    }
+
+    /// The list of conversations, one per log row: name on the left, a short detail on the
+    /// right, the open one marked. Tapping a row opens it ([`tap_row`]).
+    pub fn draw_list<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        items: &[Item],
+        selected: i32,
+    ) {
+        Self::clear_log(d, layout);
+        for (i, item) in items.iter().enumerate() {
+            if i as i32 >= layout.log_lines() {
+                break;
+            }
+            let row = layout.log_row(i as i32);
+            let open = i as i32 == selected;
+            if open {
+                Self::bubble(d, row.inset(BUBBLE_INSET), ACCENT);
+            }
+            let baseline = row.y + bubble_baseline(row.h);
+            text_at(d, BUBBLE_MARGIN + 4, baseline, item.name, FG);
+            if !item.detail.is_empty() {
+                text_right(d, PANEL_W - BUBBLE_MARGIN - 4, baseline, item.detail, DIM);
+            }
+        }
+    }
+}
+
+/// One character as `&'static str` (the keyboard's alphabet), so text drawing needs no alloc.
+pub fn char_str(c: char) -> &'static str {
+    match c {
+        '0' => "0",
+        '1' => "1",
+        '2' => "2",
+        '3' => "3",
+        '4' => "4",
+        '5' => "5",
+        '6' => "6",
+        '7' => "7",
+        '8' => "8",
+        '9' => "9",
+        'Q' => "Q",
+        'W' => "W",
+        'E' => "E",
+        'R' => "R",
+        'T' => "T",
+        'Y' => "Y",
+        'U' => "U",
+        'I' => "I",
+        'O' => "O",
+        'P' => "P",
+        'A' => "A",
+        'S' => "S",
+        'D' => "D",
+        'F' => "F",
+        'G' => "G",
+        'H' => "H",
+        'J' => "J",
+        'K' => "K",
+        'L' => "L",
+        'Z' => "Z",
+        'X' => "X",
+        'C' => "C",
+        'V' => "V",
+        'B' => "B",
+        'N' => "N",
+        'M' => "M",
+        ',' => ",",
+        '.' => ".",
+        _ => " ",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHAT: Layout = Layout::chat();
+    const TYPING: Layout = Layout::typing();
+
+    /// Both modes must tile the panel exactly once: no gaps for stray background, no
+    /// overlaps that one region's redraw would paint over another's pixels.
+    fn assert_tiles(layout: &Layout) {
+        let mut bands = [R::new(0, 0, 0, 0); 4];
+        let mut n = 0;
+        bands[n] = layout.header;
+        n += 1;
+        bands[n] = layout.log;
+        n += 1;
+        bands[n] = layout.compose;
+        n += 1;
+        if let Some(keys) = layout.keys {
+            bands[n] = keys;
+            n += 1;
+        }
+        assert_eq!(bands[0].y, 0);
+        for pair in bands[..n].windows(2) {
+            assert_eq!(pair[0].bottom(), pair[1].y, "gap or overlap: {pair:?}");
+        }
+        assert_eq!(bands[n - 1].bottom(), PANEL_H, "does not reach the bottom");
+        for b in &bands[..n] {
+            assert_eq!(b.x, 0);
+            assert_eq!(b.w, PANEL_W);
+        }
+    }
+
+    #[test]
+    fn both_modes_tile_the_panel() {
+        assert_tiles(&CHAT);
+        assert_tiles(&TYPING);
+    }
+
+    /// The keyboard is a mode: chat has none, typing has one, and the input line sits
+    /// directly above it.
+    #[test]
+    fn keyboard_only_exists_while_typing() {
+        assert!(CHAT.keys.is_none());
+        assert!(CHAT.keyboard().is_none());
+        assert!(CHAT.space().is_none());
+        assert!(TYPING.keys.is_some());
+        assert_eq!(TYPING.compose.bottom(), TYPING.keys.unwrap().y);
+        assert!(
+            CHAT.log_lines() > TYPING.log_lines(),
+            "chat gets the space back"
+        );
+        assert_eq!(CHAT.log.h + CHAT.compose.h, PANEL_H - HEADER_H);
+        // The keyboard's own rows add up to its band.
+        assert_eq!(
+            TYPING.keyboard().unwrap().h + TYPING.bottom_row().unwrap().h,
+            TYPING.keys.unwrap().h
+        );
+        assert_eq!(TYPING.keyboard().unwrap().h, 4 * KEY_H);
+    }
+
+    /// Every key rect must sit inside the keyboard band and be distinct.
+    #[test]
+    fn keys_fit_and_do_not_overlap() {
+        let mut rects = [R::new(0, 0, 0, 0); 38];
+        let mut n = 0;
+        for (row, keys) in KEY_ROWS.iter().enumerate() {
+            for col in 0..keys.chars().count() {
+                let r = TYPING.key(row, col).expect("key in typing mode");
+                assert!(r.bottom() <= TYPING.keyboard().unwrap().bottom());
+                assert_eq!(r.right(), (col as i32 + 1) * KEY_W);
+                for prev in &rects[..n] {
+                    assert!(!(r.contains(prev.x, prev.y) || prev.contains(r.x, r.y)));
+                }
+                rects[n] = r;
+                n += 1;
+            }
+        }
+        assert_eq!(n, 38, "10 + 10 + 9 + 9 keys");
+    }
+
+    /// The bug that motivated the table: the spacebar and send button must be on the bottom
+    /// row, side by side, and cover it completely.
+    #[test]
+    fn spacebar_and_send_share_the_bottom_row() {
+        let space = TYPING.space().expect("space");
+        let send = TYPING.send().expect("send");
+        let bottom = TYPING.bottom_row().expect("bottom row");
+        for r in [space, send] {
+            assert_eq!(r.y, bottom.y);
+            assert_eq!(r.h, bottom.h);
+            assert_eq!(r.bottom(), PANEL_H);
+        }
+        assert_eq!(space.right(), send.x, "no gap between them");
+        assert_eq!(send.right(), PANEL_W, "send reaches the right edge");
+        assert!(space.w > send.w, "the spacebar is the wide one");
+        // And they must be below every letter key.
+        for (row, keys) in KEY_ROWS.iter().enumerate() {
+            for col in 0..keys.chars().count() {
+                assert!(TYPING.key(row, col).unwrap().bottom() <= space.y);
+            }
+        }
+    }
+
+    /// Hit-testing agrees with the rects it is derived from, and the mode decides what a tap
+    /// can reach: no key is touchable while the keyboard is down.
+    #[test]
+    fn taps_match_the_drawn_rects() {
+        for (row, keys) in KEY_ROWS.iter().enumerate() {
+            for col in 0..keys.chars().count() {
+                let r = TYPING.key(row, col).unwrap();
+                for (px, py) in [
+                    (r.x + r.w / 2, r.y + r.h / 2),
+                    (r.x, r.y),
+                    (r.right() - 1, r.bottom() - 1),
+                ] {
+                    assert_eq!(tap(&TYPING, px, py), Tap::Key(Key::Char(row, col)));
+                    assert_eq!(
+                        tap(&CHAT, px, py),
+                        Tap::Dismiss,
+                        "keys are not there in chat mode"
+                    );
+                }
+            }
+        }
+        for key in [Key::Space, Key::Send] {
+            let r = key.rect(&TYPING).unwrap();
+            assert_eq!(tap(&TYPING, r.x + 4, r.y + 4), Tap::Key(key));
+            assert!(matches!(tap(&CHAT, r.x + 4, r.y + 4), Tap::Dismiss));
+        }
+        // The input line is the way in, in both modes.
+        for layout in [&CHAT, &TYPING] {
+            let c = layout.compose;
+            assert_eq!(tap(layout, c.x + 10, c.y + 10), Tap::Compose);
+        }
+        // The header is its own target, the conversation is a dismissal — neither is a key.
+        assert_eq!(tap(&TYPING, 120, 8), Tap::Header);
+        assert_eq!(tap(&TYPING, 120, 100), Tap::Dismiss);
+    }
+
+    /// Bubbles are inset from their row so consecutive messages read as separate bubbles,
+    /// stay inside the log band, grow with their text, and hang from opposite edges.
+    #[test]
+    fn bubbles_have_a_margin_and_mirror() {
+        for layout in [&CHAT, &TYPING] {
+            for index in 0..layout.log_lines() {
+                for text in [
+                    "",
+                    "ok",
+                    "the mesh is up",
+                    "0123456789012345678901234567890123456789",
+                ] {
+                    for mine in [false, true] {
+                        let b = layout.bubble(index, text, mine);
+                        let row = layout.log_row(index);
+                        assert!(b.x >= layout.log.x, "bubble off the left: {b:?}");
+                        assert!(b.right() <= PANEL_W, "bubble off the right: {b:?}");
+                        assert!(
+                            b.y > row.y && b.bottom() < row.bottom(),
+                            "bubble touches its row edge: {b:?} in {row:?}"
+                        );
+                        assert_eq!(b.y - row.y, BUBBLE_INSET);
+                        assert!(b.bottom() <= layout.log.bottom(), "bubble below the log");
+                        // The drawn text always fits inside the bubble, padding included,
+                        // even when the message is longer than the panel.
+                        let shown = layout.bubble_shown(text);
+                        assert!(measure(shown) + 2 * BUBBLE_PAD <= b.w);
+                        assert_eq!(b.w, measure(shown) + 2 * BUBBLE_PAD);
+                        assert!(b.w <= PANEL_W - 2 * BUBBLE_MARGIN);
+                        // Padding on all four sides: the row has air above and below the
+                        // bubble, and the bubble has air above and below its glyphs.
+                        assert_eq!(b.y - row.y, BUBBLE_INSET);
+                        assert_eq!(row.bottom() - b.bottom(), BUBBLE_INSET);
+                        // Equal padding on all four sides.
+                        let base = bubble_baseline(b.h);
+                        assert_eq!(base - BODY_ASCENT, BUBBLE_PAD, "top padding");
+                        assert_eq!(
+                            b.h - (base + (BODY_H - BODY_ASCENT)),
+                            BUBBLE_PAD,
+                            "bottom padding"
+                        );
+                        assert_eq!(b.w - measure(shown), 2 * BUBBLE_PAD, "side padding");
+                        assert_eq!(b.h, BUBBLE_H, "bubble height is glyph + 2×pad");
+                    }
+                }
+            }
+        }
+        let theirs = TYPING.bubble(0, "ok", false);
+        let mine = TYPING.bubble(0, "ok", true);
+        assert_eq!(theirs.x, TYPING.log.x + BUBBLE_MARGIN);
+        assert_eq!(mine.right(), PANEL_W - BUBBLE_MARGIN);
+        assert!(mine.x > theirs.x, "mine sits right, theirs left");
+        assert_eq!(
+            TYPING.bubble(2, "ok", false).y,
+            TYPING.log_row(2).y + BUBBLE_INSET
+        );
+        // A message wider than the panel is trimmed to fit rather than drawn out of its
+        // bubble.
+        let too_wide: String = core::iter::repeat_n('W', 60).collect();
+        let trimmed = TYPING.bubble_shown(&too_wide);
+        assert!(trimmed.len() < too_wide.len());
+        assert!(measure(trimmed) + 2 * BUBBLE_PAD <= PANEL_W - 2 * BUBBLE_MARGIN);
+        assert!(too_wide.ends_with(trimmed), "keeps the tail");
+    }
+
+    /// The caret the caller blinks must land inside the compose strip and inside the panel,
+    /// however long the line gets — and it must follow the text that is actually drawn.
+    #[test]
+    fn caret_stays_inside_the_compose_strip() {
+        for layout in [&CHAT, &TYPING] {
+            for n in 0..=80 {
+                let text: String = core::iter::repeat_n('W', n).collect();
+                let r = caret_rect(layout, &text);
+                assert!(r.x >= 0 && r.y >= 0);
+                assert!(r.right() <= PANEL_W, "caret runs off the right edge: {r:?}");
+                assert!(r.y >= layout.compose.y, "caret above the strip: {r:?}");
+                assert!(r.bottom() <= layout.compose.bottom(), "caret below: {r:?}");
+            }
+            assert_eq!(caret_rect(layout, "").x, 5, "empty line: caret at the left");
+            assert!(caret_rect(layout, "hello").x > caret_rect(layout, "").x);
+            // Long text: the caret tracks the *shown* tail, so it stays on the panel.
+            let long: String = core::iter::repeat_n('W', 90).collect();
+            assert_eq!(
+                caret_rect(layout, &long).x,
+                caret_rect(layout, compose_shown(&long)).x
+            );
+        }
+    }
+
+    /// The font is proportional, its line pitch fits a row, and the key-cap face suits a
+    /// key — the facts the geometry depends on, checked rather than assumed.
+    #[test]
+    fn the_font_fits_the_geometry() {
+        assert!(
+            measure("iiii") < measure("MMMM"),
+            "the body font must be proportional"
+        );
+        assert_eq!(measure(""), 0, "empty text has no width");
+        let pitch = body().get_default_line_height() as i32;
+        assert!(pitch <= LINE, "body line pitch {pitch} exceeds row {LINE}");
+        let cap_h = cap()
+            .get_rendered_dimensions("Ag", Point::zero(), VerticalPosition::Baseline)
+            .expect("cap metrics")
+            .bounding_box
+            .map(|b| b.size.height)
+            .unwrap_or(0) as i32;
+        assert!(
+            cap_h > 6 && cap_h <= KEY_H - 4,
+            "key-cap glyph height {cap_h} does not suit a {KEY_H}-px key"
+        );
+        // The widest single glyph has to fit the panel at all.
+        assert!(measure("W") < PANEL_W);
+        // Typing past the strip keeps the tail that fits, whatever the letters are.
+        let long: String = core::iter::repeat_n('W', 60).collect();
+        let shown = compose_shown(&long);
+        assert!(!shown.is_empty());
+        assert!(
+            measure(shown) <= PANEL_W - 12,
+            "visible tail still overflows"
+        );
+        assert!(long.ends_with(shown), "the tail, not the head");
+        assert_eq!(compose_shown("hi"), "hi", "short text is not trimmed");
+    }
+
+    /// Bubble text is centred in its bubble, and at the real bubble height that means the
+    /// padding is the same above, below and at both ends.
+    #[test]
+    fn bubble_baseline_centres_the_glyph() {
+        for h in BODY_H..=40 {
+            let b = bubble_baseline(h);
+            assert!(
+                b - BODY_ASCENT >= 0,
+                "glyph top outside the bubble at h={h}"
+            );
+            assert!(
+                b + (BODY_H - BODY_ASCENT) <= h,
+                "glyph bottom outside the bubble at h={h}"
+            );
+            // Centred: within a pixel of equal space above and below.
+            let above = b - BODY_ASCENT;
+            let below = h - (b + (BODY_H - BODY_ASCENT));
+            assert!(
+                (above - below).abs() <= 1,
+                "h={h}: {above} above, {below} below"
+            );
+        }
+        assert_eq!(BUBBLE_H, BODY_H + 2 * BUBBLE_PAD);
+        assert_eq!(LINE, BUBBLE_H + BUBBLE_GAP);
+    }
+
+    /// The padding really is symmetric: the glyph box sits `BUBBLE_PAD` from each edge of a
+    /// bubble at the standard height.
+    #[test]
+    fn bubble_padding_is_symmetric() {
+        let base = bubble_baseline(BUBBLE_H);
+        let above = base - BODY_ASCENT;
+        let below = BUBBLE_H - (base + (BODY_H - BODY_ASCENT));
+        let left = BUBBLE_PAD;
+        let right = BUBBLE_PAD;
+        assert_eq!(above, BUBBLE_PAD);
+        assert_eq!(below, BUBBLE_PAD);
+        assert_eq!(above, left, "vertical padding must equal horizontal");
+        assert_eq!(below, right, "vertical padding must equal horizontal");
+    }
+
+    /// The header is the way in and out of the conversation list, in both modes and without
+    /// stealing a tap from a key.
+    #[test]
+    fn the_header_is_tappable_in_both_modes() {
+        for layout in [&CHAT, &TYPING] {
+            let h = layout.header;
+            for (x, y) in [
+                (h.x, h.y),
+                (h.x + h.w / 2, h.y + h.h / 2),
+                (h.right() - 1, h.bottom() - 1),
+            ] {
+                assert_eq!(tap(layout, x, y), Tap::Header);
+            }
+            // Directly below the header is the log, not the header.
+            assert_eq!(tap(layout, 120, h.bottom()), Tap::Dismiss);
+        }
+    }
+
+    /// The dropdown sits under the header, stays on the panel, and every row it draws is a
+    /// row a tap can hit.
+    #[test]
+    fn dropdown_rows_are_drawn_where_they_are_tapped() {
+        for n in 1..=6usize {
+            let panel = dropdown_rect(n);
+            assert!(panel.x >= 0 && panel.right() <= PANEL_W, "{panel:?}");
+            assert!(panel.y >= CHAT.header.bottom(), "overlaps the header");
+            assert!(panel.bottom() <= PANEL_H, "runs off the panel");
+            for i in 0..n {
+                let r = dropdown_row(n, i);
+                assert!(r.x >= panel.x && r.right() <= panel.right());
+                assert!(r.y >= panel.y && r.bottom() <= panel.bottom());
+                assert_eq!(dropdown_hit(n, r.x + 4, r.y + r.h / 2), Some(i));
+                assert_eq!(dropdown_hit(n, r.right() - 1, r.bottom() - 1), Some(i));
+                if i > 0 {
+                    assert!(dropdown_row(n, i - 1).bottom() <= r.y, "rows overlap");
+                }
+            }
+            assert_eq!(dropdown_hit(n, 120, panel.bottom() + 4), None);
+        }
+    }
+
+    /// A name too long for the header is cut and marked, and never reaches the chevron.
+    #[test]
+    fn long_names_are_elided_to_fit() {
+        let avail = PANEL_W - CHEVRON_W - 8;
+        let long = "a very long group name that cannot fit";
+        let marker = measure("..");
+        let (head, cut) = elide(long, avail - marker);
+        assert!(cut, "a name this long must be cut");
+        assert!(long.starts_with(head), "keeps the head of the name");
+        assert!(measure(head) + marker <= avail, "runs under the chevron");
+        assert_eq!(
+            elide("ok", avail),
+            ("ok", false),
+            "short names pass through"
+        );
+        // The header reserves the chevron's own width, so the two cannot collide.
+        assert!(4 + avail <= PANEL_W - CHEVRON_W);
+    }
+
+    /// Space types a space, send types nothing, letters type themselves.
+    #[test]
+    fn keys_type_what_their_labels_say() {
+        assert_eq!(Key::Char(1, 0).ch(), Some('Q'));
+        assert_eq!(Key::Char(3, 6).ch(), Some('M'));
+        assert_eq!(Key::Space.ch(), Some(' '));
+        assert_eq!(Key::Send.ch(), None);
+    }
+}

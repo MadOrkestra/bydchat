@@ -1,0 +1,18 @@
+[package]
+name = "cyd-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "P7 chat UI: layout, hit-testing and region-based drawing for the CYD panel"
+
+[dependencies]
+embedded-graphics = "0.8.2"
+# Real proportional bitmap fonts. `embedded-graphics` only ships fixed-advance
+# `MonoFont`s, and a chat UI set in a monospace bitmap face looks like a serial console.
+# U8g2's fonts are the same class of thing (bitmaps, no allocator, no rasteriser) but
+# proportional, with real ascenders and descenders; the compatibility layer gives us
+# `embedded_graphics`' text traits back, so `Text`/`TextBox`/`TextRenderer` all still work.
+u8g2-fonts = { version = "0.9.1", default-features = false, features = [
+    "embedded_graphics_textstyle",
+] }
