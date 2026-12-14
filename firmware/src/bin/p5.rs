@@ -64,7 +64,12 @@
 //!   reaches the "no other link" line; `bitchat-node` reports an announce or a public message that
 //!   is for us as `Peer`/`Public` without a relay instruction, so those are not flooded even when a
 //!   link exists.
-//! * **Identity is compiled in.** `NOISE_STATIC` and `SIGNING_SEED` are constants, so every
+//! * **Identity is derived from the board's MAC** (see [`BOARDS`]): the same binary gives each
+//!   bench board its own nickname, peer ID, key pair and touch calibration. It used to be
+//!   compiled in and overridden per build, which on 2026-12-14 flashed both boards with one
+//!   identity — one contact in the app, each board listing the other as itself.
+//!   The historical note below still applies to the seed material:
+//! * **Identity was compiled in.** `NOISE_STATIC` and `SIGNING_SEED` were constants, so every
 //!   flash of this binary is the same peer and the secret is in the image. NVS
 //!   (`docs/STATUS.md` §4 decision 2) is the next step. The generation and the nickname can be
 //!   overridden per build (`BITCHAT_IDENTITY_GEN`, `BITCHAT_NICKNAME`) because two boards on one
@@ -293,8 +298,7 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 /// somebody else. Override at build time for the bench:
 ///
 /// ```text
-/// BITCHAT_IDENTITY_GEN=3 BITCHAT_NICKNAME=c1 cargo +esp build --release --bin p5
-/// BITCHAT_IDENTITY_GEN=4 BITCHAT_NICKNAME=c2 cargo +esp build --release --bin p5
+/// cargo +esp build --release --bin p5   # one binary, per-board identity from the MAC
 /// ```
 ///
 /// The defaults are the desk board's identity, so a plain build is unchanged.
@@ -304,59 +308,125 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 /// 0…29 (last byte `0x62`…`0x7F`) are distinct while generation 30 (`0x80`) clamps to a scalar
 /// another generation already uses — a silent key collision, verified by an independent
 /// computation of the peer IDs (2026-12-13).
-const IDENTITY_GEN: u8 = match parse_env_u8(option_env!("BITCHAT_IDENTITY_GEN")) {
-    Some(generation) => generation,
-    None => 2,
-};
+/// One bench board: what it calls itself, the identity generation that keeps its keys and peer
+/// ID apart from its neighbour, and its touch calibration.
+struct Board {
+    /// Last byte of the station MAC — the only fact a wrong flash cannot change.
+    mac_last: u8,
+    nickname: &'static str,
+    generation: u8,
+    /// Raw XPT2046 ranges, measured by `p2` (`docs/bringup-log.md` §2).
+    cal: [u16; 4],
+}
 
 /// Parse a build-time override (`BITCHAT_IDENTITY_GEN=3`), or `None` when it is absent or is
-/// not a plain number — an unparseable value falls back to the default rather than silently
-/// becoming generation 0, which would collide with an identity nothing else uses.
-const fn parse_env_u8(value: Option<&str>) -> Option<u8> {
-    let bytes = match value {
-        Some(text) => text.as_bytes(),
-        None => return None,
-    };
+/// not a plain number — an unparseable value falls back to the table rather than silently
+/// becoming generation 0, which nothing else uses.
+fn parse_env_u8(value: Option<&str>) -> Option<u8> {
+    let bytes = value?.as_bytes();
     if bytes.is_empty() {
         return None;
     }
     let mut number: u16 = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        if byte < b'0' || byte > b'9' {
+    for byte in bytes {
+        if !byte.is_ascii_digit() {
             return None;
         }
-        number = number * 10 + (byte - b'0') as u16;
+        number = number * 10 + u16::from(*byte - b'0');
         if number > u8::MAX as u16 {
             return None;
         }
-        at += 1;
     }
     Some(number as u8)
 }
 
+/// The boards on this desk, by MAC. Identity used to come from `BITCHAT_IDENTITY_GEN` /
+/// `BITCHAT_NICKNAME` at build time, and on 2026-12-14 both boards were flashed with the
+/// defaults: one peer ID, one key pair, one nickname (`cyd2`), so the app showed a single
+/// contact and each board listed the other as itself. Deriving from the MAC makes that
+/// mistake unrepresentable — one binary, distinct identities, no flags to forget.
+const BOARDS: [Board; 3] = [
+    // green, /dev/ttyUSB0
+    Board {
+        mac_last: 0x28,
+        nickname: "c1",
+        generation: 3,
+        cal: [608, 3494, 484, 3624],
+    },
+    // black, /dev/ttyUSB1
+    Board {
+        mac_last: 0x9C,
+        nickname: "c2",
+        generation: 4,
+        cal: [481, 3416, 469, 3513],
+    },
+    // yellow, the desk board: keeps the identity it has always had
+    Board {
+        mac_last: 0xFC,
+        nickname: "cyd",
+        generation: 2,
+        cal: [549, 3519, 495, 3390],
+    },
+];
+
+/// This board's MAC, from eFuse. The same value `espflash board-info` prints.
+fn mac() -> [u8; 6] {
+    let mut out = [0u8; 6];
+    out.copy_from_slice(esp_hal::efuse::base_mac_address().as_bytes());
+    out
+}
+
+/// The table row for this board, or `None` for a board we have never seen.
+fn board_entry() -> Option<&'static Board> {
+    let last = mac()[5];
+    BOARDS.iter().find(|b| b.mac_last == last)
+}
+
+/// What this board calls itself. `BITCHAT_NICKNAME` still wins, for a board that is not in
+/// the table; an unknown board names itself after its MAC's last byte rather than borrowing a
+/// name that is already taken.
+fn nickname() -> &'static str {
+    if let Some(name) = option_env!("BITCHAT_NICKNAME") {
+        return name;
+    }
+    match board_entry() {
+        Some(board) => board.nickname,
+        None => match mac()[5] {
+            0x10 => "c10",
+            0x11 => "c11",
+            0x12 => "c12",
+            0x13 => "c13",
+            _ => "cyd",
+        },
+    }
+}
+
+/// The identity generation: distinct per board, so two boards never share a peer ID or a key
+/// pair. `BITCHAT_IDENTITY_GEN` still wins for a board that is not in the table.
+fn identity_generation() -> u8 {
+    if let Some(generation) = parse_env_u8(option_env!("BITCHAT_IDENTITY_GEN")) {
+        return generation;
+    }
+    match board_entry() {
+        Some(board) => board.generation,
+        // Not in the table: spread the MAC over the usable range (0…29 — see the clamping note
+        // on [`generation_seed`]).
+        None => mac()[5] % 29,
+    }
+}
+
 /// The seed for one generation: the same constant with the generation folded in.
-const fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
+///
+/// **Keep the generation under 30.** The increment lands in the seed's last byte, and X25519
+/// clamping clears exactly that byte's top bit (`k[31] &= 127; k[31] |= 64`), so generations
+/// 0…29 (last byte `0x62`…`0x7F`) are distinct while generation 30 (`0x80`) clamps to a scalar
+/// another generation already uses — a silent key collision, verified by an independent
+/// computation of the peer IDs (2026-12-13).
+fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
     let mut seed = seed;
     seed[31] = seed[31].wrapping_add(generation);
     seed
 }
-
-const NOISE_STATIC: [u8; 32] = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", IDENTITY_GEN);
-
-/// Ed25519 signing seed (the announce's signature key). Same warning as [`NOISE_STATIC`].
-const SIGNING_SEED: [u8; 32] = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", IDENTITY_GEN);
-
-/// The nickname peers see in our announce (24 bytes maximum in `Identity`, truncated on a
-/// character boundary if longer). Short on purpose: it travels in every announce and a phone
-/// shows it in a list. Override with `BITCHAT_NICKNAME=c1` so two boards are told apart by eye
-/// in the same peer list — the generation above separates them cryptographically, this is what
-/// makes the separation readable.
-const NICKNAME: &str = match option_env!("BITCHAT_NICKNAME") {
-    Some(nickname) => nickname,
-    None => "cyd2",
-};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -572,9 +642,13 @@ const UI_ENABLED: bool = match option_env!("BITCHAT_UI") {
 /// Raw touch ranges for this board, `BITCHAT_CAL="x_min,x_max,y_min,y_max"`, as printed by
 /// `p2`'s calibration pass. Falls back to the yellow board's measured values.
 fn panel_calibration() -> [u16; 4] {
+    let fallback = match board_entry() {
+        Some(board) => board.cal,
+        None => [549, 3519, 495, 3390],
+    };
     let text = match option_env!("BITCHAT_CAL") {
         Some(v) => v,
-        None => return [549, 3519, 495, 3390],
+        None => return fallback,
     };
     let mut out = [0u16; 4];
     let mut n = 0;
@@ -601,7 +675,7 @@ fn panel_calibration() -> [u16; 4] {
         out[n] = acc.min(u16::MAX as u32) as u16;
         n += 1;
     }
-    if n == 4 { out } else { [549, 3519, 495, 3390] }
+    if n == 4 { out } else { fallback }
 }
 
 const PANEL: cyd_board::display::Panel = match option_env!("BITCHAT_PANEL") {
@@ -1057,7 +1131,10 @@ static NODE: NonReentrantMutex<Option<Node>> = NonReentrantMutex::new(None);
 /// Build the node from the development constants. Called once, from `main`, before the role
 /// tasks exist.
 fn node_init() {
-    let identity = Identity::new(NOISE_STATIC, &SIGNING_SEED, NICKNAME);
+    let generation = identity_generation();
+    let noise_static = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", generation);
+    let signing_seed = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
+    let identity = Identity::new(noise_static, &signing_seed, nickname());
     NODE.with(|slot| *slot = Some(Node::new(identity)));
 }
 
@@ -2697,13 +2774,16 @@ async fn main(_spawner: Spawner) {
     );
 
     // 6. What the node became — it was built at the top of `main` (step 0), before any task
-    //    could see a frame, from the development constants at the top of this file.
+    //    could see a frame. Logged with the MAC and the generation it derived, because that is
+    //    the only way to tell from a log whether two boards ended up with one identity.
+    p5!(
+        "board: mac={:02x?} nickname=\"{}\" generation={} (identity derived from the MAC; NVS is the next step)",
+        mac.as_bytes(),
+        nickname(),
+        identity_generation()
+    );
     match node(|n| n.peer_id()) {
-        Some(peer_id) => p5!(
-            "node: peer_id={:02x?} nickname=\"{}\" (identity is a compiled-in development constant; NVS is the next step)",
-            peer_id,
-            NICKNAME
-        ),
+        Some(peer_id) => p5!("node: peer_id={:02x?}", peer_id),
         None => p5!("fatal: the node was not initialised"),
     }
     p5!(

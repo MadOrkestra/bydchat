@@ -1182,6 +1182,38 @@ clippy --release --locked -- -D warnings` and `cargo +esp fmt --check` clean. Im
   c2"` → receipt → `ack:` echo → receipt, ids matching both ways), and c2 at `links=2 … sessions=2
   … disconnects=0` with both peripheral slots up.
 
+## 6zc2. One identity per board, derived from the MAC (2026-12-14)
+
+Both bench boards were flashed with the default build flags and therefore with the **same
+compiled-in identity**: `BITCHAT_IDENTITY_GEN` defaulted to 2 and `BITCHAT_NICKNAME` to `cyd2`,
+so the two boards had one peer ID, one key pair and one nickname. The app showed a single
+contact, and each board listed the other as "cyd2" — indistinguishable from itself.
+
+Per-build flags were the wrong mechanism: whether a board is `c1` or `c2` is a fact about the
+hardware, not about the build. Identity and touch calibration now come from a table keyed by
+the station MAC (`p5`'s `BOARDS`):
+
+| board | MAC | nickname | identity gen | peer ID |
+|---|---|---|---|---|
+| green (`/dev/ttyUSB0`) | `ec:64:c9:90:f9:28` | `c1` | 3 | `ed 13 df d8 ce 30 ca 6c` |
+| black (`/dev/ttyUSB1`) | `c0:cd:d6:85:75:9c` | `c2` | 4 | `cb 52 1c 9d 98 e1 dd 6c` |
+| yellow (desk) | `6c:c8:40:5c:54:fc` | `cyd` | 2 | unchanged |
+
+One binary now flashes both, and prints what it decided at boot:
+
+```
+P5 board: mac=[ec, 64, c9, 90, f9, 28] nickname="c1" generation=3 (identity derived from the MAC; NVS is the next step)
+P5 node: peer_id=[ed, 13, df, d8, ce, 30, ca, 6c]
+```
+
+That line is the check: if two boards print the same `peer_id`, the table is wrong and the log
+says so before the radio comes up. `BITCHAT_NICKNAME` / `BITCHAT_IDENTITY_GEN` / `BITCHAT_CAL`
+still override the table for a board it does not know. The generation must stay below 30 — see
+the X25519 clamping note on `generation_seed`.
+
+A board that is in nobody's table names itself after its MAC's last byte rather than borrowing
+a nickname that is already taken.
+
 ## 6zd. P7 UI rebuilt on `cyd-ui` — the design, locked (2026-12-14)
 
 The hand-drawn P7 screen was rejected on the bench ("I am unhappy with the UI"), and the

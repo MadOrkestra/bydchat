@@ -167,8 +167,9 @@ Two levels of signal, in the order the eye needs them:
 Opening a conversation clears its mark; that is what "seen" means here. There is no read state
 on the wire and none is invented locally beyond this.
 
-* Rows: 22 px tall, 2 px panel padding, 4 px side margin, open row highlighted, dimmed detail
-  on the right.
+* The panel is **full width** — edge to edge. A narrower panel reads as a dialog floating over
+  the conversation; full width, its rows are the same width as the messages they cover.
+* Rows: 22 px tall, 2 px panel padding, open row highlighted, dimmed detail on the right.
 * Anchored at the header's bottom edge so closing it is a **row range**, not a frame (§7).
 * While it is open the whole screen belongs to it: a row switches, anything else closes, and
   nothing leaks through to the keys underneath.

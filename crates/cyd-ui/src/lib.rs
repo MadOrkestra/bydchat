@@ -114,7 +114,7 @@ pub const UNREAD_DOT_R: u32 = 4;
 pub const UNREAD_MARK: &str = "*";
 /// Height of one dropdown row: a comfortable tap target, not a text line.
 pub const DROPDOWN_ROW: i32 = 22;
-/// Dropdown inset from the panel edge.
+/// Inset of a dropdown *row* from the panel edge. The panel itself is full width.
 pub const DROPDOWN_MARGIN: i32 = 4;
 /// Padding inside the dropdown panel.
 pub const DROPDOWN_PAD: i32 = 2;
@@ -387,7 +387,9 @@ pub fn tap(layout: &Layout, x: i32, y: i32) -> Tap {
 /// switching rooms is one tap each way instead of a round trip through a list screen.
 pub fn dropdown_rect(items: usize) -> R {
     let h = items as i32 * DROPDOWN_ROW + 2 * DROPDOWN_PAD;
-    R::new(DROPDOWN_MARGIN, HEADER_H, PANEL_W - 2 * DROPDOWN_MARGIN, h)
+    // Full width: a panel narrower than the screen reads as a dialog floating over the
+    // conversation, and the rows are the same width as the messages they cover.
+    R::new(0, HEADER_H, PANEL_W, h)
 }
 
 /// How many dropdown rows fit above the input line in this layout. With the keyboard up the

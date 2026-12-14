@@ -15,6 +15,11 @@ day: the dropdown now repaints only itself (open) or the log rows it covered (cl
 the frame; groups are *discovered* from the cleartext ID in a `0x25` envelope, so a room we hold
 no key for is listed as `no key` rather than hidden (`Node::seen_group_ids`); and bench-only
 behaviour such as the automatic `ack:` reply moved behind `BITCHAT_DEV=1`.
+**Identity is derived from the board's MAC** (`bringup-log.md` §6zc2): one binary now gives
+green `c1`/generation 3 and black `c2`/generation 4, each with its own peer ID, key pair and
+touch calibration; both boards had been flashed with the same compiled-in identity, which is
+why each listed the other as `cyd2` and the app showed one contact. The boot log prints
+`board: mac=… nickname=… generation=…` so the mistake is visible before the radio starts.
 `design-ui.md` also answers "how do I know a message arrived": the header's right-hand slot
 carries an **unread dot** (it held a chevron before; a dot is the only thing the user cannot
 infer), and the dropdown marks the individual conversation with `*`. Opening a conversation
