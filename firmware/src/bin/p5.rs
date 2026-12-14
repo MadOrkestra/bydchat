@@ -3969,8 +3969,22 @@ async fn main(_spawner: Spawner) {
             0xf2, 0x00, 0x15, 0xad,
         ];
         let ok = sha256(b"abc") == expect && sha256_parts(&[b"a", b"b", b"c"]) == expect;
+        // The shape that broke on 2026-12-14 (#65): two parts, 32 + 48 bytes, whose
+        // boundary crosses the engine's 64-byte chunk inside the SECOND part. The old
+        // wrapper discarded `update`'s returned remainder, so every such hash lost its
+        // tail — the Noise transcript hash corrupted on exactly this shape and no
+        // correct peer could complete a handshake with us. "abc" (3 bytes, one part)
+        // cannot catch it; this vector can.
+        let part_a: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let part_b: [u8; 48] = core::array::from_fn(|i| (i + 32) as u8);
+        let expect_multipart: [u8; 32] = [
+            0xc5, 0x67, 0x05, 0xfe, 0xa5, 0xb1, 0x10, 0xb8, 0xdc, 0x63, 0x68, 0x85, 0x33, 0xce,
+            0xd2, 0x11, 0x67, 0xe6, 0x28, 0x01, 0x73, 0x87, 0xc8, 0x85, 0x42, 0x3b, 0x83, 0x5a,
+            0x55, 0xed, 0xd5, 0xef,
+        ];
+        let ok = ok && sha256_parts(&[&part_a, &part_b]) == expect_multipart;
         if ok {
-            p5!("boot: hw sha256 self-test ok (NIST abc vector)");
+            p5!("boot: hw sha256 self-test ok (NIST abc + 32+48 chunk-boundary vectors)");
         } else {
             p5!("boot: hw sha256 self-test FAILED — hashes are wrong, dedup/peer ids unsafe");
         }

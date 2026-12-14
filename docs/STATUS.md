@@ -2,6 +2,27 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 22:00 (**#65 regression fixed and verified on hardware**).
+**The phone↔board handshake is back.** Root cause of the #65 regression: the #35 HW-SHA
+wrapper (`bitchat_proto::sha256::sha256_parts`, commit `e88da7b` 11:24 — after the last
+verified phone handshake) discarded esp-hal `ShaDigest::update`'s returned remainder, so
+every hash whose input crossed the engine's 64-byte chunk inside one `update()` lost its
+tail. In the XX responder's message 2 that is exactly `mix_hash` of the encrypted static
+key (`hash(h(32) || ct(48))`), so the transcript hash broke and our message 2's final tag
+was wrong — a correct peer (the stock app) rejects it and retries message 1 forever.
+**c1↔c2 kept working only because both boards compute the identical wrong transcript**
+(two wrongs cancel); announce signatures kept verifying because Ed25519 uses
+curve25519-dalek's SHA-512, not this wrapper. Proven by replaying all 22 captured
+message-2 transmissions on the host (dev-seed identity ⇒ keys derivable): all 22 match a
+host replay for bytes 0..80 and diverge at exactly byte 80. **Fix:** feed the remainder
+back until the part is consumed; boot self-test now covers the failing shape (32+48-byte
+parts) with a known-answer vector. **Verified on hardware 21:49–22:00:** phone→c1 XX
+`established=yes` + `SESSION UP` with no app-side cache clearing (the #65 stale-key
+hypothesis is disproven — the app re-learns keys from announces), c1→phone DM answered
+with a delivered receipt, c1↔c2 XX re-established post-flash. #65 closed; new issues:
+#66 (the `dev_seed_identity()` gate is dead code — found during this dig, unrelated to
+the regression), #67 (unknown frame type 0x21 from the phone after session setup).
+
 **Last updated:** 2026-12-14 (#20/#31/#36 session, host-verified). **Fuzz-lite landed**
 (`bitchat-proto/tests/fuzz_lite.rs` + the earlier router-level `bitchat-node` suite): every
 truncation, every single-byte flip and 256 seeded random mutations per seed across
