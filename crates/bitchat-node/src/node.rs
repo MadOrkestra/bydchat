@@ -478,11 +478,53 @@ impl Node {
         }
 
         match kind {
-            mesh::TYPE_NOISE_HANDSHAKE => {
-                self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
+            mesh::TYPE_NOISE_HANDSHAKE | mesh::TYPE_NOISE_ENCRYPTED | group::TYPE_GROUP_MESSAGE => {
+                // A directed frame addressed to someone else is relayed, not consumed —
+                // otherwise a multi-hop DM dies at the first relay. Group fanout (0x25)
+                // additionally gets the mesh dedup, so the same group frame arriving on
+                // two links is delivered once. 0x10/0x11 addressed to *us* are deliberately
+                // not deduped here: a retransmitted handshake step or DM must be answered
+                // again (the receipt goes out on every copy), which a dedup drop would stop.
+                let directed_elsewhere = frame::decode(&buf[..received])
+                    .ok()
+                    .filter(|f| f.recipient.is_some())
+                    .is_some_and(|f| {
+                        let r = f.recipient.unwrap_or(&[]);
+                        let n = core::cmp::min(r.len(), PEER_ID_LEN);
+                        r.len() != PEER_ID_LEN || r[..n] != self.peer_id()[..n]
+                    });
+                if directed_elsewhere {
+                    return match self.mesh.relay_outside_mesh(buf, now_ms) {
+                        mesh::Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
+                        mesh::Outcome::Ignored(reason) => Event::Ignored {
+                            kind: Some(kind),
+                            reason,
+                        },
+                        _ => Event::Ignored {
+                            kind: Some(kind),
+                            reason: mesh::Ignored::Malformed,
+                        },
+                    };
+                }
+                // Group fanout is delivered when fresh and dropped as a duplicate when a
+                // second link carries the same frame — without this, one group message
+                // arriving on two links is displayed twice.
+                if kind == group::TYPE_GROUP_MESSAGE
+                    && self.mesh.dedup_only(&buf[..received], now_ms)
+                {
+                    return Event::Ignored {
+                        kind: Some(kind),
+                        reason: mesh::Ignored::Duplicate,
+                    };
+                }
+                match kind {
+                    mesh::TYPE_NOISE_HANDSHAKE => {
+                        self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
+                    }
+                    mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
+                    _ => self.on_group(buf, received, out),
+                }
             }
-            mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
-            group::TYPE_GROUP_MESSAGE => self.on_group(buf, received, out),
             _ => self.on_mesh_frame(buf, received, now_ms, ephemeral, out),
         }
     }

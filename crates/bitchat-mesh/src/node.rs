@@ -254,21 +254,13 @@ impl Node {
                     self.stats.reassembled = self.stats.reassembled.saturating_add(1);
                     Outcome::Reassembled(complete)
                 }
-                Ok(None) => Outcome::Ignored(match bitchat_proto::fragment::parse(frame.payload) {
-                    // Already parsed by the reassembler: this is only for the report.
-                    Ok(f) => {
-                        let mut id = [0u8; 8];
-                        id.copy_from_slice(f.id);
-                        Ignored::FragmentPending {
-                            id,
-                            index: f.index,
-                            total: f.total,
-                            original_type: f.original_type,
-                            chunk: f.chunk.len(),
-                        }
-                    }
-                    Err(_) => Ignored::Malformed,
-                }),
+                Ok(None) => {
+                    // A fragment of a still-incomplete set: the envelope itself travels on
+                    // (multi-hop fragmented traffic would die at the first relay otherwise),
+                    // TTL permitting. The dedup above already stopped a second copy of the
+                    // same envelope, so relaying here cannot loop a fragment back and forth.
+                    self.relay_or_drop(buf, ttl)
+                }
                 Err(e) => Outcome::Ignored(Ignored::FragmentRejected(e)),
             };
         }
@@ -330,9 +322,16 @@ impl Node {
                             }
                         }
                         Err(error) => {
-                            self.stats.bad_announcements =
-                                self.stats.bad_announcements.saturating_add(1);
-                            Outcome::Ignored(Ignored::BadAnnounce(error))
+                            if matches!(error, PeerError::TableFull) {
+                                // A *valid* announce that failed only because the table is
+                                // full still deserves to travel on: flooding is how a
+                                // full-table node's neighbours learn the peer exists.
+                                self.relay_or_drop(buf, ttl)
+                            } else {
+                                self.stats.bad_announcements =
+                                    self.stats.bad_announcements.saturating_add(1);
+                                Outcome::Ignored(Ignored::BadAnnounce(error))
+                            }
                         }
                     }
                 }
@@ -431,6 +430,38 @@ impl Node {
             Some(ttl) => Outcome::Relay { ttl },
             None => Outcome::Ignored(Ignored::TtlExpired),
         }
+    }
+
+    /// Dedup check only, for a frame the caller wants to *deliver* (not relay) when fresh:
+    /// returns true when the frame was already seen (a duplicate), false when it is new
+    /// and has just been inserted into the ring.
+    pub fn dedup_only(&mut self, buf: &[u8], now_ms: u64) -> bool {
+        match frame::decode(buf) {
+            Ok(f) => {
+                let dup = self.seen.check_and_insert(Key::for_frame(&f), now_ms);
+                if dup {
+                    self.stats.duplicates = self.stats.duplicates.saturating_add(1);
+                }
+                dup
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Dedup plus forward for a frame the caller's router handles outside the mesh (a
+    /// directed Noise frame addressed to someone else, or a group `0x25` fanout copy):
+    /// a fresh frame with TTL to spare is relayed, a repeat is a duplicate, and a frame
+    /// at its last hop is expired. The frame's TTL is decremented in place.
+    pub fn relay_outside_mesh(&mut self, buf: &mut [u8], now_ms: u64) -> Outcome {
+        let (key, ttl) = match frame::decode(buf) {
+            Ok(f) => (Key::for_frame(&f), f.ttl),
+            Err(_) => return Outcome::Ignored(Ignored::Malformed),
+        };
+        if self.seen.check_and_insert(key, now_ms) {
+            self.stats.duplicates = self.stats.duplicates.saturating_add(1);
+            return Outcome::Ignored(Ignored::Duplicate);
+        }
+        self.relay_or_drop(buf, ttl)
     }
 
     /// Drop peers that have gone quiet, and returns how many.
@@ -562,6 +593,7 @@ pub fn build_announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer::MAX_PEERS;
     use bitchat_proto::fragment;
     use bitchat_proto::frame::Flags;
     use bitchat_proto::tlv::Announce;
@@ -976,6 +1008,9 @@ mod tests {
             matches!(completion, Outcome::Reassembled(_)),
             "the set completes, got {completion:?}"
         );
+        // The fragment envelopes themselves relayed on the way in (multi-hop fragmentation);
+        // the rebuilt frame must add exactly what a whole frame adds.
+        let envelope_relays = fragmented.stats().relayed;
         assert_eq!(
             &rebuilt[..],
             &whole[..],
@@ -1010,7 +1045,11 @@ mod tests {
         assert_eq!(fragmented.peers.len(), 1);
         assert_eq!(fragmented.stats().announcements, 1);
         assert_eq!(fragmented.stats().verified, 1);
-        assert_eq!(fragmented.stats().relayed, whole_node.stats().relayed);
+        assert_eq!(
+            fragmented.stats().relayed,
+            envelope_relays + whole_node.stats().relayed,
+            "envelopes relayed on the way in, then the rebuilt frame exactly once"
+        );
 
         // Feed the rebuilt frame again, and the frame whole: both are the same message, so the
         // dedup entry the re-entry created catches them. No second delivery, no second relay.
@@ -1046,6 +1085,7 @@ mod tests {
             "the fragment set itself is intact and unsigned, got {completion:?}"
         );
 
+        let envelope_relays = node.stats().relayed;
         let mut rebuilt = rebuilt;
         let mut scratch = [0u8; 128];
         assert_eq!(
@@ -1054,7 +1094,11 @@ mod tests {
         );
         assert_eq!(node.stats().bad_signatures, 1);
         assert_eq!(node.stats().verified, 0);
-        assert_eq!(node.stats().relayed, 0, "a forgery is not forwarded");
+        assert_eq!(
+            node.stats().relayed,
+            envelope_relays,
+            "only the unsigned envelopes travelled; the forged frame itself is not forwarded"
+        );
         assert!(node.peers.is_empty(), "and it does not enter the table");
         assert_eq!(
             rebuilt[2], 7,
@@ -1107,12 +1151,19 @@ mod tests {
         );
 
         // A retry of the same message in a fresh set reassembles again but is a duplicate, so
-        // it is neither delivered nor relayed a second time.
-        let (_, _) = reassemble(&mut node, &buf[..n], [0xC2; 8]);
+        // the message is neither delivered nor relayed a second time — only the retry's own
+        // envelopes (a different fragment id) crossed.
+        let before_retry = node.stats().relayed;
+        let (retry, retry_rebuilt) = reassemble(&mut node, &buf[..n], [0xC2; 8]);
+        assert!(matches!(retry, Outcome::Reassembled(_)));
+        let mut retry_rebuilt = retry_rebuilt;
         assert_eq!(
-            node.stats().relayed,
-            1,
-            "one relay for one message, however often it is fragmented at us"
+            node.on_frame(&mut retry_rebuilt, 3000, &mut scratch),
+            Outcome::Ignored(Ignored::Duplicate)
+        );
+        assert!(
+            node.stats().relayed <= before_retry + fragments,
+            "the retry added at most its envelopes, never a second relay of the message"
         );
     }
 
@@ -1187,13 +1238,14 @@ mod tests {
         let mut node = node();
         let mut out = [0u8; 512];
         // Index 0 and 2 with index 1 missing.
+        // Incomplete sets relay the envelope onward (multi-hop fragmentation), TTL 7 -> 6.
         assert!(matches!(
             feed_fragment(&mut node, &pieces[0][..lens[0]], 1, &mut out),
-            Outcome::Ignored(Ignored::FragmentPending { .. })
+            Outcome::Relay { ttl: 6 }
         ));
         assert!(matches!(
             feed_fragment(&mut node, &pieces[2][..lens[2]], 2, &mut out),
-            Outcome::Ignored(Ignored::FragmentPending { .. })
+            Outcome::Relay { ttl: 6 }
         ));
         // A byte-for-byte repeat of index 0 is stopped by dedup before the reassembler sees
         // it. A repeat that differs only in its timestamp gets past dedup and is caught by the
@@ -1206,7 +1258,7 @@ mod tests {
         assert_eq!(node.stats().duplicates, 1);
         assert!(matches!(
             feed_fragment(&mut node, &pieces[0][..lens[0]], 3, &mut out),
-            Outcome::Ignored(Ignored::FragmentPending { .. })
+            Outcome::Relay { ttl: 6 }
         ));
         assert_eq!(
             node.stats().duplicates,
@@ -1429,5 +1481,103 @@ mod tests {
         ));
         assert_eq!(node.stats().signed, 0);
         assert_eq!(node.stats().verified, 0);
+    }
+
+    #[test]
+    fn an_incomplete_fragment_envelope_is_relayed_until_the_ttl_runs_out() {
+        let mut node = node();
+        let mut out = [0u8; 512];
+        // One fragment of a two-part set, TTL 7: the envelope must travel on (ttl 6).
+        let mut frag = [0u8; 96];
+        let plen = fragment::write(&mut frag, &[7u8; 8], 0, 2, TYPE_MESSAGE, b"part-one")
+            .expect("fragment");
+        let payload = &frag[..plen];
+        let outcome = feed_fragment(&mut node, payload, 1000, &mut out);
+        assert!(
+            matches!(outcome, Outcome::Relay { ttl: 6 }),
+            "a pending fragment relays with the TTL decremented: {outcome:?}"
+        );
+        // The same envelope at TTL 1 is not relayed.
+        let sender = [0x11u8; 8];
+        let wire = Frame {
+            version: 1,
+            kind: TYPE_FRAGMENT,
+            ttl: 1,
+            timestamp: 1001,
+            flags: 0,
+            sender: &sender,
+            recipient: None,
+            route: None,
+            payload,
+            signature: None,
+            consumed: 0,
+        };
+        let mut buf = [0u8; 128];
+        let n = frame::encode(&wire, &mut buf).unwrap();
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1001, &mut out),
+            Outcome::Ignored(Ignored::TtlExpired)
+        ));
+    }
+
+    #[test]
+    fn a_valid_announce_that_fails_only_with_table_full_is_relayed_on() {
+        let mut node = node();
+        let mut out = [0u8; 256];
+        // Fill all MAX_PEERS slots with valid announces. The peer id is SHA-256 of the
+        // *noise* key, so each announce needs its own.
+        let build_with_noise = |i: u8, out: &mut [u8]| {
+            let seed = [i; 32];
+            let keys = KeyPair::from_seed(&seed);
+            let mut noise = [0u8; 32];
+            noise[0] = i;
+            let public = keys.public_key().as_bytes();
+            let mut payload = [0u8; 128];
+            let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+            let a = Announce {
+                nickname: Some(b"peer"),
+                noise_key: Some(&noise),
+                signing_key: Some(&public),
+                direct_neighbors: None,
+                capabilities: Some(896),
+                bridge_geohash: None,
+            };
+            let id = bitchat_proto::peer_id::peer_id(&noise);
+            let plen = a.encode(&mut payload).unwrap();
+            let unsigned = Frame {
+                version: 1,
+                kind: TYPE_ANNOUNCE,
+                ttl: 7,
+                timestamp: 1000 + i as u64,
+                flags: 0,
+                sender: &id,
+                recipient: None,
+                route: None,
+                payload: &payload[..plen],
+                signature: None,
+                consumed: 0,
+            };
+            encode_signed(&keys, &unsigned, &mut preimage, out).expect("signed announce")
+        };
+        for i in 0..MAX_PEERS as u8 {
+            let n = build_with_noise(i, &mut out);
+            let mut buf = [0u8; 256];
+            buf[..n].copy_from_slice(&out[..n]);
+            match node.on_frame(&mut buf[..n], 1000 + i as u64, &mut out) {
+                Outcome::Peer { .. } => {}
+                other => panic!("slot {i} should have tabled: {other:?}"),
+            }
+        }
+        // The next valid announce cannot be tabled — but it is not ours to drop.
+        let n = build_with_noise(0xEE, &mut out);
+        let mut buf = [0u8; 256];
+        buf[..n].copy_from_slice(&out[..n]);
+        assert!(
+            matches!(
+                node.on_frame(&mut buf[..n], 2000, &mut out),
+                Outcome::Relay { ttl: 6 }
+            ),
+            "a TableFull announce is flooded, not dropped"
+        );
     }
 }
