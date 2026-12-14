@@ -4348,6 +4348,10 @@ async fn ui_loop(
     let mut caret_on = true;
     let mut last_blink = Instant::now();
     let mut seen_generation = ui_generation();
+    // Rows of the selected conversation currently painted, so an appended message can repaint
+    // its own row instead of the whole log band (bench, 2026-12-14: clear+redraw of ~84% of the
+    // panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
+    let mut shown_lines = 0usize;
     loop {
         // Anything the other tasks changed for the screen (a delivered message, an unread mark, a
         // group invite naming a room) bumps [`UI_GEN`]. Without this the chat only repainted on a
@@ -4357,14 +4361,32 @@ async fn ui_loop(
         if generation != seen_generation {
             seen_generation = generation;
             if UI_FULL.swap(false, Ordering::SeqCst) {
-                // A message landed in the conversation on screen: redraw the log band only, so
-                // the new bubble appears where it belongs and the header/keyboard stay put. The
+                // A message landed in the conversation on screen. If it simply appended (the log
+                // did not scroll), only the new bottom row changed — draw that row alone. A
+                // scroll, or a conversation switch, still repaints the whole log band. The
                 // compose strip goes with it — a send clears the line, and the cleared line has
                 // to be drawn, not just emptied in memory.
-                ui_draw_log(&mut display, &layout);
+                let lines = conversation();
+                let rows = layout.log_lines() as usize;
+                let shown = lines.len().min(rows);
+                if lines.len() <= rows && shown == shown_lines + 1 {
+                    let (mine, text) = &lines[lines.len() - 1];
+                    cyd_ui::Screen::draw_log_line(
+                        &mut display,
+                        &layout,
+                        (lines.len() - 1) as i32,
+                        text,
+                        *mine,
+                    );
+                    shown_lines = shown;
+                    p5!("ui: one-row append repaint (new message in the open chat)");
+                } else {
+                    ui_draw_log(&mut display, &layout);
+                    shown_lines = shown;
+                    p5!("ui: log-only repaint (new message in the open chat)");
+                }
                 let compose = compose_text();
                 cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
-                p5!("ui: log-only repaint (new message in the open chat)");
             } else {
                 // Only a mark moved (a message in another conversation, a new group): repaint the
                 // header band — and the dropdown, which carries the per-room `*` — not the frame.
@@ -4384,6 +4406,7 @@ async fn ui_loop(
             let t = Instant::now();
             ui_draw(&mut display, &layout, dropdown);
             p5!("ui: repaint {} ms", t.elapsed().as_millis());
+            shown_lines = conversation().len().min(layout.log_lines() as usize);
             dirty = false;
         }
         let pressed = touch.pressed();
