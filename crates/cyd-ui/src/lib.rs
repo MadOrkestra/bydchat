@@ -112,9 +112,9 @@ pub const BUBBLE_RADIUS: u32 = 4;
 pub const HEADER_MARK_W: i32 = 16;
 /// Radius of the unread dot in the header, and of the asterisk's type size.
 pub const UNREAD_DOT_R: u32 = 4;
-/// What marks a conversation with unread messages in the dropdown. An asterisk, not a dot: it
-/// sits in a text row, so it should be a glyph the font already has.
-pub const UNREAD_MARK: &str = "*";
+/// Worst-case width of the unread count shown in a dropdown row: two digits plus air. The
+/// count replaces the old asterisk mark (#29: counts, not dots).
+pub const UNREAD_COUNT_W: i32 = 14;
 /// Height of one dropdown row: a comfortable tap target, not a text line.
 pub const DROPDOWN_ROW: i32 = 22;
 /// Inset of a dropdown *row* from the panel edge. The panel itself is full width.
@@ -307,8 +307,8 @@ pub enum Tap {
 pub struct Item<'a> {
     pub name: &'a str,
     pub detail: &'a str,
-    /// Some message in this conversation arrived while it was not on screen.
-    pub unread: bool,
+    /// How many messages in this conversation arrived while it was not on screen (#29).
+    pub unread: u8,
 }
 
 impl<'a> Item<'a> {
@@ -316,12 +316,12 @@ impl<'a> Item<'a> {
         Self {
             name,
             detail,
-            unread: false,
+            unread: 0,
         }
     }
 
-    /// Mark this row as having messages waiting.
-    pub const fn with_unread(mut self, unread: bool) -> Self {
+    /// Mark this row as having `count` messages waiting.
+    pub const fn with_unread(mut self, unread: u8) -> Self {
         self.unread = unread;
         self
     }
@@ -397,8 +397,10 @@ pub fn tap(layout: &Layout, x: i32, y: i32) -> Tap {
 pub fn dropdown_rect(items: usize) -> R {
     let h = items as i32 * DROPDOWN_ROW + 2 * DROPDOWN_PAD;
     // Full width: a panel narrower than the screen reads as a dialog floating over the
-    // conversation, and the rows are the same width as the messages they cover.
-    R::new(0, HEADER_H, PANEL_W, h)
+    // conversation, and the rows are the same width as the messages they cover. One pixel up
+    // from the header's bottom edge, so the panel's frame line *is* the header's frame line —
+    // a single 1 px separator when the dropdown is open, not two adjacent frame lines.
+    R::new(0, HEADER_H - 1, PANEL_W, h)
 }
 
 /// How many dropdown rows fit above the input line in this layout. With the keyboard up the
@@ -737,18 +739,28 @@ impl Screen {
     }
 
     /// Header: room name on the left in the title face, link count on the right.
+    /// The dropdown's 1 px ACCENT outline, reused on the header, the compose strip and the
+    /// keyboard keys, so all the interactive chrome reads as one family.
+    fn frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, r: R, inner: Rgb565) {
+        Self::fill(d, r, ACCENT);
+        Self::fill(d, r.inset(1), inner);
+    }
+
     pub fn draw_header<D: DrawTarget<Color = Rgb565>>(
         d: &mut D,
         layout: &Layout,
         room: &str,
         unread: bool,
     ) {
-        Self::fill(d, layout.header, HEADER);
-        let baseline = layout.header.y + 16;
+        Self::frame(d, layout.header, HEADER);
+        // Vertically centred in the 22 px band (glyph box 9 px, ascent 7): baseline y+13, not
+        // y+16 — with the 1 px frame the text sat visibly low. Left edge matches the dropdown
+        // entries (row.x + 6 == DROPDOWN_PAD + 6 == 8).
+        let baseline = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
         // The name owns everything up to the marker, and is elided to fit rather than running
         // under it: mesh group names are user-supplied and unbounded.
         let avail = layout.header.w - HEADER_MARK_W - 8;
-        Self::text_elided(d, &title(), 4, baseline, room, avail, FG);
+        Self::text_elided(d, &title(), DROPDOWN_PAD + 6, baseline, room, avail, FG);
         // The marker's slot is the way into the conversation list: a filled dot when some
         // other conversation has messages waiting, empty otherwise. The header is still
         // tappable across its whole width — the dot is the hint, not the target.
@@ -810,12 +822,13 @@ impl Screen {
             } else {
                 measure(item.detail) + 8
             };
-            // Unread rows are marked on the left, where the eye starts, and the name is pushed
-            // right by exactly the marker's width so marked and unmarked rows line up.
+            // Unread rows carry their count on the left, where the eye starts, and the name is
+            // pushed right by exactly the marker's width so marked and unmarked rows line up.
             let mut text_x = row.x + 6;
-            if item.unread {
-                text_at(d, text_x, baseline, UNREAD_MARK, ACCENT);
-                text_x += measure(UNREAD_MARK) + 3;
+            if item.unread > 0 {
+                let mark = alloc::format!("{}", core::cmp::min(item.unread, 99));
+                text_at(d, text_x, baseline, &mark, ACCENT);
+                text_x += measure(&mark) + 3;
             }
             Self::text_elided(
                 d,
@@ -843,8 +856,8 @@ impl Screen {
         stealth: bool,
         ttl: u8,
     ) {
-        Self::fill(d, layout.header, HEADER);
-        let hbase = layout.header.y + 16;
+        Self::frame(d, layout.header, HEADER);
+        let hbase = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
         text_at(d, 4, hbase, "< SETTINGS", FG);
         Self::fill(d, layout.log, BG);
 
@@ -925,8 +938,8 @@ impl Screen {
         text: &str,
         caret: bool,
     ) {
-        Self::fill(d, layout.compose, HEADER);
-        let baseline = layout.compose.y + 15;
+        Self::frame(d, layout.compose, HEADER);
+        let baseline = layout.compose.y + (COMPOSE_H - BODY_H) / 2 + BODY_ASCENT;
         let shown = compose_shown(text);
         text_at(d, 5, baseline, shown, FG);
         if caret {
@@ -945,6 +958,7 @@ impl Screen {
             return;
         };
         let colour = if pressed { KEY_DOWN } else { KEY };
+        Self::fill(d, r, ACCENT);
         Self::bubble(d, r.inset(1), colour);
         let label = match key {
             Key::Char(..) => key.ch().map(char_str).unwrap_or(" "),
@@ -1392,7 +1406,10 @@ mod tests {
         for n in 1..=6usize {
             let panel = dropdown_rect(n);
             assert!(panel.x >= 0 && panel.right() <= PANEL_W, "{panel:?}");
-            assert!(panel.y >= CHAT.header.bottom(), "overlaps the header");
+            assert!(
+                panel.y >= CHAT.header.bottom() - 1,
+                "overlaps the header beyond the shared frame line"
+            );
             assert!(panel.bottom() <= PANEL_H, "runs off the panel");
             for i in 0..n {
                 let r = dropdown_row(n, i);
@@ -1417,8 +1434,8 @@ mod tests {
                 let panel = dropdown_rect(n);
                 assert_eq!(
                     panel.y,
-                    layout.header.bottom(),
-                    "anchored on the header edge"
+                    layout.header.bottom() - 1,
+                    "anchored on the header's frame line (1 px separator when open)"
                 );
                 assert!(
                     panel.bottom() <= layout.log.y + layout.log_lines() * LINE,
@@ -1442,8 +1459,9 @@ mod tests {
                     );
                 }
                 // The covered rows are the whole of it: the first starts at or before the
-                // panel, the last ends at or after it.
-                assert!(layout.log_row(first).y <= panel.y);
+                // panel (the panel's top pixel is the header's frame line, not a log row),
+                // the last ends at or after it.
+                assert!(layout.log_row(first).y <= panel.y + 1);
                 assert!(layout.log_row(last - 1).bottom() >= panel.bottom());
             }
         }
@@ -1472,11 +1490,11 @@ mod tests {
         assert!(CHAT.header.h / 2 - r >= 0 && CHAT.header.h / 2 + r <= CHAT.header.h);
     }
 
-    /// An unread row keeps its name clear of both the asterisk and the detail column.
+    /// An unread row keeps its name clear of both the count and the detail column.
     #[test]
     fn unread_rows_leave_room_for_the_marker() {
         let row = dropdown_row(4, 0);
-        let marker = measure(UNREAD_MARK) + 3;
+        let marker = UNREAD_COUNT_W;
         let detail = measure("channel") + 8;
         let name_w = row.right() - 6 - detail - (row.x + 6 + marker);
         assert!(
@@ -1507,13 +1525,13 @@ mod tests {
         assert!(4 + avail <= PANEL_W - HEADER_MARK_W);
     }
 
-    /// The unread flag defaults off and is set by the caller, so a row cannot claim unread
+    /// The unread count defaults to zero and is set by the caller, so a row cannot claim unread
     /// unless somebody asked for it.
     #[test]
     fn items_are_read_unless_marked() {
-        assert!(!Item::new("a", "b").unread);
-        assert!(Item::new("a", "b").with_unread(true).unread);
-        assert_eq!(Item::new("a", "b").with_unread(true).name, "a");
+        assert_eq!(Item::new("a", "b").unread, 0);
+        assert_eq!(Item::new("a", "b").with_unread(3).unread, 3);
+        assert_eq!(Item::new("a", "b").with_unread(3).name, "a");
     }
 
     /// Space types a space, send types nothing, letters type themselves.

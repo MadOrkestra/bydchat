@@ -394,8 +394,8 @@ impl Node {
     /// Drop peers that have gone quiet, returning how many. The window is the mesh layer's
     /// rule (`bitchat_mesh::node::PEER_TIMEOUT_MS`); a transport only has to call it on a
     /// timer, with the same clock it passes to [`Node::on_frame`].
-    pub fn expire_peers(&mut self, now_ms: u64) -> usize {
-        self.mesh.expire_peers(now_ms)
+    pub fn expire_peers(&mut self, mono_ms: u64) -> usize {
+        self.mesh.expire_peers(mono_ms)
     }
 
     /// Our own public message, signed. `out` receives the frame.
@@ -442,11 +442,16 @@ impl Node {
     /// `ephemeral` is used only when a handshake step needs an ephemeral secret from this
     /// side (answering message 1). It is ignored otherwise, so a caller can pass a fresh one
     /// on every call.
+    /// `wall_ms` feeds the ±120 s freshness check against peer stamps; `mono_ms` (uptime)
+    /// feeds every lifetime the mesh keeps — dedup, reassembly, peer last_seen — so a clock
+    /// re-sync never ages the peer table out in one jump (bench: header count flapped to
+    /// 0/0 whenever the offset was re-adopted, 2026-12-14).
     pub fn on_frame(
         &mut self,
         buf: &mut [u8],
         received: usize,
-        now_ms: u64,
+        wall_ms: u64,
+        mono_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
@@ -481,7 +486,7 @@ impl Node {
             .unwrap_or(false)
         {
             return match self.inflate_frame(buf, received, out) {
-                Some(len) => self.on_frame(buf, len, now_ms, ephemeral, out),
+                Some(len) => self.on_frame(buf, len, wall_ms, mono_ms, ephemeral, out),
                 None => Event::Unusable,
             };
         }
@@ -503,7 +508,7 @@ impl Node {
                         r.len() != PEER_ID_LEN || r[..n] != self.peer_id()[..n]
                     });
                 if directed_elsewhere {
-                    return match self.mesh.relay_outside_mesh(buf, now_ms) {
+                    return match self.mesh.relay_outside_mesh(buf, mono_ms) {
                         mesh::Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
                         mesh::Outcome::Ignored(reason) => Event::Ignored {
                             kind: Some(kind),
@@ -519,7 +524,7 @@ impl Node {
                 // second link carries the same frame — without this, one group message
                 // arriving on two links is displayed twice.
                 if kind == group::TYPE_GROUP_MESSAGE
-                    && self.mesh.dedup_only(&buf[..received], now_ms)
+                    && self.mesh.dedup_only(&buf[..received], mono_ms)
                 {
                     return Event::Ignored {
                         kind: Some(kind),
@@ -528,13 +533,13 @@ impl Node {
                 }
                 match kind {
                     mesh::TYPE_NOISE_HANDSHAKE => {
-                        self.on_handshake(&mut buf[..received], ephemeral, now_ms, out)
+                        self.on_handshake(&mut buf[..received], ephemeral, wall_ms, out)
                     }
                     mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
                     _ => self.on_group(buf, received, out),
                 }
             }
-            _ => self.on_mesh_frame(buf, received, now_ms, ephemeral, out),
+            _ => self.on_mesh_frame(buf, received, wall_ms, mono_ms, ephemeral, out),
         }
     }
 
@@ -581,6 +586,52 @@ impl Node {
             .iter()
             .filter(move |p| p.id != own)
             .map(|p| (p.id, p.nickname()))
+    }
+
+    /// (active, total) peers in the table at `now_ms`: active = announced within
+    /// [`mesh::PEER_TIMEOUT_MS`]. Total includes stale entries until `expire_peers` removes
+    /// them, which is exactly the active/total split a room header wants to show.
+    pub fn peer_counts(&self, mono_ms: u64) -> (usize, usize) {
+        let mut active = 0;
+        let mut total = 0;
+        for p in self.mesh.peers.iter() {
+            total += 1;
+            if mono_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS {
+                active += 1;
+            }
+        }
+        (active, total)
+    }
+
+    /// Is this peer active at `now_ms` (announced within the timeout)?
+    pub fn peer_active(&self, id: &[u8; PEER_ID_LEN], mono_ms: u64) -> bool {
+        self.mesh
+            .peers
+            .get(id)
+            .map(|p| mono_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS)
+            .unwrap_or(false)
+    }
+
+    /// (active, total) members of a group we hold, at `now_ms`: total is the stored roster
+    /// size, active counts roster members whose peer id is fresh in the peer table.
+    /// `None` when the group is unknown or was joined by key only (no roster to count).
+    pub fn group_counts(
+        &self,
+        id: &[u8; group::GROUP_ID_LEN],
+        mono_ms: u64,
+    ) -> Option<(usize, usize)> {
+        let g = self.group_key(id)?;
+        if !g.has_roster() {
+            return None;
+        }
+        let mut active = 0;
+        for m in &g.members[..g.member_count] {
+            let pid = bitchat_proto::peer_id::peer_id(&m.signing_key);
+            if self.peer_active(&pid, mono_ms) {
+                active += 1;
+            }
+        }
+        Some((active, g.member_count))
     }
 
     /// The nickname our announces carry (the settings screen edits this, #21).
@@ -752,7 +803,8 @@ impl Node {
         &mut self,
         buf: &mut [u8],
         received: usize,
-        now_ms: u64,
+        wall_ms: u64,
+        mono_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
@@ -768,7 +820,7 @@ impl Node {
         // The type byte is only for the caller's log line; the mesh decides, and a frame that
         // does not decode is one it will reject anyway.
         let kind = frame::decode(frame).ok().map(|decoded| decoded.kind);
-        match self.mesh.on_frame(frame, now_ms, out) {
+        match self.mesh.on_frame(frame, wall_ms, mono_ms, out) {
             Outcome::Ignored(reason) => Event::Ignored { kind, reason },
             Outcome::Peer {
                 from,
@@ -815,7 +867,7 @@ impl Node {
             }
             Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
             Outcome::Reassembled(complete) => {
-                self.on_reassembled(buf, complete, now_ms, ephemeral, out)
+                self.on_reassembled(buf, complete, wall_ms, mono_ms, ephemeral, out)
             }
             // Unreachable through this router: a `0x11` frame goes to `on_encrypted` above, so
             // the mesh layer only sees one when it rebuilds a ciphertext frame from fragments,
@@ -929,7 +981,8 @@ impl Node {
         &mut self,
         buf: &mut [u8],
         complete: Complete,
-        now_ms: u64,
+        wall_ms: u64,
+        mono_ms: u64,
         ephemeral: [u8; 32],
         out: &mut [u8],
     ) -> Event {
@@ -941,7 +994,7 @@ impl Node {
             return Event::Unusable;
         }
         buf[..len].copy_from_slice(&out[..len]);
-        self.on_frame(buf, len, now_ms, ephemeral, out)
+        self.on_frame(buf, len, wall_ms, mono_ms, ephemeral, out)
     }
 
     /// One XX step.

@@ -96,7 +96,7 @@ fn deliver_at(
     let mut buf = [0u8; 576];
     buf[..frame.len()].copy_from_slice(frame);
     let received = frame.len();
-    let event = node.on_frame(&mut buf, received, now_ms, [ephemeral; 32], out);
+    let event = node.on_frame(&mut buf, received, now_ms, now_ms, [ephemeral; 32], out);
     let len = match event {
         Event::Handshake { len, .. } => len,
         Event::Private { len, .. } => len,
@@ -489,7 +489,7 @@ fn a_private_message_without_a_session_is_refused_not_misread() {
     };
     let mut buf = frame[..frame_bytes].to_vec();
     let received = buf.len();
-    let event = bob.on_frame(&mut buf, received, 0, [0u8; 32], &mut [0u8; 256]);
+    let event = bob.on_frame(&mut buf, received, 0, 0, [0u8; 32], &mut [0u8; 256]);
     assert_eq!(
         ignored_reason(&event),
         Some(Ignored::NoSession),
@@ -521,6 +521,81 @@ fn an_announce_from_one_node_reaches_the_other() {
         other => panic!("expected a peer, got {other:?}"),
     }
     assert_eq!(bob.stats().verified, 1, "and its signature verified");
+}
+
+/// The header's (active/total) user count: a tabled peer is active while its announce is
+/// within the mesh timeout, and still counts toward the total until `expire_peers` drops it.
+#[test]
+fn peer_counts_split_active_from_total() {
+    let mut alice = node(0x71, "alice");
+    let mut bob = node(0x72, "bob");
+    let alice_id = alice.peer_id();
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    let mut out = [0u8; 256];
+    deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+
+    assert_eq!(bob.peer_counts(1_000), (1, 1), "fresh announce: active");
+    assert_eq!(
+        bob.peer_counts(1_000 + 29_000),
+        (1, 1),
+        "still inside the 30 s window"
+    );
+    assert_eq!(
+        bob.peer_counts(1_000 + 31_000),
+        (0, 1),
+        "stale but not yet expired: total only"
+    );
+    assert!(bob.peer_active(&alice_id, 1_000));
+    assert!(!bob.peer_active(&alice_id, 1_000 + 31_000));
+    assert_eq!(
+        bob.expire_peers(1_000 + 31_000),
+        1,
+        "then the tick drops it"
+    );
+    assert_eq!(bob.peer_counts(1_000 + 31_000), (0, 0));
+}
+
+/// A wall-clock re-sync (the adopted offset jumps) must NOT age the peer table: lifetimes
+/// run on the monotonic clock. Regression test for the header count flapping to 0/0 on the
+/// bench (2026-12-14): wall_ms jumped by minutes when the offset was re-adopted, and every
+/// last_seen stamp — recorded on the old wall clock — looked instantly stale.
+#[test]
+fn a_wall_clock_jump_does_not_age_the_peer_table() {
+    let mut alice = node(0x81, "alice");
+    let mut bob = node(0x82, "bob");
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    let mut out = [0u8; 256];
+    // Frame stamped at wall 1_000, fed with wall 1_000 / mono 1_000.
+    deliver_at(&mut bob, &frame[..n], 1_000, 0xB2, &mut out);
+    assert_eq!(bob.peer_counts(1_000), (1, 1));
+
+    // The peer's clock is adopted an hour later: wall jumps, mono does not.
+    let wall_jump = 1_000 + 3_600_000;
+    let n2 = alice
+        .announce(wall_jump, &mut preimage, &mut frame)
+        .expect("announce");
+    deliver_at(&mut bob, &frame[..n2], wall_jump, 0xB2, &mut out);
+    // mono is still ~1_000-ish of bob's uptime; the peer must still count as active.
+    assert_eq!(
+        bob.peer_counts(2_000),
+        (1, 1),
+        "a wall-clock jump must not age the table"
+    );
+    assert_eq!(
+        bob.expire_peers(2_000),
+        0,
+        "and the expire tick must not drop it"
+    );
 }
 
 /// A relayed copy of our *own* announce must not put ourselves in our own peer list — the
@@ -870,7 +945,7 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     for piece in &pieces {
         let mut buf = [0u8; 576];
         buf[..piece.len()].copy_from_slice(piece);
-        last = bob.on_frame(&mut buf, piece.len(), 0, [0xB2; 32], &mut [0u8; 16]);
+        last = bob.on_frame(&mut buf, piece.len(), 0, 0, [0xB2; 32], &mut [0u8; 16]);
     }
     assert!(ignored(&last), "neither truncated nor delivered: {last:?}");
 
@@ -884,7 +959,7 @@ fn a_rebuilt_frame_that_does_not_fit_the_buffers_is_refused() {
     for piece in &pieces {
         let mut buf = piece.clone();
         let received = buf.len();
-        last = bob.on_frame(&mut buf, received, 0, [0xB2; 32], &mut [0u8; 576]);
+        last = bob.on_frame(&mut buf, received, 0, 0, [0xB2; 32], &mut [0u8; 576]);
     }
     assert_eq!(
         last,
@@ -1043,7 +1118,7 @@ fn handshake_and_private_frames_carry_the_callers_clock() {
     let mut bob = node(0xC2, "bob");
     let mut buf = [0u8; 576];
     buf[..n].copy_from_slice(&wire[..n]);
-    let event = bob.on_frame(&mut buf, n, NOW, [0x22; 32], &mut out);
+    let event = bob.on_frame(&mut buf, n, NOW, NOW, [0x22; 32], &mut out);
     let reply_len = match event {
         Event::Handshake { len, .. } => len,
         other => panic!("expected a handshake step, got {other:?}"),
@@ -1919,7 +1994,7 @@ fn a_group_relay_decrements_the_ttl_byte_in_the_receive_buffer() {
     let mut buf = [0u8; 576];
     buf[..n].copy_from_slice(&out[..n]);
     assert_eq!(buf[2], 7);
-    let event = bob.on_frame(&mut buf, n, 0, [0xB4; 32], &mut out);
+    let event = bob.on_frame(&mut buf, n, 0, 0, [0xB4; 32], &mut out);
     assert!(
         matches!(event, Event::Group { relay: Some(6), .. }),
         "group messages fan out at TTL-1: {event:?}"
@@ -1952,13 +2027,13 @@ fn a_directed_encrypted_frame_for_someone_else_is_relayed_once() {
     let mut buf = [0u8; 128];
     let n = frame::encode(&f, &mut buf).unwrap();
     let mut frame1 = buf[..n].to_vec();
-    let event = bob.on_frame(&mut frame1, n, 0, [0u8; 32], &mut [0u8; 256]);
+    let event = bob.on_frame(&mut frame1, n, 0, 0, [0u8; 32], &mut [0u8; 256]);
     assert!(
         matches!(event, Event::Relay { ttl: 6, len } if len == n),
         "a frame for carol relays through bob at ttl 6: {event:?}"
     );
     let mut frame2 = buf[..n].to_vec();
-    let event = bob.on_frame(&mut frame2, n, 1, [0u8; 32], &mut [0u8; 256]);
+    let event = bob.on_frame(&mut frame2, n, 1, 1, [0u8; 32], &mut [0u8; 256]);
     assert!(
         matches!(
             ignored_reason(&event),
@@ -1992,9 +2067,9 @@ fn a_group_frame_arriving_twice_is_a_duplicate_the_second_time() {
     let mut buf = [0u8; 128];
     let n = frame::encode(&f, &mut buf).unwrap();
     let mut frame1 = buf[..n].to_vec();
-    let first = bob.on_frame(&mut frame1, n, 0, [0u8; 32], &mut [0u8; 256]);
+    let first = bob.on_frame(&mut frame1, n, 0, 0, [0u8; 32], &mut [0u8; 256]);
     let mut frame2 = buf[..n].to_vec();
-    let second = bob.on_frame(&mut frame2, n, 1, [0u8; 32], &mut [0u8; 256]);
+    let second = bob.on_frame(&mut frame2, n, 1, 1, [0u8; 32], &mut [0u8; 256]);
     assert!(
         matches!(
             ignored_reason(&second),
@@ -2037,7 +2112,7 @@ fn a_compressed_v2_frame_keeps_its_whole_route_on_rebuild() {
     let mut buf = vec![0u8; 576];
     buf[..n].copy_from_slice(&raw[..n]);
     let mut bob = node(0x92, "bob");
-    let event = bob.on_frame(&mut buf, n, 0, [0u8; 32], &mut [0u8; 576]);
+    let event = bob.on_frame(&mut buf, n, 0, 0, [0u8; 32], &mut [0u8; 576]);
     // A frame for carol relays: buf now holds the rebuilt (inflated) frame with the full
     // 24-byte route, not 8 bytes of it, and the compressed flag cleared.
     assert!(
@@ -2087,13 +2162,13 @@ fn handshake_message_1_is_throttled_per_sender_but_restarts_are_answered() {
     let n = msg1(alice, &mut buf);
     let mut f1 = vec![0u8; 576];
     f1[..n].copy_from_slice(&buf[..n]);
-    let e1 = bob.on_frame(&mut f1, n, now, [0u8; 32], &mut [0u8; 576]);
+    let e1 = bob.on_frame(&mut f1, n, now, now, [0u8; 32], &mut [0u8; 576]);
     assert!(matches!(e1, Event::Handshake { step: 1, .. }), "{e1:?}");
     // mallory's message 1 500 ms later: throttled.
     let n = msg1(mallory, &mut buf);
     let mut f2 = vec![0u8; 576];
     f2[..n].copy_from_slice(&buf[..n]);
-    let e2 = bob.on_frame(&mut f2, n, now + 500, [0u8; 32], &mut [0u8; 576]);
+    let e2 = bob.on_frame(&mut f2, n, now + 500, now + 500, [0u8; 32], &mut [0u8; 576]);
     assert!(
         matches!(
             ignored_reason(&e2),
@@ -2105,7 +2180,7 @@ fn handshake_message_1_is_throttled_per_sender_but_restarts_are_answered() {
     let n = msg1(alice, &mut buf);
     let mut f3 = vec![0u8; 576];
     f3[..n].copy_from_slice(&buf[..n]);
-    let e3 = bob.on_frame(&mut f3, n, now + 600, [0u8; 32], &mut [0u8; 576]);
+    let e3 = bob.on_frame(&mut f3, n, now + 600, now + 600, [0u8; 32], &mut [0u8; 576]);
     assert!(
         matches!(e3, Event::Handshake { step: 1, .. }),
         "restart answered: {e3:?}"

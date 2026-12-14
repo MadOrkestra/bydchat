@@ -1468,6 +1468,88 @@ stays a capped RAM ring by design (05 §2.1 — no PSRAM, and a flash record wou
 12 KiB log sector every ~30 messages), so no history record key; decision recorded in
 STATUS.md.
 
+## 6zi. Dropdown sorting, unread counts, chrome frames (2026-12-14, #29 + UI request)
+
+- Room list sorts newest-activity-first (`#PUBLIC` pinned on top) via a monotonic
+  last-activity stamp recorded in `ui_push`. Hardware-verified: c2 sent `pub #bench …`,
+  `pub #zebra …`, `pub plain…`; c1's room list read
+  `#PUBLIC, #ZEBRA(1), #BENCH(1), @anon3095, #D280` — newest room first, unread counts shown.
+- Unread indicators are per-conversation counts in the dropdown (#29), not asterisks;
+  `Item.unread` is now a `u8`. Header keeps the any-unread dot.
+- The dropdown's 1 px ACCENT frame is now drawn on the header, the compose strip and every
+  keyboard key (same `frame()` helper in cyd-ui), so the interactive chrome reads as one
+  family. Visual — confirmed no repaint regressions on the bench (`ui: mark-only repaint`,
+  `ui: log-only repaint`, no panics).
+- Bug found by this test: `pub #tag text` panicked (`copy_from_slice` length mismatch) — the
+  channel tag is `text[1..end]` (end-1 bytes) but was copied into `[..end]`. Off-by-one also
+  made duplicate detection compare mismatched slices. Fixed in `ui_push`.
+
+## 6zj. Header/compose centering, dropdown seam, own-post echo (2026-12-14)
+
+- Header room name: baseline was hardcoded `header.y + 16` in a 22 px band with a 9 px glyph
+  (ascent 7) — visibly low once the 1 px frame landed. Now centred:
+  `y + (HEADER_H - BODY_H)/2 + BODY_ASCENT` (= y+13), and the left edge moved from 4 to
+  `DROPDOWN_PAD + 6` (= 8), the same left padding as dropdown entries. Compose strip and the
+  settings header use the same formula.
+- Dropdown moved up 1 px (`dropdown_rect` y = HEADER_H - 1), so its frame line coincides with
+  the header's bottom frame line: one 1 px separator when open, not two. Layout tests updated
+  (panel may start 1 px into the header; the covered log rows are unaffected — that pixel is
+  the header's, not a log row's).
+- Own public post shown hashed on the sender: the wire carries only the SHA-256 digest
+  (public rule), and the relayed copy of our own frame was pushed to the chat log as a 64-hex
+  line next to the plaintext echo. The `Event::Public` handler now skips frames whose sender
+  is our own peer id. Verified on c1+c2: `pub hello-plain-test` on c1 shows the plaintext echo
+  only; the only digest in c1's log is the console send line; c2 receives the digest frame as
+  designed. NOTE: the air payload stays a digest per the standing public-traffic rule
+  (AGENTS.md §4) — "real posts unhashed" would be a deliberate change to that rule, not made
+  here.
+
+## 6zk. (active/total) user count in the header (2026-12-14)
+
+The header title now carries `#ROOM (active/total)`: public/channel counts the mesh peer
+table (active = announced within `PEER_TIMEOUT_MS` = 30 s; total includes stale entries until
+the 10 s expire tick drops them), a DM counts the peer itself (1/1 or 0/1), and a group with
+a stored roster counts fresh roster members / member count (key-only groups show no count).
+New `bitchat-node` APIs `peer_counts` / `peer_active` / `group_counts`, host-tested by
+`peer_counts_split_active_from_total` (39 node tests green). Note the count includes the
+board itself (the raw table does; only the dropdown's chat list filters self). Hardware-
+verified on c1: header read `#PUBLIC (3/3)` with c1+c2+phone around, then `(2/2)` after the
+phone's announce aged past 30 s.
+
+## 6zl. Header count was frozen at boot (2026-12-14)
+
+Bench saw `#PUBLIC (0/0)` on the displays with c1+c2+phone in the room. The count itself was
+correct (tick-time log read `(3/3)`, then `(2/2)` as the phone aged out) — but the header band
+only repaints when `UI_GEN` changes (message/mark/invite), so the count stayed at its boot
+value until a message arrived. Fix: the status tick now bumps `UI_GEN` (`ui_wake()`), a
+mark-only repaint of header + open dropdown every 10 s — verified on c1: `ui: mark-only
+repaint` now fires once per status tick (4 ticks / 4 repaints in a 45 s capture).
+
+## 6zm. Peer lifetimes moved to the monotonic clock (2026-12-14)
+
+Bench: the header `(active/total)` flapped — 3/3, then 2/2, then 0/0 — whenever the adopted
+clock offset was re-adopted (c2 logged a 1.79e12 ms offset jump at sync). Cause: the mesh
+stamped peer `last_seen` with `wall_ms()`, so a wall-clock jump made every entry look
+instantly stale and the next expire tick wiped the table. Fix: `on_frame` now takes two
+clocks — `wall_ms` for the ±120 s freshness check only, `mono_ms` (uptime) for dedup,
+reassembly and peer `last_seen`; `expire_peers` and the header counts use `mono_ms`.
+Regression test `a_wall_clock_jump_does_not_age_the_peer_table` (40 node tests green).
+Hardware-verified: c2 adopted a 1.79e12 ms offset mid-run and its count stayed 2/2 — no
+mass expiry; c1 climbed 1/1 → 2/2 → 3/3 and stayed. Related: the status tick now bumps
+UI_GEN so the header repaints every 10 s (§6zl) — without that the count froze at boot.
+
+## 6zn. Stash replay ordering fixed via arrival sequence (2026-12-14, #3)
+
+Parked (no-session) 0x11 frames were replayed after newer frames that arrived meanwhile, so
+an older message could draw below a newer one. Fix: every frame gets a monotonic arrival seq
+when it enters `node_on_frame`; the stash stores that seq with the parked frame and the drain
+replays under it (`PENDING_ARRIVAL` → `CURRENT_ARRIVAL`), and `conversation()` sorts the log
+by seq instead of ring order. Local console echoes (no frame in progress) take a fresh seq.
+Hardware check on c1+c2: DMs `first-dm`, `second-dm` from c2 arrived in order
+(`pm: … text="first-dm"` before `second-dm`, sessions=1, no panic); the stash path itself
+needs a mid-flight session drop (the phone's ~25–30 s drops, #16) to trigger — seq carriage
+through push/drain is code-reviewed, display order on the bench confirms the sort.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

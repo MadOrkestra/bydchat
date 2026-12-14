@@ -215,7 +215,16 @@ impl Node {
     /// `buf` is mutated in exactly one case: a frame that will be relayed gets its TTL
     /// decremented in place, which is what makes it safe to hand the same buffer straight to
     /// the transport. `out` is only written when a fragment set completes.
-    pub fn on_frame(&mut self, buf: &mut [u8], now_ms: u64, out: &mut [u8]) -> Outcome {
+    /// `wall_ms` is the peer-clock estimate used only for the ±120 s freshness check;
+    /// `mono_ms` is a monotonic clock (uptime) used for every lifetime — dedup, reassembly,
+    /// peer last_seen — so a clock re-sync can never age the whole table out at once.
+    pub fn on_frame(
+        &mut self,
+        buf: &mut [u8],
+        wall_ms: u64,
+        mono_ms: u64,
+        out: &mut [u8],
+    ) -> Outcome {
         self.stats.frames = self.stats.frames.saturating_add(1);
 
         let frame = match frame::decode(buf) {
@@ -245,7 +254,7 @@ impl Node {
         if signed {
             self.stats.signed = self.stats.signed.saturating_add(1);
         }
-        if self.seen.check_and_insert(key, now_ms) {
+        if self.seen.check_and_insert(key, mono_ms) {
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
             return Outcome::Ignored(Ignored::Duplicate);
         }
@@ -254,14 +263,15 @@ impl Node {
         // frame replayed after the 300 s dedup window must not re-enter the mesh. Only
         // enforceable on a wall clock — boot-relative ms cannot be compared to a peer's stamp.
         const WALL_CLOCK_FLOOR_MS: u64 = 86_400_000; // 1 day: no real boot is that old, in ms
-        if now_ms >= WALL_CLOCK_FLOOR_MS && timestamp != 0 && timestamp.abs_diff(now_ms) > 120_000 {
+        if wall_ms >= WALL_CLOCK_FLOOR_MS && timestamp != 0 && timestamp.abs_diff(wall_ms) > 120_000
+        {
             self.stats.stale = self.stats.stale.saturating_add(1);
             return Outcome::Ignored(Ignored::Stale);
         }
 
         if is_fragment {
             self.stats.fragments = self.stats.fragments.saturating_add(1);
-            return match self.reassembler.accept(frame.payload, now_ms, out) {
+            return match self.reassembler.accept(frame.payload, mono_ms, out) {
                 Ok(Some(complete)) => {
                     // "Never fragment a fragment" (`docs/research/03` §3.5). A rebuilt frame
                     // that is itself a fragment frame would send the caller straight back into
@@ -325,7 +335,7 @@ impl Node {
                             }
                         }
                     }
-                    match self.peers.upsert(frame.sender, &announce, now_ms) {
+                    match self.peers.upsert(frame.sender, &announce, mono_ms) {
                         Ok(change) => {
                             // Relaying an announce is how the rest of the mesh learns about a
                             // peer, so the caller gets both facts: the table changed, and here
@@ -465,10 +475,10 @@ impl Node {
     /// Dedup check only, for a frame the caller wants to *deliver* (not relay) when fresh:
     /// returns true when the frame was already seen (a duplicate), false when it is new
     /// and has just been inserted into the ring.
-    pub fn dedup_only(&mut self, buf: &[u8], now_ms: u64) -> bool {
+    pub fn dedup_only(&mut self, buf: &[u8], mono_ms: u64) -> bool {
         match frame::decode(buf) {
             Ok(f) => {
-                let dup = self.seen.check_and_insert(Key::for_frame(&f), now_ms);
+                let dup = self.seen.check_and_insert(Key::for_frame(&f), mono_ms);
                 if dup {
                     self.stats.duplicates = self.stats.duplicates.saturating_add(1);
                 }
@@ -482,12 +492,12 @@ impl Node {
     /// directed Noise frame addressed to someone else, or a group `0x25` fanout copy):
     /// a fresh frame with TTL to spare is relayed, a repeat is a duplicate, and a frame
     /// at its last hop is expired. The frame's TTL is decremented in place.
-    pub fn relay_outside_mesh(&mut self, buf: &mut [u8], now_ms: u64) -> Outcome {
+    pub fn relay_outside_mesh(&mut self, buf: &mut [u8], mono_ms: u64) -> Outcome {
         let (key, ttl) = match frame::decode(buf) {
             Ok(f) => (Key::for_frame(&f), f.ttl),
             Err(_) => return Outcome::Ignored(Ignored::Malformed),
         };
-        if self.seen.check_and_insert(key, now_ms) {
+        if self.seen.check_and_insert(key, mono_ms) {
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
             return Outcome::Ignored(Ignored::Duplicate);
         }
@@ -495,8 +505,8 @@ impl Node {
     }
 
     /// Drop peers that have gone quiet, and returns how many.
-    pub fn expire_peers(&mut self, now_ms: u64) -> usize {
-        self.peers.expire(now_ms, PEER_TIMEOUT_MS)
+    pub fn expire_peers(&mut self, mono_ms: u64) -> usize {
+        self.peers.expire(mono_ms, PEER_TIMEOUT_MS)
     }
 }
 
@@ -684,7 +694,7 @@ mod tests {
         let mut buf = [0u8; 256];
         let mut out = [0u8; 128];
         let n = build(&keys(), b"alice", 1000, 7, &mut buf);
-        match node.on_frame(&mut buf[..n], 1000, &mut out) {
+        match node.on_frame(&mut buf[..n], 1000, 1000, &mut out) {
             Outcome::Peer {
                 change: Change::New,
                 relay: Some(6),
@@ -724,7 +734,7 @@ mod tests {
         // The sender no longer equals SHA-256(noise key)[0..8].
         buf[14..22].copy_from_slice(&[0x77; 8]);
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Ignored(Ignored::BadAnnounce(PeerError::IdMismatch))
         );
         assert!(node.peers.is_empty());
@@ -748,7 +758,7 @@ mod tests {
         )
         .unwrap();
         let mut out = [0u8; 64];
-        match node.on_frame(&mut buf[..n], 1000, &mut out) {
+        match node.on_frame(&mut buf[..n], 1000, 1000, &mut out) {
             Outcome::Message {
                 sender: got,
                 timestamp,
@@ -786,7 +796,7 @@ mod tests {
         let n = frame::encode(&frame, &mut buf).unwrap();
         let mut out = [0u8; 64];
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Relay { ttl: 2 }
         );
         assert_eq!(
@@ -817,7 +827,7 @@ mod tests {
         let n = frame::encode(&frame, &mut buf).unwrap();
         let mut out = [0u8; 64];
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Ignored(Ignored::TtlExpired)
         );
         assert_eq!(buf[2], 1, "a dropped frame is left as it arrived");
@@ -833,11 +843,11 @@ mod tests {
         let n = build_message(&keys(), &sender, 1000, 5, b"once", &mut preimage, &mut buf).unwrap();
         let mut out = [0u8; 64];
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Message { .. }
         ));
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Ignored(Ignored::Duplicate)
         );
         assert_eq!(node.stats().duplicates, 1);
@@ -864,7 +874,7 @@ mod tests {
         let n = frame::encode(&frame, &mut buf).unwrap();
         let mut out = [0u8; 64];
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Relay { ttl: 3 }
         );
         assert_eq!(node.stats().unknown, 1);
@@ -876,7 +886,7 @@ mod tests {
         let mut buf = [0xFFu8; 8];
         let mut out = [0u8; 64];
         assert_eq!(
-            node.on_frame(&mut buf, 1000, &mut out),
+            node.on_frame(&mut buf, 1000, 1000, &mut out),
             Outcome::Ignored(Ignored::Malformed)
         );
         assert_eq!(node.stats().malformed, 1);
@@ -929,7 +939,7 @@ mod tests {
                 consumed: 0,
             };
             let written = frame::encode(&frame, &mut buf).unwrap();
-            last = Some(node.on_frame(&mut buf[..written], 1000, &mut out));
+            last = Some(node.on_frame(&mut buf[..written], 1000, 1000, &mut out));
         }
         let complete = match last {
             Some(Outcome::Reassembled(complete)) => complete,
@@ -939,7 +949,7 @@ mod tests {
         assert_eq!(&out[..complete.len], &whole[..n]);
 
         // Feeding the rebuilt frame back in takes the ordinary announce path.
-        match node.on_frame(&mut out[..complete.len], 2000, &mut [0u8; 256]) {
+        match node.on_frame(&mut out[..complete.len], 2000, 2000, &mut [0u8; 256]) {
             Outcome::Peer {
                 change: Change::New,
                 ..
@@ -974,7 +984,7 @@ mod tests {
         };
         let mut buf = [0u8; 128];
         let n = frame::encode(&wire, &mut buf).expect("fragment frame");
-        node.on_frame(&mut buf[..n], timestamp, out)
+        node.on_frame(&mut buf[..n], timestamp, timestamp, out)
     }
 
     /// Split `frame` into 64-byte fragments, feed all of them, and return the last outcome
@@ -1049,7 +1059,7 @@ mod tests {
 
         let mut whole_node = node();
         let mut whole = whole;
-        let whole_outcome = whole_node.on_frame(&mut whole, 1000, &mut scratch);
+        let whole_outcome = whole_node.on_frame(&mut whole, 1000, 1000, &mut scratch);
         assert!(
             matches!(
                 whole_outcome,
@@ -1070,7 +1080,7 @@ mod tests {
         // The caller's re-entry: same path, same outcome — the peer is tabled, verified and
         // given the same relay TTL a whole announce would get.
         let mut rebuilt = rebuilt;
-        let outcome = fragmented.on_frame(&mut rebuilt, 1000, &mut scratch);
+        let outcome = fragmented.on_frame(&mut rebuilt, 1000, 1000, &mut scratch);
         assert_eq!(outcome, whole_outcome);
         assert_eq!(fragmented.peers.len(), 1);
         assert_eq!(fragmented.stats().announcements, 1);
@@ -1085,12 +1095,12 @@ mod tests {
         // dedup entry the re-entry created catches them. No second delivery, no second relay.
         let relayed = fragmented.stats().relayed;
         assert_eq!(
-            fragmented.on_frame(&mut rebuilt, 2000, &mut scratch),
+            fragmented.on_frame(&mut rebuilt, 2000, 2000, &mut scratch),
             Outcome::Ignored(Ignored::Duplicate)
         );
         let mut copy = whole.clone();
         assert_eq!(
-            fragmented.on_frame(&mut copy, 3000, &mut scratch),
+            fragmented.on_frame(&mut copy, 3000, 3000, &mut scratch),
             Outcome::Ignored(Ignored::Duplicate),
             "the same frame whole and in fragments is one message"
         );
@@ -1119,7 +1129,7 @@ mod tests {
         let mut rebuilt = rebuilt;
         let mut scratch = [0u8; 128];
         assert_eq!(
-            node.on_frame(&mut rebuilt, 1000, &mut scratch),
+            node.on_frame(&mut rebuilt, 1000, 1000, &mut scratch),
             Outcome::Ignored(Ignored::BadSignature)
         );
         assert_eq!(node.stats().bad_signatures, 1);
@@ -1171,7 +1181,7 @@ mod tests {
         let mut rebuilt = rebuilt;
         let mut scratch = [0u8; 64];
         assert_eq!(
-            node.on_frame(&mut rebuilt, 2000, &mut scratch),
+            node.on_frame(&mut rebuilt, 2000, 2000, &mut scratch),
             Outcome::Relay { ttl: 3 },
             "three fragments still cross one hop"
         );
@@ -1188,7 +1198,7 @@ mod tests {
         assert!(matches!(retry, Outcome::Reassembled(_)));
         let mut retry_rebuilt = retry_rebuilt;
         assert_eq!(
-            node.on_frame(&mut retry_rebuilt, 3000, &mut scratch),
+            node.on_frame(&mut retry_rebuilt, 3000, 3000, &mut scratch),
             Outcome::Ignored(Ignored::Duplicate)
         );
         assert!(
@@ -1322,7 +1332,7 @@ mod tests {
 
         let mut out = [0u8; 128];
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Peer {
                 change: Change::New,
                 ..
@@ -1345,7 +1355,7 @@ mod tests {
 
         let mut out = [0u8; 128];
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Ignored(Ignored::BadSignature)
         );
         assert!(node.peers.is_empty(), "a forgery must not enter the table");
@@ -1370,7 +1380,7 @@ mod tests {
 
         let mut out = [0u8; 128];
         assert_eq!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Ignored(Ignored::BadSignature)
         );
         assert_eq!(node.stats().bad_signatures, 1);
@@ -1385,7 +1395,7 @@ mod tests {
         let n = build(&keys, b"alice", 1000, 7, &mut buf);
         let mut out = [0u8; 128];
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Peer { .. }
         ));
 
@@ -1403,7 +1413,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            node.on_frame(&mut msg[..m], 2000, &mut out),
+            node.on_frame(&mut msg[..m], 2000, 2000, &mut out),
             Outcome::Message { relay: Some(2), .. }
         ));
         assert_eq!(node.stats().verified, 2, "the announce and the message");
@@ -1420,7 +1430,7 @@ mod tests {
         let n = build(&keys, b"alice", 1000, 7, &mut buf);
         let mut out = [0u8; 128];
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Peer { .. }
         ));
 
@@ -1444,7 +1454,7 @@ mod tests {
         // The announce above was relayed, so count relays from here.
         let relayed_before = node.stats().relayed;
         assert_eq!(
-            node.on_frame(&mut msg[..m], 2000, &mut out),
+            node.on_frame(&mut msg[..m], 2000, 2000, &mut out),
             Outcome::Ignored(Ignored::BadSignature)
         );
         assert_eq!(node.stats().bad_signatures, 1);
@@ -1476,7 +1486,7 @@ mod tests {
         .unwrap();
         let mut out = [0u8; 64];
         assert!(matches!(
-            node.on_frame(&mut msg[..n], 1000, &mut out),
+            node.on_frame(&mut msg[..n], 1000, 1000, &mut out),
             Outcome::Message { .. }
         ));
         assert_eq!(node.stats().unverifiable, 1);
@@ -1506,7 +1516,7 @@ mod tests {
         let n = frame::encode(&frame, &mut buf).unwrap();
         let mut out = [0u8; 64];
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1000, &mut out),
+            node.on_frame(&mut buf[..n], 1000, 1000, &mut out),
             Outcome::Message { .. }
         ));
         assert_eq!(node.stats().signed, 0);
@@ -1545,7 +1555,7 @@ mod tests {
         let mut buf = [0u8; 128];
         let n = frame::encode(&wire, &mut buf).unwrap();
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1001, &mut out),
+            node.on_frame(&mut buf[..n], 1001, 1001, &mut out),
             Outcome::Ignored(Ignored::TtlExpired)
         ));
     }
@@ -1593,7 +1603,7 @@ mod tests {
             let n = build_with_noise(i, &mut out);
             let mut buf = [0u8; 256];
             buf[..n].copy_from_slice(&out[..n]);
-            match node.on_frame(&mut buf[..n], 1000 + i as u64, &mut out) {
+            match node.on_frame(&mut buf[..n], 1000 + i as u64, 1000 + i as u64, &mut out) {
                 Outcome::Peer { .. } => {}
                 other => panic!("slot {i} should have tabled: {other:?}"),
             }
@@ -1604,7 +1614,7 @@ mod tests {
         buf[..n].copy_from_slice(&out[..n]);
         assert!(
             matches!(
-                node.on_frame(&mut buf[..n], 2000, &mut out),
+                node.on_frame(&mut buf[..n], 2000, 2000, &mut out),
                 Outcome::Relay { ttl: 6 }
             ),
             "a TableFull announce is flooded, not dropped"
@@ -1640,19 +1650,19 @@ mod tests {
         // 200 s old: stale.
         let mut stale = make(now - 200_000);
         assert!(matches!(
-            node.on_frame(&mut stale, now, &mut out),
+            node.on_frame(&mut stale, now, now, &mut out),
             Outcome::Ignored(Ignored::Stale)
         ));
         // 60 s old: fine.
         let mut fresh = make(now - 60_000);
         assert!(matches!(
-            node.on_frame(&mut fresh, now, &mut out),
+            node.on_frame(&mut fresh, now, now, &mut out),
             Outcome::Message { .. }
         ));
         // Same old stamp on a boot-relative clock (5 s uptime): no wall clock, no rule.
         let mut boot = make(999_999_999);
         assert!(matches!(
-            node.on_frame(&mut boot, 5_000, &mut out),
+            node.on_frame(&mut boot, 5_000, 5_000, &mut out),
             Outcome::Message { .. }
         ));
     }
@@ -1667,7 +1677,7 @@ mod tests {
         let mut buf = [0u8; 256];
         buf[..n].copy_from_slice(&out[..n]);
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 1_000, &mut out),
+            node.on_frame(&mut buf[..n], 1_000, 1_000, &mut out),
             Outcome::Peer { .. }
         ));
         let alice = bitchat_proto::peer_id::peer_id(&NOISE_KEY);
@@ -1697,7 +1707,7 @@ mod tests {
         let mut buf = [0u8; 256];
         let n = leave(false, 2_000, &mut buf);
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 2_000, &mut out),
+            node.on_frame(&mut buf[..n], 2_000, 2_000, &mut out),
             Outcome::Ignored(Ignored::UnsignedLeave)
         ));
         assert_eq!(node.peers.len(), 1, "an unsigned leave evicts nobody");
@@ -1705,7 +1715,7 @@ mod tests {
         let mut buf = [0u8; 256];
         let n = leave(true, 3_000, &mut buf);
         assert!(matches!(
-            node.on_frame(&mut buf[..n], 3_000, &mut out),
+            node.on_frame(&mut buf[..n], 3_000, 3_000, &mut out),
             Outcome::Left { relay: Some(6), .. }
         ));
         assert!(node.peers.is_empty(), "a signed leave evicts");
