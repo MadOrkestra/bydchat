@@ -2,6 +2,22 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 (NVS identity persistence, #22 — hardware-verified). **The
+identity is no longer compiled in**: Noise static key, Ed25519 seed and nickname live in two
+sectors of the `nvs` partition (0xC000–0xDFFF) via `cyd_board::store`'s host-tested
+append-only log over esp-storage 0.11; first boot generates them from the TRNG and persists
+them (permanent #23 fix — dev seeds only with `ALLOW_DEV_IDENTITY=1` and an empty store, and
+gated). Nickname edits persist on the status tick. **Proven on hardware 2026-12-14:** c1
+flashed twice + rebooted → `nvs: identity loaded from flash at 0xc000` and the same peer ID
+(`ed13dfd8ce30ca6c`) every boot; c2 → `cb521c9d98e1dd6c`; c1↔c2 announce + Noise XX
+`established=yes sessions=1` both ways with the persisted identities; both paint
+(`ui: panel init Cyd2Usb`, `BITCHAT_UI=1`). esp-storage note: without its `bytewise-read`
+feature, `read_nor`/`write_nor` refuse unaligned offsets/lengths, so the adapter works word
+by word (read-modify-write, `current & new`); the log's sector erases are already aligned.
+Layout note: nvs sectors 0x9000–0xC000 hold vendor WiFi data, 0xE000 is the group store — the
+log treats 0xC000 as a dirty sector and appends/compacts on the 0xD000 side. Still owed:
+favourites/history record keys, group store onto this log (#24).
+
 **Last updated:** 2026-12-14 (group-state verification). **Creator-signed group invites/key
 updates (inner `0x06`/`0x07`) are now verified before the key table is touched — issues #17/#18
 closed** (session peer must be the named signer; stored-admin + pinned-key rules for held
@@ -343,12 +359,19 @@ peer, and the only reference implementation we can talk to. Plan of record:
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
    byte, so "battle-tested" is a test result rather than a dependency. `snow` stays the
    reference implementation to diff against when a vector disagrees.
-2. **Persistence:** the log format is decided and host-tested
-   (`crates/cyd-board/src/store.rs`: append-only records over a `Flash` trait, two 4 KiB
-   sectors, CRC-32/ISO-HDLC, commit byte programmed last, 15 tests covering torn writes and
-   an interrupted compaction). What is missing is the `esp-storage` `impl` of `Flash`
-   against a real partition, and wiring it into `bitchat_node::identity`. Favourites and
-   message history have no record keys yet.
+2. **Persistence — identity and nickname done 2026-12-14 (#22, hardware verification pending).**
+   The log format is host-tested (`crates/cyd-board/src/store.rs`: append-only records over a
+   `Flash` trait, two 4 KiB sectors, CRC-32/ISO-HDLC, commit byte programmed last, 17 tests),
+   and is now wired to the board: `p5` keeps the identity log in sectors 0xC000–0xDFFF of the
+   unused `nvs` partition through a bounds-checked `store::Region` window over esp-storage
+   0.11 (`firmware/src/bin/p5.rs` `identity_init`). First boot with an empty store generates
+   both secrets from the TRNG and persists them — the permanent fix for #23; the compiled-in
+   dev seeds are used only when the store is empty AND `ALLOW_DEV_IDENTITY=1`, and such a
+   boot is gated (`dev_seed_identity`) and warned about. A persisted identity survives reboot
+   *and* reflash. The nickname (settings screen) is persisted the same way, debounced on the
+   status tick. Still owed: favourites/history record keys, moving the group store (0xE000)
+   onto the same log (part of #24), and on-hardware verification that a reboot keeps the peer
+   ID.
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
 4. **Compressed payloads — answered (2026-12-13), by the wire rather than by preference.**
