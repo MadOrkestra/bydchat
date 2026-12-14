@@ -30,6 +30,12 @@ The creator signature is deliberately not verified yet (the sender is authentica
 session the invite arrived in; a wrong key only yields frames that fail their own AEAD tag) —
 that check, with the roster it needs, is the next step.
 
+Group invites are confirmed on hardware now: the phone's re-invite arrived as
+`group: invite … epoch=10 name="yolo"`, and a post in #yolo arrived as three fragments, was
+reassembled, decrypted and shown (`group: from=… nick="anon3095" text="ey"` + repaint). One bug
+was found in the label path: `remember_group_name` filled a free row's name but not its id, so the
+lookup never matched and the dropdown kept the id-derived `#341C`; fixed and re-flashed.
+
 Two smaller fixes the same night: a console send (`dm`/`dmto`/`pub`/`gdm`) now echoes into the
 sender's own log (`console_echo` — before, only the on-screen SEND did, so a `dmto` was invisible
 on the sending board); and a new message in a conversation that is *not* on screen repaints only

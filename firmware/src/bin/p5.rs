@@ -782,7 +782,13 @@ fn remember_group_name(id: [u8; 16], name: &[u8]) {
         let slot = match table.iter_mut().find(|(gid, _, _)| *gid == id) {
             Some(entry) => entry,
             None => match table.iter_mut().find(|(gid, _, _)| *gid == [0u8; 16]) {
-                Some(entry) => entry,
+                // A free row: the id has to be written too, or the lookup below never matches
+                // and the room keeps its id-derived label (bench, 2026-12-14: the invite said
+                // name="yolo" but the dropdown still showed #341C).
+                Some(entry) => {
+                    entry.0 = id;
+                    entry
+                }
                 None => return,
             },
         };
