@@ -108,6 +108,19 @@ impl<'d> Display<'d> {
     /// Generic ILI9341/ST7789 init: software reset, sleep out, 16-bit colour, MADCTL
     /// MX|BGR (0x48 — confirmed on this panel: docs/bringup-log.md §2), inversion per
     /// config, display on.
+    /// Read the controller's ID register (0x04, RDDID): three bytes, e.g. 85 85 52 for an
+    /// ST7789. Needs MISO on the display bus; harmless if the pin is not wired — the read
+    /// just returns garbage, which is exactly what the bring-up log wants to see (#31).
+    pub fn read_id(&mut self) -> [u8; 3] {
+        // RDDID (0x04) answers with one dummy byte then the 3 ID bytes.
+        let mut buf = [0u8; 4];
+        self.dc.set_low();
+        let _ = self.spi.write(&[0x04]);
+        self.dc.set_high();
+        let _ = self.spi.transfer(&mut buf);
+        [buf[1], buf[2], buf[3]]
+    }
+
     pub fn init(&mut self, config: &Config) {
         match config.panel {
             Panel::Ili9341 => self.init_ili9341(config),

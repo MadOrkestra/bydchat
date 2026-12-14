@@ -3399,8 +3399,11 @@ async fn main(_spawner: Spawner) {
         )
         .expect("display spi")
         .with_sck(peripherals.GPIO14)
-        .with_mosi(peripherals.GPIO13);
+        .with_mosi(peripherals.GPIO13)
+        .with_miso(peripherals.GPIO12);
         let mut display = Display::new(lcd_spi, dc, cs);
+        let id = display.read_id();
+        p5!("ui: panel RDDID id={:02x?} (85 85 52 = ST7789)", id);
         let panel = panel();
         p5!(
             "ui: panel init {:?} for mac={:02x?}",
