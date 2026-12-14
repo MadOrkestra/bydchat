@@ -2,7 +2,11 @@
 
 # STATUS — read this first
 
-**Last updated:** 2026-12-14 (late night; boards disconnected at end of session). **Boot halt,
+**Last updated:** 2026-12-14 (issue-clearing session). PRs: #40 (one-row repaint, double-echo,
+relayed-announce link hang-up), #41 (audit fixes #4/#6/#7/#12), #42 (changelog/releases docs),
+#43 (mesh/node relay+dedup #8/#9/#11/#14/#5), #44 (freshness/signed-leave/XX throttle
+#25/#26/#19), #45 (group-store debounce #13), #46 (licenses #33, stripped ELF #39, fuzz-lite
+#20). 39 audit issues filed and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
 duplicate-link hang-up and double-echo all fixed and hardware-verified.** The relayed-announce
 bug: an announce *relayed* by the phone (c1's, arriving on the phone's link to c2) condemned
 that link as a "duplicate" and hung it up mid-XX, so c2 never verified with the phone —

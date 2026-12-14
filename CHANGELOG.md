@@ -51,6 +51,19 @@ version is the version of the flashed image, recorded in the boot banner and in 
 - 39 audit issues filed on GitHub and labelled by category (ui/p5/node/mesh/proto/noise/
   security/performance/size/docs/release).
 
+### Changed
+
+- Mesh relay: incomplete fragment envelopes and valid announces that only fail with a full
+  peer table are now relayed onward; directed Noise frames addressed to a third peer relay
+  instead of being consumed; duplicate group (0x25) frames are deduped (PR #43).
+- Security hardening: inbound frames more than ±120 s from our wall clock are dropped as
+  stale, leaves require a valid signature, and XX message-1 floods from a different sender
+  within 2 s are refused (PR #44).
+- Release profile strips debug info: the `p5` ELF drops from ~11.1 MB to ~0.9 MB (PR #46).
+- Group-store flash writes are debounced to one per 10 s status tick (PR #45).
+- Added LICENSE-MIT / LICENSE-APACHE-2.0 and `license = "MIT OR Apache-2.0"` in all manifests
+  (PR #46).
+
 ## [0.1.0] - 2026-12-13
 
 First working node release: `p5` links to the stock bitchat app and to a second board,
