@@ -63,6 +63,9 @@ version is the version of the flashed image, recorded in the boot banner and in 
 - Group-store flash writes are debounced to one per 10 s status tick (PR #45).
 - Added LICENSE-MIT / LICENSE-APACHE-2.0 and `license = "MIT OR Apache-2.0"` in all manifests
   (PR #46).
+- Chat log word-wraps long messages instead of eliding them (PR #48).
+- Display SPI bus 26 -> 40 MHz: full repaint 168 -> 106 ms measured on hardware (PR #49).
+- The boot log now prints the panel RDDID (PR #50).
 
 ## [0.1.0] - 2026-12-13
 

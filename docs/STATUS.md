@@ -6,7 +6,8 @@
 relayed-announce link hang-up), #41 (audit fixes #4/#6/#7/#12), #42 (changelog/releases docs),
 #43 (mesh/node relay+dedup #8/#9/#11/#14/#5), #44 (freshness/signed-leave/XX throttle
 #25/#26/#19), #45 (group-store debounce #13), #46 (licenses #33, stripped ELF #39, fuzz-lite
-#20). 39 audit issues filed and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
+#20), #48 (word-wrap #30), #49 (display SPI 40 MHz, repaint 168->106 ms #38),
+#50 (panel RDDID boot log #31). 39 audit issues filed and labelled on GitHub. **Boards healthy on the final build.** **Boot halt,
 duplicate-link hang-up and double-echo all fixed and hardware-verified.** The relayed-announce
 bug: an announce *relayed* by the phone (c1's, arriving on the phone's link to c2) condemned
 that link as a "duplicate" and hung it up mid-XX, so c2 never verified with the phone —
