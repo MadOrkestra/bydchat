@@ -68,6 +68,7 @@ fn deliver_at(
         Event::Private { len, .. } => len,
         Event::Public { len, .. } => len,
         Event::Group { len, .. } => len,
+        Event::GroupState { name_len, .. } => name_len,
         _ => 0,
     };
     (event, out[..len].to_vec())
@@ -1302,17 +1303,108 @@ fn an_encrypted_frame_rejected_with_no_session_decrypts_when_replayed_after_hand
 }
 
 /// A group we hold no key for is still a group we know exists: the id travels in the clear in
+/// An invite (`0x06`) inside a session is the only way a board learns a group's name and key; a
+/// key update (`0x07`) then has to replace the key of a group it already knows, or the new epoch's
+/// traffic is unreadable. TLV tags are upstream's `GroupStatePayload.FieldType` (read 2026-12-14).
+#[test]
+fn a_group_invite_inside_a_session_tables_the_group_by_name() {
+    let mut alice = node(0x11, "alice");
+    let mut bob = node(0x22, "bob");
+    let bob_id = bob.peer_id();
+    handshake(&mut alice, &mut bob);
+
+    let id = [0x7A; 16];
+    let key = [0x42; 32];
+    let mut state = [0u8; 128];
+    let mut at = 0usize;
+    for (tag, value) in [
+        (0x01u8, &id[..]),
+        (0x02u8, &b"yolo"[..]),
+        (0x03u8, &key[..]),
+        (0x04u8, &1u32.to_be_bytes()[..]),
+    ] {
+        state[at] = tag;
+        state[at + 1] = (value.len() >> 8) as u8;
+        state[at + 2] = value.len() as u8;
+        state[at + 3..at + 3 + value.len()].copy_from_slice(value);
+        at += 3 + value.len();
+    }
+
+    let mut frame = [0u8; 512];
+    let mut out = [0u8; 512];
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_INVITE,
+            &state[..at],
+            7,
+            1_766_000_000_000,
+            &mut frame,
+        )
+        .expect("sealed");
+    let (event, body) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    match event {
+        Event::GroupState {
+            from,
+            group_id,
+            epoch,
+            name_len,
+        } => {
+            assert_eq!(from, alice.peer_id());
+            assert_eq!(group_id, id);
+            assert_eq!(epoch, 1);
+            assert_eq!(&body[..name_len], b"yolo");
+        }
+        other => panic!("expected a group state, got {other:?}"),
+    }
+    assert_eq!(bob.group_key(&id).map(|g| g.key), Some(key));
+    assert!(
+        bob.group_ids().any(|known| *known == id),
+        "the invited group is listed among the groups we hold a key for"
+    );
+
+    // A key update for the same group replaces the key rather than adding a second entry.
+    let new_key = [0x43; 32];
+    let mut state = [0u8; 128];
+    let mut at = 0usize;
+    for (tag, value) in [
+        (0x01u8, &id[..]),
+        (0x02u8, &b"yolo"[..]),
+        (0x03u8, &new_key[..]),
+        (0x04u8, &2u32.to_be_bytes()[..]),
+    ] {
+        state[at] = tag;
+        state[at + 1] = (value.len() >> 8) as u8;
+        state[at + 2] = value.len() as u8;
+        state[at + 3..at + 3 + value.len()].copy_from_slice(value);
+        at += 3 + value.len();
+    }
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_GROUP_KEY_UPDATE,
+            &state[..at],
+            7,
+            1_766_000_000_001,
+            &mut frame,
+        )
+        .expect("sealed");
+    let (event, _) = deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::GroupState { epoch: 2, .. }),
+        "{event:?}"
+    );
+    assert_eq!(bob.group_key(&id).map(|g| g.key), Some(new_key));
+    assert_eq!(bob.group_ids().count(), 1, "one entry, not two");
+}
+
 /// a `0x25` envelope, so a board can list the room it can hear but not read. Joining it later
 /// lists it once, with the key.
 #[test]
 fn a_group_we_cannot_open_is_still_discovered() {
     let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
     let mut bob = Node::new(Identity::new([2u8; 32], &[2u8 ^ 0x5A; 32], "bob"));
-    let group = bitchat_node::Group {
-        id: [0x5C; 16],
-        key: [0x11; 32],
-        epoch: 0,
-    };
+    let group = bitchat_node::Group::unnamed([0x5C; 16], [0x11; 32], 0);
     assert!(alice.join_group(group));
     assert_eq!(
         bob.seen_group_ids().count(),
@@ -1360,11 +1452,7 @@ fn a_group_we_cannot_open_is_still_discovered() {
 fn a_group_message_round_trips_between_two_nodes() {
     let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
     let mut bob = Node::new(Identity::new([2u8; 32], &[2u8 ^ 0x5A; 32], "bob"));
-    let group = bitchat_node::Group {
-        id: [0xAB; 16],
-        key: [0xCD; 32],
-        epoch: 0,
-    };
+    let group = bitchat_node::Group::unnamed([0xAB; 16], [0xCD; 32], 0);
     assert!(alice.join_group(group));
     assert!(bob.join_group(group));
     let alice_id = alice.peer_id();

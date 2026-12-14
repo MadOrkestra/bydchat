@@ -420,6 +420,91 @@ pub struct Group {
     pub epoch: u32,
 }
 
+impl Group {
+    /// Build a group from an id, a key and an epoch, with no name: what the invite decoder used to
+    /// do inside `Node`. The *name* stays out of the node on purpose — it is display state, and
+    /// `Node` is a stack temporary with a 12 KiB budget, so the firmware remembers labels instead.
+    pub const fn unnamed(id: [u8; GROUP_ID_LEN], key: [u8; GROUP_KEY_LEN], epoch: u32) -> Self {
+        Self { id, key, epoch }
+    }
+}
+
+/// Longest group name this board keeps. A stock group name is short (`yolo`, `crew-3`); 24 bytes is
+/// what the dropdown column can draw without eliding past recognition.
+pub const MAX_GROUP_NAME: usize = 24;
+
+/// The group-state TLV tags of a stock app's creator-signed invite (`0x06`) and key update
+/// (`0x07`) — `GroupStatePayload.FieldType` in `Services/Groups/GroupProtocol.swift`, read
+/// 2026-12-14.
+const STATE_GROUP_ID: u8 = 0x01;
+const STATE_NAME: u8 = 0x02;
+const STATE_KEY: u8 = 0x03;
+const STATE_EPOCH: u8 = 0x04;
+
+/// The parts of a group state this board acts on.
+#[derive(Clone, Copy, Debug)]
+pub struct State<'a> {
+    pub id: [u8; GROUP_ID_LEN],
+    pub key: [u8; GROUP_KEY_LEN],
+    pub epoch: u32,
+    pub name: &'a [u8],
+}
+
+/// Parse a group invite / key update payload (`0x06` / `0x07`).
+///
+/// Only the fields a board needs are read: which group, what it is called, and the epoch key that
+/// makes its `0x25` traffic readable. **The creator signature is not verified.** That is a
+/// deliberate, bounded decision for this bench build: an invite only reaches this code inside an
+/// established Noise session, so the *sender* is authenticated, and a wrong key can only produce
+/// group frames that fail their own AEAD tag. Upstream verifies the roster signature before a state
+/// is allowed to change a group it already knows; that check (and the member list it needs) is the
+/// next step, and the reason this parser is named "decode" rather than "accept".
+pub fn decode_state(payload: &[u8]) -> Option<State<'_>> {
+    let mut id: Option<[u8; GROUP_ID_LEN]> = None;
+    let mut key: Option<[u8; GROUP_KEY_LEN]> = None;
+    let mut epoch: Option<u32> = None;
+    let mut name: Option<&[u8]> = None;
+    let mut at = 0usize;
+    while at < payload.len() {
+        // Every field is `tag(1) length(2, big endian) value(len)`; a length that runs past the
+        // buffer ends the parse rather than being trusted (AGENTS.md §4).
+        if payload.len() - at < 3 {
+            return None;
+        }
+        let tag = payload[at];
+        let len = ((payload[at + 1] as usize) << 8) | payload[at + 2] as usize;
+        at += 3;
+        if payload.len() - at < len {
+            return None;
+        }
+        let value = &payload[at..at + len];
+        match tag {
+            STATE_GROUP_ID if len == GROUP_ID_LEN => {
+                let mut out = [0u8; GROUP_ID_LEN];
+                out.copy_from_slice(value);
+                id = Some(out);
+            }
+            STATE_KEY if len == GROUP_KEY_LEN => {
+                let mut out = [0u8; GROUP_KEY_LEN];
+                out.copy_from_slice(value);
+                key = Some(out);
+            }
+            STATE_EPOCH if len == 4 => {
+                epoch = Some(u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+            }
+            STATE_NAME if !value.is_empty() => name = Some(value),
+            _ => {}
+        }
+        at += len;
+    }
+    Some(State {
+        id: id?,
+        key: key?,
+        epoch: epoch.unwrap_or(0),
+        name: &name?[..core::cmp::min(name?.len(), MAX_GROUP_NAME)],
+    })
+}
+
 /// Build an unsigned `0x25` frame around an envelope payload.
 pub fn build_frame(
     sender: &[u8; 8],

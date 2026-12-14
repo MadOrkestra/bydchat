@@ -1,5 +1,40 @@
 # STATUS — read this first
 
+# STATUS — read this first
+
+**Last updated:** 2026-12-14 (night session). **Displays, board-to-board link and DMs all work
+on the bench.** The white screens were a build-flag mistake, now structural: the panel init is
+in the per-MAC `BOARDS` table (`Panel::Cyd2Usb` for green and black, `Ili9341` for yellow), so
+one binary cannot be built with the wrong panel any more — measured on the glass with
+`ui_demo`, both CYD2USB boards paint with the `Cyd2Usb` start-up and stay white under the
+generic ILI9341 sequence (`bringup-log.md` §6ze).
+
+**c1 ↔ c2 now link directly and exchange encrypted DMs.** Verified on hardware 2026-12-14:
+`dmto` on c1 sealed an 84-byte `0x11`, c2 decrypted it (`pm: … text="hello-from-c1"`), answered
+with the delivered receipt, and its screen repainted immediately (`ui: repaint` right after the
+`pm:` line — the new-message repaint is driven by a `UI_GEN` counter the BLE tasks bump, so the
+open chat updates without a tap). Three transport bugs were behind the old "NoSession" DMs:
+the XX tie-break starved the board whose peer id sorts highest (it never dialled, so it never
+had a session); the phone's rotating BLE address defeated the address-keyed link table, so a
+second link to the same peer took both controller slots; and a dial that never completes wedged
+the central role forever. All three are fixed in `p5` (identity dedupe by peer id, a discovery
+table `SEEN` because the scan reports each address only once, a 10 s dial timeout, advertising
+withdrawn while an initiator is armed — the ESP32 controller asserts in `llc.c` otherwise).
+Retransmitted DMs are shown once (`SEEN_DM` ring of (sender, message id)); the delivered receipt
+still goes out on every copy.
+
+**Group discovery takes names now.** The inner `0x06`/`0x07` group state is decoded
+(`group::decode_state`, host-tested): group id, name and epoch key land in the node's key table
+and the name in a firmware-side label table, so the dropdown shows `#yolo` instead of `=7A7A`.
+The creator signature is deliberately not verified yet (the sender is authenticated by the Noise
+session the invite arrived in; a wrong key only yields frames that fail their own AEAD tag) —
+that check, with the roster it needs, is the next step.
+
+Open: the phone's own link to a board still drops within ~30 s when both boards are in the room
+(the app reports the board "reachable on mesh" but unverified until an XX with it completes);
+`inflated` frames grow the heap a little per frame on the board that relays them (unexplained);
+long messages elide instead of wrapping; unread counts are marks, not numbers.
+
 **Last updated:** 2026-12-14 (late session). **The P7 UI is rebuilt and in the live client.**
 `crates/cyd-ui` now owns the whole screen — layout table, hit-testing, drawing — on
 proportional U8g2 fonts (Boutique Bitmap 9×9, chosen on the glass from an eight-font sheet),

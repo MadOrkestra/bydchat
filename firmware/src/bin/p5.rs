@@ -102,6 +102,7 @@ extern crate alloc;
 use bitchat_node::{Clock, Event, Identity, Node};
 use bitchat_proto::{fragment, frame, inner, private_message, signing};
 use bt_hci::param::FilterDuplicates;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -213,6 +214,15 @@ const ANNOUNCE_PERIOD: Duration = Duration::from_secs(30);
 /// drains the relay slot. Also `p3`'s value.
 const POLL_PERIOD: Duration = Duration::from_millis(200);
 
+/// How long the radio is left alone before an initiator starts, so a peer's `CONNECT_IND` that is
+/// already on the air is processed first (see [`DIAL_PENDING`]).
+const DIAL_SETTLE: Duration = Duration::from_millis(500);
+
+/// Longest a dial may take before it is cancelled. A connect to a peer that is advertising
+/// completes in well under a second; ten seconds is the supervision timeout's territory, and
+/// anything longer is the controller leaving the initiator pending (see `central_role`).
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// One received frame. A peer's frame arrives as a single write (peripheral link) or a
 /// single notification (central link); the largest either can be is the characteristic
 /// value, hence 512 plus slack — the slack exists to *detect* an over-long write rather than
@@ -317,6 +327,12 @@ struct Board {
     generation: u8,
     /// Raw XPT2046 ranges, measured by `p2` (`docs/bringup-log.md` §2).
     cal: [u16; 4],
+    /// Which panel controller init this board needs. In the table for the same reason as the
+    /// nickname: it used to be a build flag (`BITCHAT_PANEL=cyd2usb`), and a build that forgot it
+    /// left the desk boards white with the backlight on (2026-12-14). Measured on the glass with
+    /// `ui_demo`: both CYD2USB boards (green and black) paint with the `Cyd2Usb` start-up and stay
+    /// white under the generic ILI9341 sequence; the yellow board is the other way round.
+    panel: cyd_board::display::Panel,
 }
 
 /// Parse a build-time override (`BITCHAT_IDENTITY_GEN=3`), or `None` when it is absent or is
@@ -352,6 +368,7 @@ const BOARDS: [Board; 3] = [
         nickname: "c1",
         generation: 3,
         cal: [608, 3494, 484, 3624],
+        panel: cyd_board::display::Panel::Cyd2Usb,
     },
     // black, /dev/ttyUSB1
     Board {
@@ -359,6 +376,7 @@ const BOARDS: [Board; 3] = [
         nickname: "c2",
         generation: 4,
         cal: [481, 3416, 469, 3513],
+        panel: cyd_board::display::Panel::Cyd2Usb,
     },
     // yellow, the desk board: keeps the identity it has always had
     Board {
@@ -366,6 +384,7 @@ const BOARDS: [Board; 3] = [
         nickname: "cyd",
         generation: 2,
         cal: [549, 3519, 495, 3390],
+        panel: cyd_board::display::Panel::Ili9341,
     },
 ];
 
@@ -459,6 +478,10 @@ struct Stats {
     /// with different MTUs and different peers.
     slot_up: [bool; ROLE_SLOTS],
     slot_mtu: [u16; ROLE_SLOTS],
+    /// The BLE address each slot is serving. A peer id only becomes known *after* a link is up (an
+    /// announce or a handshake), so the pair (peer id, address) is only learnable here — and that
+    /// pair is what [`PEER_ADDR`] exists for.
+    slot_addr: [Option<Address>; ROLE_SLOTS],
     /// Connect attempts and their outcome.
     connects: u32,
     connect_failures: u32,
@@ -509,6 +532,7 @@ impl Stats {
             adv_matches: 0,
             slot_up: [false; ROLE_SLOTS],
             slot_mtu: [0; ROLE_SLOTS],
+            slot_addr: [None; ROLE_SLOTS],
             connects: 0,
             connect_failures: 0,
             disconnects: 0,
@@ -678,16 +702,27 @@ fn panel_calibration() -> [u16; 4] {
     if n == 4 { out } else { fallback }
 }
 
-const PANEL: cyd_board::display::Panel = match option_env!("BITCHAT_PANEL") {
-    Some(v) => {
-        if matches!(v.as_bytes(), b"cyd2usb" | b"CYD2USB") {
-            cyd_board::display::Panel::Cyd2Usb
-        } else {
-            cyd_board::display::Panel::Ili9341
-        }
+/// This board's panel init: the table first, the build flag only for a board the table does not
+/// know (a new unit, before its first probe).
+fn panel() -> cyd_board::display::Panel {
+    match board_entry() {
+        Some(board) => board.panel,
+        None => panel_from_env(),
     }
-    None => cyd_board::display::Panel::Ili9341,
-};
+}
+
+const fn panel_from_env() -> cyd_board::display::Panel {
+    match option_env!("BITCHAT_PANEL") {
+        Some(v) => {
+            if matches!(v.as_bytes(), b"cyd2usb" | b"CYD2USB") {
+                cyd_board::display::Panel::Cyd2Usb
+            } else {
+                cyd_board::display::Panel::Ili9341
+            }
+        }
+        None => cyd_board::display::Panel::Ili9341,
+    }
+}
 
 /// One line of the on-screen message log. `target` is the conversation it belongs to, so a
 /// room, a direct chat and a group each show their own messages instead of one mixed stream.
@@ -730,6 +765,55 @@ type ChannelTag = ([u8; 24], usize);
 /// #channel rooms seen in received public posts, so they become selectable too.
 static CHANNELS: NonReentrantMutex<([ChannelTag; 4], usize)> =
     NonReentrantMutex::new(([([0u8; 24], 0); 4], 0));
+
+/// Group names from invites (`0x06`/`0x07`), which is the only place a name ever comes from: the
+/// `0x25` envelope carries the group id in the clear and nothing else. The name lives here and not
+/// in `bitchat_node::Group` because it is display state and `Node` is a stack temporary with a
+/// 12 KiB budget (see `the_node_fits_the_stack_that_has_to_hold_a_temporary_of_it`).
+/// One `(group id, name, name length)` row; see [`GROUP_NAMES`].
+type GroupNameRow = ([u8; 16], [u8; bitchat_node::group::MAX_GROUP_NAME], usize);
+
+static GROUP_NAMES: NonReentrantMutex<[GroupNameRow; 4]> =
+    NonReentrantMutex::new([([0u8; 16], [0u8; bitchat_node::group::MAX_GROUP_NAME], 0); 4]);
+
+fn remember_group_name(id: [u8; 16], name: &[u8]) {
+    GROUP_NAMES.with(|table| {
+        let len = core::cmp::min(name.len(), bitchat_node::group::MAX_GROUP_NAME);
+        let slot = match table.iter_mut().find(|(gid, _, _)| *gid == id) {
+            Some(entry) => entry,
+            None => match table.iter_mut().find(|(gid, _, _)| *gid == [0u8; 16]) {
+                Some(entry) => entry,
+                None => return,
+            },
+        };
+        slot.1[..len].copy_from_slice(&name[..len]);
+        slot.2 = len;
+    });
+}
+
+fn group_name(id: [u8; 16]) -> Option<alloc::string::String> {
+    GROUP_NAMES.with(|table| {
+        table
+            .iter()
+            .find(|(gid, _, len)| *gid == id && *len > 0)
+            .map(|(_, name, len)| {
+                alloc::string::String::from_utf8_lossy(&name[..*len]).into_owned()
+            })
+    })
+}
+
+/// Bumped whenever something the screen shows has changed without a message arriving (a group
+/// invite naming a room, an unread mark). The screen task polls it, because a message can land in
+/// another task and there is no cross-task wake-up here.
+static UI_GEN: AtomicU32 = AtomicU32::new(0);
+
+fn ui_wake() {
+    UI_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn ui_generation() -> u32 {
+    UI_GEN.load(Ordering::SeqCst)
+}
 
 /// Record one delivered message for the screen, in the conversation it belongs to.
 fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
@@ -781,6 +865,7 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         log.next = (log.next + 1) % log.lines.len();
     });
     unread_note(target);
+    ui_wake();
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1058,11 @@ fn set_link(link: LinkId, up: bool, mtu: u16) -> u8 {
 
 fn set_mtu(link: LinkId, mtu: u16) {
     stats(|s| s.slot_mtu[link.index()] = mtu);
+}
+
+/// Record (or clear) the address a slot is serving.
+fn set_link_addr(link: LinkId, addr: Option<Address>) {
+    stats(|s| s.slot_addr[link.index()] = addr);
 }
 
 /// How many links are currently up (0, 1 or 2 — [`CONNECTIONS_MAX`]).
@@ -1213,6 +1303,39 @@ static HANDSHAKE_RETRY: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new(
 /// Sequence number for the message ids of our auto-replies, so each reply is its own message.
 static REPLY_SEQ: NonReentrantMutex<u32> = NonReentrantMutex::new(0);
 
+/// The last few private message ids we have already shown, so a retransmission does not become a
+/// second bubble.
+///
+/// A stock app re-sends a `0x11` until its `delivered` receipt comes back, and on a slow link that
+/// means the recipient decrypts the same message several times — on 2026-12-14 one "boom" from the
+/// phone appeared three times on the board (`docs/bringup-log.md` §6ze). The wire has an id for
+/// exactly this (TLV `0x00`, the value the receipt echoes), so the screen keys on it: a message id
+/// already shown is not shown again, while the receipt still goes out every time — the sender is
+/// asking, and silence is what makes it retransmit forever.
+const SEEN_DM_SLOTS: usize = 8;
+/// One shown message: who sent it and the message id they will echo in the receipt.
+type DmKey = ([u8; 8], [u8; 16]);
+/// Ring of shown ids plus the write cursor.
+type SeenDm = ([DmKey; SEEN_DM_SLOTS], usize);
+
+/// Is this message one we have already displayed? Records it when it is new.
+fn seen_dm_first_time(from: [u8; 8], id: &[u8], id_len: usize) -> bool {
+    let mut key_id = [0u8; 16];
+    let n = core::cmp::min(id_len, key_id.len());
+    key_id[..n].copy_from_slice(&id[..n]);
+    SEEN_DM.with(|(slots, cursor)| {
+        if slots.contains(&(from, key_id)) {
+            return false;
+        }
+        slots[*cursor % SEEN_DM_SLOTS] = (from, key_id);
+        *cursor += 1;
+        true
+    })
+}
+
+static SEEN_DM: NonReentrantMutex<SeenDm> =
+    NonReentrantMutex::new(([([0u8; 8], [0u8; 16]); SEEN_DM_SLOTS], 0));
+
 /// Encrypted frames that arrived while no usable session existed (fresh boot, or the peer
 /// re-handshaking mid-link), parked so that the session which comes up a moment later can
 /// still open them. The stock app covers this gap by re-sending stored packets; this board
@@ -1397,6 +1520,137 @@ static LAST_SESSION: NonReentrantMutex<Option<([u8; 8], LinkId)>> = NonReentrant
 /// ambiguous. `dmc`/`dmp` name the direction and the slot is where the frame then goes.
 static SESSION_PEERS: NonReentrantMutex<[Option<[u8; 8]>; ROLE_SLOTS]> =
     NonReentrantMutex::new([None; ROLE_SLOTS]);
+
+/// How many (peer id, BLE address) pairs are remembered. A bench has three peers at most (two
+/// boards and a phone), so four entries is one spare.
+const PEER_ADDR_SLOTS: usize = 4;
+
+/// Which BLE address each peer id last used.
+///
+/// A stock phone re-connects under a fresh resolvable-random address, so the peripheral-role
+/// `linked` table — keyed by address — cannot tell "the phone again" from "a new peer". Bench
+/// 2026-12-14: c1 held `peripheral0` and `peripheral1`, *both* the phone under two addresses,
+/// `central0=down`, and c2's advert was never dialled, so the board-to-board link the test needs
+/// was never attempted. Peer ids are public and stable (they key every announce), so they are the
+/// key; the address is only the hint that lets the scan side stop re-dialling a peer it already
+/// talks to, and that lets a second link be recognised for what it is.
+/// One `(peer id, address)` entry; see [`PEER_ADDR`].
+type PeerAddr = (Option<[u8; 8]>, Option<Address>);
+
+static PEER_ADDR: NonReentrantMutex<[PeerAddr; PEER_ADDR_SLOTS]> =
+    NonReentrantMutex::new([(None, None); PEER_ADDR_SLOTS]);
+
+/// Slots whose peer turned out to be one another link already serves.
+///
+/// The event handler is where a peer id first becomes known, but it does not own the connection, so
+/// it cannot hang the link up itself — it raises this flag and the link's own loop disconnects,
+/// which is the only place the handle exists.
+static DUPLICATE: NonReentrantMutex<[bool; ROLE_SLOTS]> =
+    NonReentrantMutex::new([false; ROLE_SLOTS]);
+
+/// Remember the address a peer id came from (or update it when the peer rotates its address).
+fn remember_peer_addr(peer: [u8; 8], addr: Address) {
+    PEER_ADDR.with(|table| {
+        if let Some(entry) = table.iter_mut().find(|entry| entry.0 == Some(peer)) {
+            entry.1 = Some(addr);
+            return;
+        }
+        if let Some(entry) = table.iter_mut().find(|entry| entry.0.is_none()) {
+            *entry = (Some(peer), Some(addr));
+        }
+    });
+}
+
+fn peer_for_addr(addr: Address) -> Option<[u8; 8]> {
+    PEER_ADDR.with(|table| {
+        table
+            .iter()
+            .find(|entry| entry.1 == Some(addr))
+            .and_then(|entry| entry.0)
+    })
+}
+
+/// The peer id behind `addr` when a session with it already exists: dialling it again would be the
+/// duplicate link [`PEER_ADDR`] describes.
+fn addr_has_session(addr: Address) -> Option<[u8; 8]> {
+    let peer = peer_for_addr(addr)?;
+    match node(|n| n.session(&peer).is_some()) {
+        Some(true) => Some(peer),
+        _ => None,
+    }
+}
+
+/// How many matching advertisers are remembered.
+const SEEN_SLOTS: usize = 4;
+
+/// Advertisers heard announcing the bitchat service, with the time they were last heard.
+///
+/// The scan reports an address once (`FilterDuplicates::Enabled`) and the handler used to queue only
+/// the first match, so a peer whose advert arrived while a link to it was up was dropped for the
+/// rest of the run: c1 saw c2 once, skipped it as "already linked", and never dialled it again
+/// (bench, 2026-12-14 — `adv_match=1 linked_skips=1 central0=down` for a whole run). Discovery is
+/// therefore a table that remembers, and the central role picks a candidate out of it.
+static SEEN: NonReentrantMutex<[(Option<Address>, u64); SEEN_SLOTS]> =
+    NonReentrantMutex::new([(None, 0); SEEN_SLOTS]);
+
+fn seen_record(addr: Address) {
+    SEEN.with(|table| {
+        let now = boot_ms();
+        if let Some(entry) = table.iter_mut().find(|entry| entry.0 == Some(addr)) {
+            entry.1 = now;
+            return;
+        }
+        if let Some(entry) = table.iter_mut().find(|entry| entry.0.is_none()) {
+            *entry = (Some(addr), now);
+            return;
+        }
+        // Full: replace the stalest entry, so a fixed table still follows the room.
+        let mut stalest = 0;
+        for (index, entry) in table.iter().enumerate() {
+            if entry.1 < table[stalest].1 {
+                stalest = index;
+            }
+        }
+        table[stalest] = (Some(addr), now);
+    });
+}
+
+/// The first remembered advertiser that is worth a dial: not linked, and not a peer we already have
+/// a session with (the address behind that peer is [`PEER_ADDR`]'s business).
+fn pick_dialable() -> Option<Address> {
+    SEEN.with(|table| {
+        table
+            .iter()
+            .filter_map(|entry| entry.0)
+            .find(|addr| !is_linked(*addr) && addr_has_session(*addr).is_none())
+    })
+}
+
+fn mark_duplicate_link(link: LinkId) {
+    DUPLICATE.with(|flags| flags[link.index()] = true);
+}
+
+/// Take the flag for `link`, so the disconnect below is logged exactly once.
+fn take_duplicate_link(link: LinkId) -> bool {
+    DUPLICATE.with(|flags| core::mem::replace(&mut flags[link.index()], false))
+}
+
+/// Whether the central role is about to start an initiator.
+///
+/// The ESP32's link layer cannot arm an initiator while a peer's `CONNECT_IND` is being processed:
+/// it takes `ASSERT_PARAM(0 0)` in `llc.c` and the whole controller halts (`Illegal` exception,
+/// bench 2026-12-14 — `docs/bringup-log.md` §6ze, upstream IDFGH-18923). Advertising is therefore
+/// withdrawn for the duration of a dial, and the dial waits a moment first so a connection that is
+/// already on the air can complete.
+static DIAL_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn set_dial_pending(pending: bool) {
+    DIAL_PENDING.store(pending, Ordering::SeqCst);
+}
+
+fn dial_pending() -> bool {
+    DIAL_PENDING.load(Ordering::SeqCst)
+}
 
 /// A frame the console queued, waiting for the link loop that owns its link.
 struct Outbound {
@@ -1895,14 +2149,24 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     return Action::Nothing;
                 }
             };
-            ui_push(Target::Dm(from), from, &text[..n]);
-            p5!(
-                "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
-                from,
-                kind,
-                len,
-                ascii(&text[..n])
-            );
+            if seen_dm_first_time(from, &message_id, id_len) {
+                ui_push(Target::Dm(from), from, &text[..n]);
+                p5!(
+                    "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
+                    from,
+                    kind,
+                    len,
+                    ascii(&text[..n])
+                );
+            } else {
+                // A retransmission: the sender has not seen our receipt yet. Show it once, but
+                // still answer below, otherwise the phone keeps re-sending.
+                p5!(
+                    "pm: from={:02x?} id={:02x?} is a retransmission — already shown, receipt goes again",
+                    from,
+                    &message_id[..id_len]
+                );
+            }
             // Answer a text DM with a text DM — a **bench** feature, behind `BITCHAT_DEV=1`.
             // It exists so the send path is exercised over the air and the phone's chat shows a
             // message from us; a shipped build stays silent and only acknowledges delivery.
@@ -2030,6 +2294,42 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 yes_no(new),
                 sessions
             );
+            // Our own announce, relayed back by a peer: tabling it would start a handshake with
+            // ourselves, which is what c2 did on the bench (2026-12-14 — `noise: starting XX with
+            // cb52…` on the board whose own peer id *is* cb52…). Relayed announces are legitimate,
+            // so it is only the local consequences that are skipped.
+            if node(|n| n.peer_id()) == Some(peer) {
+                p5!(
+                    "peer: {:02x?} is our own announce coming back — not a peer, not dialled",
+                    peer
+                );
+                return match relay {
+                    Some(_) => Action::Relay(received),
+                    None => Action::Nothing,
+                };
+            }
+            // Identity dedupe, first half: learn which address this peer id answers on, and notice
+            // when the link we heard it on is a *second* link to a peer another slot already
+            // serves. The phone reconnects under a fresh resolvable-random address, so the
+            // address-keyed `linked` table cannot see that; the second link then holds one of the
+            // controller's two links for nothing (bench, 2026-12-14 — see [`PEER_ADDR`]).
+            let index = link.index();
+            if let Some(addr) = stats(|s| s.slot_addr[index]) {
+                remember_peer_addr(peer, addr);
+            }
+            let duplicate = SESSION_PEERS.with(|served| {
+                served
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, served)| slot != index && *served == Some(peer))
+            });
+            if duplicate {
+                mark_duplicate_link(link);
+                p5!(
+                    "peer: {:02x?} is already served on another link — hanging this duplicate link up (its frames stop here)",
+                    peer
+                );
+            }
             // Start an XX with a peer we have just met, and only then: a session is what a
             // private message needs, the handshake is symmetric by design (research/03 §7
             // point 8), and waiting for the phone to begin one means nothing happens until its
@@ -2049,7 +2349,20 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // phone session and never initiated with c1, c1 refused because its peer id sorts
             // higher, and the c1↔c2 link carried announces but no session.
             let no_session_with_peer = node(|n| n.session(&peer).is_none()).unwrap_or(true);
-            if INITIATE_XX && no_session_with_peer && (new || due) && should_dial(&peer) {
+            // The tie-break above is a tie-break between two nodes that both *can* dial. A stock
+            // app cannot: it only ever answers an XX, so waiting for the peer whose ID sorts lower
+            // to open one waits forever. It announced twice on this link with no session starting,
+            // which is the whole evidence available, so that is when the tie-break is dropped —
+            // and the peer orders the handshake by the same rule, so no new frame or flag is
+            // needed. Bench 2026-12-14: c1's peer id sorts above both the phone's and c2's, so c1
+            // sat with `sessions=0` for a whole run and every DM it tried died with NoSession.
+            let peer_is_silent = !new && due;
+            if INITIATE_XX
+                && no_session_with_peer
+                && !duplicate
+                && (new || due)
+                && (should_dial(&peer) || peer_is_silent)
+            {
                 let mut ephemeral = [0u8; 32];
                 Rng::new().read(&mut ephemeral);
                 // `wall_ms()`, not our uptime: a stock peer drops a frame stamped outside
@@ -2075,6 +2388,31 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 Some(_) => Action::Relay(received),
                 None => Action::Nothing,
             }
+        }
+        Event::GroupState {
+            from,
+            group_id,
+            epoch,
+            name_len,
+        } => {
+            // An invite (0x06) or a key update (0x07): the group is now in the key table, so its
+            // `0x25` traffic is readable, and `out[..name_len]` carries the name it was given. This
+            // is the only path by which a board learns a group exists *by name* — before it, a
+            // group the phone had put us in showed up as `=7A7A` or not at all.
+            let name = &out[..core::cmp::min(name_len, out.len())];
+            remember_group_name(group_id, name);
+            // A new room is something to look at: same mark as an unread message, so the header dot
+            // and the dropdown's `*` say "there is a room you have not opened".
+            unread_note(Target::Group(group_id));
+            ui_wake();
+            p5!(
+                "group: invite from={:02x?} group={:02x?} epoch={} name=\"{}\"",
+                from,
+                group_id,
+                epoch,
+                ascii(name)
+            );
+            Action::Nothing
         }
         Event::Left { peer } => {
             p5!("peer: {:02x?} said goodbye (frame type 0x03)", peer);
@@ -2574,6 +2912,12 @@ impl EventHandler for Events {
                 continue;
             }
             let matches = adv_has_service(report.data, &SERVICE_UUID_LE);
+            if matches {
+                // Remember it whether or not it is diallable *now*: the scan will not report this
+                // address again (`FilterDuplicates::Enabled`), so the table is the only place a
+                // later dial can come from.
+                seen_record(addr);
+            }
 
             let (first_match, seen) = stats(|s| {
                 s.adv_reports += 1;
@@ -2821,8 +3165,14 @@ async fn main(_spawner: Spawner) {
         .with_sck(peripherals.GPIO14)
         .with_mosi(peripherals.GPIO13);
         let mut display = Display::new(lcd_spi, dc, cs);
+        let panel = panel();
+        p5!(
+            "ui: panel init {:?} for mac={:02x?}",
+            panel,
+            esp_hal::efuse::base_mac_address().as_bytes()
+        );
         display.init(&DisplayConfig {
-            panel: PANEL,
+            panel,
             ..DisplayConfig::default()
         });
         let t_cs = Output::new(peripherals.GPIO33, Level::High, OutputConfig::default());
@@ -3457,14 +3807,26 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
         };
         out.push((Target::Dm(id), label, String::from("direct")));
     }
-    let groups: alloc::vec::Vec<[u8; 16]> =
-        node(|n| n.group_ids().copied().collect()).unwrap_or_default();
-    for id in groups {
-        out.push((
-            Target::Group(id),
-            alloc::format!("={:02X}{:02X}", id[0], id[1]),
-            String::from("group"),
-        ));
+    // Groups we can read, then groups we only heard of (their id travels in the clear in a `0x25`
+    // envelope). A room is named by its invite; without one it is shown by id, and a room we have no
+    // key for cannot be sent to at all (`ui_send` refuses) — that difference is the `no key` detail.
+    let groups: alloc::vec::Vec<([u8; 16], bool)> = node(|n| {
+        n.seen_group_ids()
+            .map(|(id, readable)| (*id, readable))
+            .collect()
+    })
+    .unwrap_or_default();
+    for (id, readable) in groups {
+        let label = match group_name(id) {
+            Some(name) if !name.is_empty() => alloc::format!("#{}", name),
+            _ => alloc::format!("#{:02X}{:02X}", id[0], id[1]),
+        };
+        let detail = if readable {
+            String::from("group")
+        } else {
+            String::from("no key")
+        };
+        out.push((Target::Group(id), label, detail));
     }
     out.truncate(ROOM_ROWS);
     out
@@ -3764,7 +4126,17 @@ async fn ui_loop(
     let mut was_pressed = false;
     let mut caret_on = true;
     let mut last_blink = Instant::now();
+    let mut seen_generation = ui_generation();
     loop {
+        // Anything the other tasks changed for the screen (a delivered message, an unread mark, a
+        // group invite naming a room) bumps [`UI_GEN`]. Without this the chat only repainted on a
+        // tap or a send, so a message that arrived while its conversation was open sat unseen on
+        // the wire until the user touched the screen (2026-12-14).
+        let generation = ui_generation();
+        if generation != seen_generation {
+            seen_generation = generation;
+            dirty = true;
+        }
         if dirty {
             let t = Instant::now();
             ui_draw(&mut display, &layout, dropdown);
@@ -3967,7 +4339,7 @@ async fn accept_peripheral<'d>(
     // Wait, rather than advertise into a host that cannot serve the connection: with the phone on
     // slot 0 and a central link up, every link is taken and advertising would only invite a peer to
     // time out.
-    while !stats(|s| s.can_offer(link)) {
+    while !stats(|s| s.can_offer(link)) || dial_pending() {
         Timer::after(POLL_PERIOD).await;
     }
 
@@ -4003,13 +4375,28 @@ async fn accept_peripheral<'d>(
     // A plain `accept()`: it returns when a peer connects, or with an error if the advertiser is
     // stopped underneath us (`advertiser.accept` consumes the handle, and its `Drop` cancels
     // advertising). Both outcomes send the caller back here, which re-checks the gate first.
-    let connection = match advertiser.accept().await {
-        Ok(connection) => connection,
-        Err(e) => {
+    // The offer is withdrawn as soon as the central role wants the radio for a dial (see
+    // [`DIAL_PENDING`]). Dropping the `Advertiser` cancels advertising, and the gate above keeps it
+    // cancelled until the dial is over, so the two roles never arm at the same time.
+    let until_dial = async {
+        while !dial_pending() {
+            Timer::after(POLL_PERIOD).await;
+        }
+    };
+    let connection = match select(advertiser.accept(), until_dial).await {
+        Either::First(Ok(connection)) => connection,
+        Either::First(Err(e)) => {
             p5!(
                 "adv: accept ended on peripheral slot {}: {:?}; advertising again",
                 slot,
                 e
+            );
+            return None;
+        }
+        Either::Second(()) => {
+            p5!(
+                "adv: withdrawing the offer for peripheral slot {} — the central role is dialling",
+                slot
             );
             return None;
         }
@@ -4081,6 +4468,7 @@ async fn serve_peripheral_link(
     // still allows one ACL per peer, which is what the scan side consults before dialling.
     mark_linked(peer);
     let links = set_link(link, true, connection.att_mtu());
+    set_link_addr(link, Some(peer));
     p5!(
         "link up: role=peripheral slot={} peer={:?} mtu={} (ATT default until the peer exchanges) links={}",
         link.slot_of(),
@@ -4102,6 +4490,7 @@ async fn serve_peripheral_link(
                 e
             );
             set_link(link, false, 0);
+            set_link_addr(link, None);
             unmark_linked(peer);
             return;
         }
@@ -4128,6 +4517,15 @@ async fn serve_peripheral_link(
     let mut mtu_seen = 0;
 
     let reason = loop {
+        // Identity dedupe, second half: the event handler found that this link goes to a peer
+        // another slot already serves, and only this loop holds the handle to hang it up.
+        if take_duplicate_link(link) {
+            p5!(
+                "link: {} is a redundant link to a peer another slot serves — disconnecting",
+                link.label()
+            );
+            conn.raw().disconnect();
+        }
         let mtu = conn.raw().att_mtu();
         // The ATT MTU only moves when the *peer* sends ATT_EXCHANGE_MTU_REQ, and
         // trouble-host 0.8 raises no event for that exchange, so it is re-read on every
@@ -4407,6 +4805,7 @@ async fn serve_peripheral_link(
     };
 
     let links = set_link(link, false, 0);
+    set_link_addr(link, None);
     unmark_linked(peer);
     // The slot is free again, so it no longer has a session peer: leaving the old one in would make
     // `dmp` seal to a peer this slot no longer carries (the frame is dropped by `take_outbound`, but
@@ -4462,6 +4861,12 @@ async fn central_role(stack: &BtStack<'_>) {
             if let Some(candidate) = stats(|s| s.candidate) {
                 break candidate;
             }
+            // The scan reports each address once, so a match that arrived while its link was up is
+            // not queued again — take one from the discovery table instead.
+            if let Some(candidate) = pick_dialable() {
+                stats(|s| s.candidate = Some(candidate));
+                break candidate;
+            }
             Timer::after(POLL_PERIOD).await;
         };
 
@@ -4487,6 +4892,18 @@ async fn central_role(stack: &BtStack<'_>) {
             continue;
         }
 
+        // Identity dedupe, third half: do not dial an address we know belongs to a peer we already
+        // have a session with. That is how the phone's rotated address used to take both slots.
+        if let Some(peer) = addr_has_session(candidate) {
+            stats(|s| s.candidate = None);
+            p5!(
+                "connect: {:?} is the address {:02x?} last used and we already have a session with it — not dialling",
+                candidate,
+                peer
+            );
+            continue;
+        }
+
         let connect_config = ConnectConfig {
             scan_config: ScanConfig {
                 active: false,
@@ -4500,7 +4917,37 @@ async fn central_role(stack: &BtStack<'_>) {
             connect_params: RequestedConnParams::default(),
         };
 
-        match central.connect(&connect_config).await {
+        // Arm the gate (see [`DIAL_PENDING`]) and let the radio settle: a peer's `CONNECT_IND`
+        // that is already on the air must be processed before our initiator starts, or the
+        // controller asserts and halts. Advertising is withdrawn in that window, which is the
+        // other half of the same rule.
+        set_dial_pending(true);
+        Timer::after(DIAL_SETTLE).await;
+        // A dial that never completes must not wedge the role: `connect()` waits for a
+        // *central-role* connection event whose address matches the accept list, and on this
+        // controller that event can stay pending forever while the peer side already has the
+        // link (bench, 2026-12-14: c2 dialled c1, c1 logged `peripheral slot=0` from c2, c2's
+        // `connect()` never returned, and its scan never resumed). Dropping the future cancels
+        // the initiator, so the timeout is the only way out.
+        let dialled = select(central.connect(&connect_config), Timer::after(DIAL_TIMEOUT)).await;
+        set_dial_pending(false);
+        let dialled = match dialled {
+            Either::First(result) => result,
+            Either::Second(()) => {
+                stats(|s| {
+                    s.connect_failures += 1;
+                    s.candidate = None;
+                });
+                p5!(
+                    "connect: {:?} did not complete within {:?} — the initiator is cancelled and the next candidate is tried",
+                    candidate,
+                    DIAL_TIMEOUT
+                );
+                Timer::after(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        match dialled {
             Ok(conn) => {
                 let peer = conn.peer_address();
                 let role = conn.role();
@@ -4510,6 +4957,7 @@ async fn central_role(stack: &BtStack<'_>) {
                 });
                 mark_linked(peer);
                 let links = set_link(LinkId::central(0), true, conn.att_mtu());
+                set_link_addr(LinkId::central(0), Some(peer));
                 p5!(
                     "link up: role=central slot=0 peer={:?} our_role={:?} mtu={} (before the exchange) links={}",
                     peer,
@@ -4522,6 +4970,7 @@ async fn central_role(stack: &BtStack<'_>) {
                 let remote_terminated = serve_central_link(stack, &conn).await;
 
                 let links = set_link(LinkId::central(0), false, 0);
+                set_link_addr(LinkId::central(0), None);
                 unmark_linked(peer);
                 SESSION_PEERS.with(|slots| slots[LinkId::central(0).index()] = None);
                 stats(|s| s.disconnects += 1);
@@ -4738,6 +5187,15 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
         // has usually already finished, so anything else hides the very change it watches for.
         let mut mtu_seen = 0;
         loop {
+            // Same rule as the peripheral loop: a second link to a peer another slot already
+            // serves costs one of the two controller links and buys nothing.
+            if take_duplicate_link(link) {
+                p5!(
+                    "link: central {} is a redundant link to a peer another slot serves — disconnecting",
+                    link.label()
+                );
+                conn.disconnect();
+            }
             let mtu = conn.att_mtu();
             if mtu != mtu_seen {
                 let first = mtu_seen == 0;

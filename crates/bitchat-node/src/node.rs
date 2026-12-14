@@ -141,6 +141,14 @@ pub enum Event {
         kind: u8,
         len: usize,
     },
+    /// A group state arrived inside a session: an invite (`0x06`) or a key update (`0x07`).
+    /// The group is now in the key table under this id, and `out[..name_len]` holds its name.
+    GroupState {
+        from: [u8; PEER_ID_LEN],
+        group_id: [u8; group::GROUP_ID_LEN],
+        epoch: u32,
+        name_len: usize,
+    },
     /// A frame that names us but cannot be handled (encrypted with no session, a handshake
     /// from a peer we were not expecting, an inner type that failed to parse).
     Unusable,
@@ -1026,6 +1034,39 @@ impl Node {
             };
         }
         out[..inner.body.len()].copy_from_slice(inner.body);
+        // A group invite (`0x06`) or key update (`0x07`) is creator-signed group state, and the
+        // only way a board ever learns a group's name and key: it arrives inside a session, so the
+        // sender is authenticated by the handshake that carried it. Upstream also verifies the
+        // roster signature before *changing* a group it already knows; this build takes the key and
+        // the name, which is what makes a group reachable at all (see `group::decode_state`).
+        let is_group_state = inner.kind == bitchat_proto::inner::TYPE_GROUP_INVITE
+            || inner.kind == bitchat_proto::inner::TYPE_GROUP_KEY_UPDATE;
+        if is_group_state && let Some(state) = group::decode_state(inner.body) {
+            let mut name_len = state.name.len();
+            if out.len() < name_len {
+                name_len = out.len();
+            }
+            out[..name_len].copy_from_slice(&state.name[..name_len]);
+            let group = group::Group::unnamed(state.id, state.key, state.epoch);
+            // An existing entry is replaced: a key update is a *new* epoch key for a group we
+            // already know, and keeping the old one would leave the group unreadable.
+            match self
+                .groups
+                .iter_mut()
+                .find(|slot| slot.as_ref().map(|g| g.id == state.id).unwrap_or(false))
+            {
+                Some(slot) => *slot = Some(group),
+                None => {
+                    self.join_group(group);
+                }
+            }
+            return Event::GroupState {
+                from: sender,
+                group_id: state.id,
+                epoch: state.epoch,
+                name_len,
+            };
+        }
         Event::Private {
             from: sender,
             kind: inner.kind,

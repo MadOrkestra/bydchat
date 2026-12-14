@@ -1304,6 +1304,62 @@ counts have a slot in the dropdown detail but nothing feeds it yet; the redraw a
 message repaints the whole screen rather than shifting the log by one row; a discovered group
 stays unreadable until the invite is decoded.
 
+## 6ze. Two-board bring-up on the CYD2USB pair: what actually blocked c1↔c2 (2026-12-14, night)
+
+All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6:85:75:9c`
+(/dev/ttyUSB1, c2), phone `e0:ab:b1:95:b8:fc:21:9b`, logs `/tmp/p5gD.log` + `/tmp/p5bD.log`.
+
+* **White screens were the panel build flag, not the panel.** `BITCHAT_PANEL` was a compile-time
+  choice and the daily builds forgot it, so both boards ran the generic ILI9341 start-up on ST7789
+  panels: backlight on, no image, while the firmware happily logged `ui: repaint 108 ms` and
+  answered touch taps (taps *were* in the log while the glass was white — that combination is how
+  it was told apart from a dead firmware). `ui_demo` flashed with each init settled it: green with
+  ILI9341 = white, black with CYD2USB = UI, and with the flag on both, both paint. The panel init
+  now lives in the per-MAC `BOARDS` table next to the nickname and calibration, so one binary
+  cannot be built wrong for a known board.
+* **The ESP32 controller halts when an initiator is armed while a `CONNECT_IND` is in flight.**
+  c2 died with `ASSERT_PARAM(0 0), in llc.c at line 135` (`Illegal` exception, no reboot) at the
+  moment it dialled c1 while the phone was connecting to it — upstream IDFGH-18923. Fix: the
+  advertiser is withdrawn for the duration of a dial (`DIAL_PENDING`) and the dial waits 500 ms
+  first, so an in-flight connection completes before our initiator starts.
+* **A dial that never completes wedges the central role forever.** c2 dialled c1, c1 logged
+  `peripheral slot=0` from c2, and c2's `central.connect()` never returned (no link-up, no error,
+  scan never resumed — `adv_seen` frozen at 8 for minutes). trouble-host's `connect()` selects on a
+  central-role connection event whose address matches the accept list; when that event does not
+  come, only a timeout can end it. Fix: 10 s `DIAL_TIMEOUT`, the dropped future cancels the
+  initiator, and the next candidate from `SEEN` is tried.
+* **The scan reports each address once** (`FilterDuplicates::Enabled`), and the old code queued
+  only the first matching advert — so a peer seen while already linked was never dialled again
+  (`adv_match=1 linked_skips=1 central0=down` all run). Fix: a `SEEN` table records every match
+  and `pick_dialable()` chooses from it.
+* **The phone's rotating random address defeats address-keyed dedupe.** c1 once held two
+  peripheral links that were both the phone (two addresses), leaving no controller slot for
+  c2. Fix: `PEER_ADDR` maps peer id → last address; a link whose announce reveals a peer another
+  link already serves is hung up (`DUPLICATE`), and an address known to belong to a peer we have
+  a session with is never dialled.
+* **The XX tie-break ("lower peer id dials") starves a board that only ever waits.** c1's peer id
+  sorts above both the phone's and c2's, so c1 sat at `sessions=0` for a whole run and every DM it
+  tried died with `NoSession` — while a stock app never initiates an XX at all. Fix: after a peer
+  has announced twice on a link with no session starting, the tie-break is dropped and we dial.
+* **A relayed copy of our own announce was tabled as a peer** (c2 started an XX with its own peer
+  id). Fix: an announce whose peer id equals ours is relayed but never acted on.
+* **Retransmitted DMs were displayed three times** (the app resends `0x11` until the delivered
+  receipt arrives). Fix: a `SEEN_DM` ring of (sender, message id); the receipt is still sent for
+  every copy.
+* **Group names.** The `0x25` envelope carries only the group id; the name and key travel in the
+  creator-signed inner `0x06`/`0x07` state, a TLV with tags `0x01` groupID(16), `0x02` name,
+  `0x03` key(32), `0x04` epoch(4) — `GroupStatePayload.FieldType` in upstream
+  `Services/Groups/GroupProtocol.swift` (read 2026-12-14). `group::decode_state` parses it
+  (lengths validated against the buffer, never trusted) and `Node` tables the key; the name goes
+  to a firmware-side label table because `Node` is a stack temporary with a 12 KiB budget. The
+  creator signature is **not** verified yet — the invite only reaches that code inside an
+  established Noise session, so the sender is authenticated, and a wrong key can only produce
+  group frames that fail their own AEAD tag. Host test:
+  `a_group_invite_inside_a_session_tables_the_group_by_name`.
+* **Verified working end to end:** c1 `dmto cb521c9d98e1dd6c hello-from-c1` → c2
+  `pm: … text="hello-from-c1"` → c2 delivered receipt → c1 `pm: delivered receipt …`, and c2's
+  screen repainted immediately (`ui: repaint 109 ms` after the `pm:` line).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
