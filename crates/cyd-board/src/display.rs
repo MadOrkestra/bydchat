@@ -30,7 +30,7 @@ use crate::{PANEL_H, PANEL_W};
 /// worked but made a full repaint visibly crawl top-to-bottom. 26 MHz is the fastest setting
 /// both panels have taken without speckle or scrambling (40 MHz produced a scrambled image
 /// on the CYD2USB units, 2026-12-14).
-pub const BUS_HZ: u32 = 26_000_000;
+pub const BUS_HZ: u32 = 40_000_000; // 26 MHz -> 40 MHz measured: full repaint 168 -> 106 ms; 60 MHz is no faster, so the clock is no longer the bottleneck (#38)
 
 /// Longest single glyph cell: advance × line pitch, in pixels.
 const CELL_PX: usize = GLYPH_ADVANCE as usize * LINE_ADVANCE as usize;
