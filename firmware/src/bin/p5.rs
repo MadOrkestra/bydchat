@@ -807,8 +807,19 @@ fn group_name(id: [u8; 16]) -> Option<alloc::string::String> {
 /// another task and there is no cross-task wake-up here.
 static UI_GEN: AtomicU32 = AtomicU32::new(0);
 
+/// Set when the change behind [`UI_GEN`] is a message in the conversation *on screen*: that needs
+/// the log repainted. Without it the change is only an unread mark, and the header band is enough —
+/// a full repaint for a dot is the whole-screen flash (bench, 2026-12-14).
+static UI_FULL: AtomicBool = AtomicBool::new(false);
+
 fn ui_wake() {
     UI_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Note that the change needs the log itself repainted (a message in the open conversation).
+fn ui_wake_full() {
+    UI_FULL.store(true, Ordering::SeqCst);
+    ui_wake();
 }
 
 fn ui_generation() -> u32 {
@@ -864,8 +875,13 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         log.lines[log.next] = Some(line);
         log.next = (log.next + 1) % log.lines.len();
     });
-    unread_note(target);
-    ui_wake();
+    if SELECTED.with(|s| *s) == target {
+        // The open conversation changed: the log has to be repainted, not just the header dot.
+        ui_wake_full();
+    } else {
+        unread_note(target);
+        ui_wake();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3502,6 +3518,9 @@ fn console_gdm(rest: &str) {
         id,
         queued
     );
+    if queued > 0 {
+        console_echo(Target::Group(id), text);
+    }
 }
 
 /// Post to the public channel: `pub [#channel] <text>`.
@@ -3536,6 +3555,8 @@ fn console_pub(rest: &str) {
             return;
         }
     }
+    // The screen shows what was typed; the wire gets the digest only (public rule).
+    console_echo(Target::Public, rest);
     let digest = bitchat_node::Digest::of(text.as_bytes());
     let mut body = [0u8; 1 + 24 + 1 + bitchat_node::public::DIGEST_LEN];
     let mut body_len = 0;
@@ -3592,6 +3613,14 @@ fn console_pub(rest: &str) {
 /// Seal a DM to an explicit peer id and queue it on any live link — the frame's recipient field
 /// is what routes it, so with two links up the mesh relays it to the peer that is not on the
 /// link it leaves on.
+/// Local echo for a console send: the on-screen log then reads as both halves of the
+/// conversation. What is *typed* is drawn on our own screen only — what leaves the board is
+/// unchanged (a digest for anything public), same rule as `ui_send`'s echo.
+fn console_echo(target: Target, body: &str) {
+    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+    ui_push(target, ours, body.as_bytes());
+}
+
 fn console_dm_to(peer: [u8; 8], body: &str) {
     // Prefer the link that actually carries that peer: a DM sealed for the phone must leave
     // on the phone's link, not on the board-to-board link (where it would only be relayed —
@@ -3633,6 +3662,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
                     peer,
                     link.label()
                 );
+                console_echo(Target::Dm(peer), &body[..end]);
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
             }
@@ -3680,6 +3710,7 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
                     peer,
                     link.label()
                 );
+                console_echo(Target::Dm(peer), &body[..end]);
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
             }
@@ -4082,17 +4113,6 @@ fn ui_send() -> bool {
     true
 }
 
-static UI_SEEN: NonReentrantMutex<usize> = NonReentrantMutex::new(0);
-
-fn ui_log_changed() -> bool {
-    let next = UI_LOG.with(|log| log.next);
-    UI_SEEN.with(|s| {
-        let old = *s;
-        *s = next;
-        old != next
-    })
-}
-
 /// The P7 loop: draw, poll the touchscreen, redraw only what changed.
 async fn ui_loop(
     mut display: cyd_board::display::Display<'static>,
@@ -4135,7 +4155,22 @@ async fn ui_loop(
         let generation = ui_generation();
         if generation != seen_generation {
             seen_generation = generation;
-            dirty = true;
+            if UI_FULL.swap(false, Ordering::SeqCst) {
+                dirty = true;
+            } else {
+                // Only a mark moved (a message in another conversation, a new group): repaint the
+                // header band — and the dropdown, which carries the per-room `*` — not the frame.
+                let selected = SELECTED.with(|s| *s);
+                let name = room_name(selected);
+                cyd_ui::Screen::draw_header(&mut display, &layout, &name, unread_any());
+                if dropdown {
+                    ui_draw_dropdown(&mut display);
+                }
+                p5!(
+                    "ui: mark-only repaint (header{}, no frame flash)",
+                    if dropdown { " + dropdown" } else { "" }
+                );
+            }
         }
         if dirty {
             let t = Instant::now();
@@ -4193,9 +4228,6 @@ async fn ui_loop(
             cyd_ui::Screen::fill_rect(&mut display, r, colour);
         }
         Timer::after(Duration::from_millis(40)).await;
-        if ui_log_changed() {
-            dirty = true;
-        }
     }
 }
 

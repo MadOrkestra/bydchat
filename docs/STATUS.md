@@ -30,6 +30,12 @@ The creator signature is deliberately not verified yet (the sender is authentica
 session the invite arrived in; a wrong key only yields frames that fail their own AEAD tag) —
 that check, with the roster it needs, is the next step.
 
+Two smaller fixes the same night: a console send (`dm`/`dmto`/`pub`/`gdm`) now echoes into the
+sender's own log (`console_echo` — before, only the on-screen SEND did, so a `dmto` was invisible
+on the sending board); and a new message in a conversation that is *not* on screen repaints only
+the header band (plus the dropdown if open) instead of the whole frame — a full repaint for an
+unread dot was a visible flash (`UI_FULL` vs `UI_GEN`, log line `ui: mark-only repaint`).
+
 Open: the phone's own link to a board still drops within ~30 s when both boards are in the room
 (the app reports the board "reachable on mesh" but unverified until an XX with it completes);
 `inflated` frames grow the heap a little per frame on the board that relays them (unexplained);
