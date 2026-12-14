@@ -5050,11 +5050,12 @@ fn ui_draw_log(
     Screen::clear_log(display, layout);
     let talks = conversation(layout);
     // The tail that fits, whole messages only: a message whose bubble spans several lines
-    // is never cut in half at the top of the log. Drawn top-down from the band's top
-    // edge; the returned (count, pixel extent) lets the caller append one message later
-    // without a full-band repaint.
+    // is never cut in half at the top of the log. Drawn top-down, the first bubble a
+    // BUBBLE_MARGIN below the band's top edge — the same margin bubbles keep from the
+    // screen's side edges (bench request, #68 follow-up). The returned (count, pixel
+    // extent) lets the caller append one message later without a full-band repaint.
     let (start, _extent) = visible_tail(&talks, layout);
-    let mut y = layout.log.y;
+    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
     for talk in &talks[start..] {
         let lines: alloc::vec::Vec<&str> = talk
             .lines
@@ -5074,9 +5075,12 @@ fn ui_draw_log(
 fn visible_tail(talks: &[Talk], layout: &cyd_ui::Layout) -> (usize, i32) {
     let mut count = 0usize;
     let mut extent = 0i32;
+    // The band's BUBBLE_MARGIN at the top is not stack space (it is the first bubble's
+    // margin from the header), so the stack fits into what is left.
+    let cap = layout.log.h - cyd_ui::BUBBLE_MARGIN;
     for talk in talks.iter().rev() {
         extent += talk.h();
-        if extent > layout.log.h {
+        if extent > cap {
             break;
         }
         count += 1;
@@ -5165,7 +5169,7 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
     // Redraw every message whose pixels the panel touched, in flow order. A message partly
     // under the panel is redrawn whole; one fully outside is left alone, so the restore
     // costs only what the panel actually covered.
-    let mut y = layout.log.y;
+    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
     for talk in &talks {
         let h = talk.h();
         if y + h > panel.y && y < panel.bottom() {
@@ -5187,13 +5191,14 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
         }
         y += h;
     }
-    // The band's top edge before the first message's slot is nobody's slot: the panel
-    // covered it, so it goes back to background here.
+    // The band's top margin is nobody's message slot: the panel covered it, so it goes
+    // back to background here — only the margin, though; the messages above already
+    // repainted their own slots.
     let strip = cyd_ui::R::new(
         layout.log.x,
         layout.log.y,
         layout.log.w,
-        (panel.bottom() - layout.log.y).min(layout.log.h),
+        cyd_ui::BUBBLE_MARGIN,
     );
     if strip.h > 0 {
         Screen::fill_rect(display, strip, cyd_ui::BG);
@@ -5630,7 +5635,10 @@ async fn ui_loop(
                 let last = talks.last();
                 let appends = talks.len() == count + 1;
                 if let (true, Some(talk)) = (appends, last) {
-                    let (top, ext) = (layout.log.y + extent, extent + talk.h());
+                    let (top, ext) = (
+                        layout.log.y + cyd_ui::BUBBLE_MARGIN + extent,
+                        cyd_ui::BUBBLE_MARGIN + extent + talk.h(),
+                    );
                     if ext <= layout.log.h {
                         let lines: alloc::vec::Vec<&str> = talk
                             .lines

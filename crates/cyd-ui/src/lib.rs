@@ -881,10 +881,14 @@ impl Screen {
     /// wiped blue otherwise — a status refresh must also be able to CLEAR the dot, which
     /// the old full-band repaint did implicitly by wiping everything.
     fn draw_mark<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, unread: bool) {
+        // The slot stops INSIDE the frame: its old width reached `right() - 1`, which is
+        // the frame's right border line, and the slot fill erased it for every inner row —
+        // the header read as "frame cut off on the right" (bench, #68 follow-up). The dot
+        // fits: its rightmost ink is at `right() - 10 + 4 = right() - 6 < right() - 1`.
         let slot = R::new(
             layout.header.right() - HEADER_MARK_W,
             layout.header.y + 1,
-            HEADER_MARK_W,
+            HEADER_MARK_W - 1,
             layout.header.h - 2,
         );
         Self::fill(d, slot, HEADER);
@@ -1074,21 +1078,18 @@ impl Screen {
             Self::draw_receipt(d, bubble, status);
         }
         if !ts.is_empty() {
-            // The stamp shares the message's first text line's baseline, at the screen
-            // edge opposite the bubble.
+            // The stamp shares the message's first text line's baseline — so its top
+            // margin equals the text's (BUBBLE_PAD, bench: "the margin above the stamp
+            // should be the same as the bubble's top margin") — at the screen edge
+            // opposite the bubble.
+            let line_baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
             if mine {
-                text_at(
-                    d,
-                    layout.log.x + BUBBLE_MARGIN,
-                    bubble.y + BUBBLE_PAD,
-                    ts,
-                    DIM,
-                );
+                text_at(d, layout.log.x + BUBBLE_MARGIN, line_baseline, ts, DIM);
             } else {
                 text_right(
                     d,
                     layout.log.right() - BUBBLE_MARGIN,
-                    bubble.y + BUBBLE_PAD,
+                    line_baseline,
                     ts,
                     DIM,
                 );
