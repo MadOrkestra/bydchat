@@ -119,9 +119,22 @@ horizontal padding cannot drift apart; `bubble_padding_is_symmetric` asserts all
 Order matters: **newest at the bottom**, and the log shows the tail that fits. A message longer
 than the panel is trimmed (`bubble_shown`) rather than drawn past its own bubble edge.
 
+### How a new message becomes visible
+
+| situation | what you see |
+|---|---|
+| message arrives in the conversation on screen | repaint; the bubble appears at the bottom of the log |
+| message arrives in another conversation | header dot appears; the dropdown shows `*` beside that conversation |
+| several messages, same conversation | one mark, not a count — the log itself is the detail |
+| you open that conversation | mark clears, its messages are drawn |
+
+Nothing animates and nothing slides: without a framebuffer the log is redrawn, not scrolled.
+A conversation never shows a message it did not hold when it was drawn — the same
+`conversation()` feeds the full paint and any partial repaint (see §7).
+
 ---
 
-## 6. Conversations: header, chevron, dropdown
+## 6. Conversations: header, unread marker, dropdown
 
 The header is the current conversation's name and nothing else — no product name, no status
 text. It is also the control that changes conversations, which is why it needs no separate
@@ -129,15 +142,30 @@ button:
 
 ```
 ┌────────────────────────────┐
-│ #PUBLIC                  ▼ │   tap anywhere on the header
+│ #PUBLIC                  ● │   tap anywhere on the header
 ├────────────────────────────┤
 │ ▸ #PUBLIC           public │   the panel drops over the conversation
-│   #BLUETOOTH          room │
+│ * #BLUETOOTH          room │   * = messages waiting in that conversation
 │   @c1              direct  │
 │   =A1B2             group  │
 │   =C3D4            no key  │
 └────────────────────────────┘
 ```
+
+The right-hand slot has held a chevron and now holds the **unread dot**: a downward triangle
+says "there is a list behind this", which is true of every row of every app; a filled dot says
+"something is waiting", which is the only thing the user cannot infer. The marker's width is
+reserved whether or not the dot is drawn, so the name never shifts when a message arrives.
+
+Two levels of signal, in the order the eye needs them:
+
+1. **The header dot** — *something* is waiting in some other conversation. It is also the hint
+   that the header opens the list.
+2. **The `*` in the dropdown** — *which* conversation, marked on the left where the eye starts.
+   Names are pushed right by exactly the marker's width, so marked and unmarked rows align.
+
+Opening a conversation clears its mark; that is what "seen" means here. There is no read state
+on the wire and none is invented locally beyond this.
 
 * Rows: 22 px tall, 2 px panel padding, 4 px side margin, open row highlighted, dimmed detail
   on the right.
@@ -166,6 +194,7 @@ showed the unused log as white noise).
 | dropdown open | the panel rect only | small |
 | dropdown close | the log rows it covered | a few rows |
 | new message, mode change, room switch | the whole frame | 108–140 ms |
+| unread dot toggling | the header band (part of the next frame) | — |
 
 Rules:
 
@@ -214,6 +243,9 @@ checked on the host, not on the glass.
 | dropdown restore is a row range | `dropdown_covers_whole_log_rows` |
 | long names never reach the chevron | `long_names_are_elided_to_fit` |
 | header is tappable in both modes | `the_header_is_tappable_in_both_modes` |
+| the marker slot is fixed, dot never over the name | `the_header_marker_is_a_fixed_slot` |
+| unread rows leave room for `*` and the detail | `unread_rows_leave_room_for_the_marker` |
+| rows are read unless marked | `items_are_read_unless_marked` |
 
 ---
 
@@ -223,5 +255,7 @@ checked on the host, not on the glass.
 * **No word-wrap yet** — a message longer than the panel is elided. Real chat wants wrapping;
   it needs a height that is no longer one row, which is a change to `Layout::bubble`.
 * **Single touch point**, no gestures: the XPT2046 reports one position and an IRQ.
+* **No unread counts**, only a mark: a number in a 22 px row costs width that the name needs,
+  and "3 waiting" versus "1 waiting" changes nothing about what the user does next.
 * **No LVGL.** It builds for xtensa, but needs ~48 KB of heap against the 32 KiB available
   (measured 2026-12-14, research 05 §2).

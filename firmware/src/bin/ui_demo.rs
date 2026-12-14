@@ -202,7 +202,7 @@ fn paint_all(
     open: bool,
 ) {
     Screen::clear(display);
-    Screen::draw_header(display, layout, ROOM_NAME[current]);
+    Screen::draw_header(display, layout, ROOM_NAME[current], current != 0);
     let log = &logs[current];
     for row in 0..layout.log_lines() {
         if let Some(i) = log.at(row, layout.log_lines()) {

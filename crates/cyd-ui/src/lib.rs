@@ -16,9 +16,12 @@
 //!
 //! # The design, locked (2026-12-14)
 //!
-//! * **Header** (22 px): the conversation's own name, elided to `PANEL_W - CHEVRON_W - 8` and
-//!   followed by a chevron. Tapping it opens the dropdown. No product name, no status text —
-//!   the header says where you are and is the way to go elsewhere.
+//! * **Header** (22 px): the conversation's own name, elided to `PANEL_W - HEADER_MARK_W - 8`,
+//!   with an **unread dot** in the marker slot when another conversation has messages waiting.
+//!   Tapping anywhere on the header opens the dropdown. No product name, no status text — the
+//!   header says where you are, whether something is waiting, and is the way to go elsewhere.
+//! * **Unread**: the header dot says *something* is waiting; the dropdown says *which*
+//!   conversation, with an `*` before its name. Opening a conversation clears its mark.
 //! * **Conversation** (the log band): one bubble per message, as wide as its text, `mine`
 //!   hanging right, `TOP = BUBBLE_PAD` of padding on all four sides, `BUBBLE_GAP` between
 //!   bubbles. Newest at the bottom; the log is the tail that fits.
@@ -45,7 +48,7 @@
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{
-    CornerRadii, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle, Triangle,
+    Circle, CornerRadii, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle,
 };
 use u8g2_fonts::FontRenderer;
 use u8g2_fonts::fonts::{u8g2_font_boutique_bitmap_9x9_bold_tf, u8g2_font_boutique_bitmap_9x9_tf};
@@ -102,10 +105,13 @@ pub const BUBBLE_INSET: i32 = BUBBLE_GAP / 2;
 /// Corner radius of a bubble — a bubble with square corners reads as a selection bar.
 pub const BUBBLE_RADIUS: u32 = 4;
 
-/// Width reserved at the right of the header for the dropdown chevron.
-pub const CHEVRON_W: i32 = 16;
-/// Chevron size (an equilateral-ish triangle 9 px wide, 5 px tall).
-pub const CHEVRON_SIZE: i32 = 9;
+/// Width reserved at the right of the header for the unread marker.
+pub const HEADER_MARK_W: i32 = 16;
+/// Radius of the unread dot in the header, and of the asterisk's type size.
+pub const UNREAD_DOT_R: u32 = 4;
+/// What marks a conversation with unread messages in the dropdown. An asterisk, not a dot: it
+/// sits in a text row, so it should be a glyph the font already has.
+pub const UNREAD_MARK: &str = "*";
 /// Height of one dropdown row: a comfortable tap target, not a text line.
 pub const DROPDOWN_ROW: i32 = 22;
 /// Dropdown inset from the panel edge.
@@ -292,11 +298,23 @@ pub enum Tap {
 pub struct Item<'a> {
     pub name: &'a str,
     pub detail: &'a str,
+    /// Some message in this conversation arrived while it was not on screen.
+    pub unread: bool,
 }
 
 impl<'a> Item<'a> {
     pub const fn new(name: &'a str, detail: &'a str) -> Self {
-        Self { name, detail }
+        Self {
+            name,
+            detail,
+            unread: false,
+        }
+    }
+
+    /// Mark this row as having messages waiting.
+    pub const fn with_unread(mut self, unread: bool) -> Self {
+        self.unread = unread;
+        self
     }
 }
 
@@ -613,25 +631,32 @@ impl Screen {
     }
 
     /// Header: room name on the left in the title face, link count on the right.
-    pub fn draw_header<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, room: &str) {
+    pub fn draw_header<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        room: &str,
+        unread: bool,
+    ) {
         Self::fill(d, layout.header, HEADER);
         let baseline = layout.header.y + 16;
-        // The name owns everything up to the chevron, and is elided to fit rather than
-        // running under it: mesh group names are user-supplied and unbounded.
-        let avail = layout.header.w - CHEVRON_W - 8;
+        // The name owns everything up to the marker, and is elided to fit rather than running
+        // under it: mesh group names are user-supplied and unbounded.
+        let avail = layout.header.w - HEADER_MARK_W - 8;
         Self::text_elided(d, &title(), 4, baseline, room, avail, FG);
-        // Chevron: filled triangle pointing down, the universal "this opens a list".
-        let cx = layout.header.right() - CHEVRON_W / 2 - 3;
-        let cy = baseline - 3;
-        let half = CHEVRON_SIZE / 2;
-        Triangle::new(
-            Point::new(cx - half, cy - 2),
-            Point::new(cx + half, cy - 2),
-            Point::new(cx, cy + 3),
-        )
-        .into_styled(PrimitiveStyle::with_fill(DIM))
-        .draw(d)
-        .ok();
+        // The marker's slot is the way into the conversation list: a filled dot when some
+        // other conversation has messages waiting, empty otherwise. The header is still
+        // tappable across its whole width — the dot is the hint, not the target.
+        if unread {
+            let cx = layout.header.right() - HEADER_MARK_W / 2 - 2;
+            let cy = layout.header.y + layout.header.h / 2;
+            Circle::new(
+                Point::new(cx - UNREAD_DOT_R as i32, cy - UNREAD_DOT_R as i32),
+                UNREAD_DOT_R * 2,
+            )
+            .into_styled(PrimitiveStyle::with_fill(ACCENT))
+            .draw(d)
+            .ok();
+        }
     }
 
     /// Draw `text` from `x`, stopping inside `max_w` and ending with `..` when it does not
@@ -679,13 +704,20 @@ impl Screen {
             } else {
                 measure(item.detail) + 8
             };
+            // Unread rows are marked on the left, where the eye starts, and the name is pushed
+            // right by exactly the marker's width so marked and unmarked rows line up.
+            let mut text_x = row.x + 6;
+            if item.unread {
+                text_at(d, text_x, baseline, UNREAD_MARK, ACCENT);
+                text_x += measure(UNREAD_MARK) + 3;
+            }
             Self::text_elided(
                 d,
                 &body(),
-                row.x + 6,
+                text_x,
                 baseline,
                 item.name,
-                row.w - 12 - detail_w,
+                row.right() - 6 - detail_w - text_x,
                 FG,
             );
             if !item.detail.is_empty() {
@@ -1244,10 +1276,49 @@ mod tests {
         }
     }
 
-    /// A name too long for the header is cut and marked, and never reaches the chevron.
+    /// The header's marker slot is reserved whether or not the dot is drawn, so the name never
+    /// jumps sideways when a message arrives.
+    #[test]
+    fn the_header_marker_is_a_fixed_slot() {
+        let avail = PANEL_W - HEADER_MARK_W - 8;
+        assert!(
+            4 + avail + HEADER_MARK_W <= PANEL_W,
+            "marker runs off the panel"
+        );
+        let dot_cx = CHAT.header.right() - HEADER_MARK_W / 2 - 2;
+        assert!(
+            dot_cx - UNREAD_DOT_R as i32 > 4 + avail,
+            "dot overlaps the name"
+        );
+        assert!(
+            dot_cx + UNREAD_DOT_R as i32 <= PANEL_W,
+            "dot runs off the right edge"
+        );
+        // The dot's whole extent stays inside the header band.
+        let r = UNREAD_DOT_R as i32;
+        assert!(CHAT.header.h / 2 - r >= 0 && CHAT.header.h / 2 + r <= CHAT.header.h);
+    }
+
+    /// An unread row keeps its name clear of both the asterisk and the detail column.
+    #[test]
+    fn unread_rows_leave_room_for_the_marker() {
+        let row = dropdown_row(4, 0);
+        let marker = measure(UNREAD_MARK) + 3;
+        let detail = measure("channel") + 8;
+        let name_w = row.right() - 6 - detail - (row.x + 6 + marker);
+        assert!(
+            name_w > 20,
+            "no room for a name beside the marker: {name_w}"
+        );
+        // Enough for a short nickname, which is what these rows carry.
+        assert!(measure("@c1") <= name_w);
+        assert!(row.w > marker + detail);
+    }
+
+    /// A name too long for the header is cut and marked, and never reaches the marker.
     #[test]
     fn long_names_are_elided_to_fit() {
-        let avail = PANEL_W - CHEVRON_W - 8;
+        let avail = PANEL_W - HEADER_MARK_W - 8;
         let long = "a very long group name that cannot fit";
         let marker = measure("..");
         let (head, cut) = elide(long, avail - marker);
@@ -1260,7 +1331,16 @@ mod tests {
             "short names pass through"
         );
         // The header reserves the chevron's own width, so the two cannot collide.
-        assert!(4 + avail <= PANEL_W - CHEVRON_W);
+        assert!(4 + avail <= PANEL_W - HEADER_MARK_W);
+    }
+
+    /// The unread flag defaults off and is set by the caller, so a row cannot claim unread
+    /// unless somebody asked for it.
+    #[test]
+    fn items_are_read_unless_marked() {
+        assert!(!Item::new("a", "b").unread);
+        assert!(Item::new("a", "b").with_unread(true).unread);
+        assert_eq!(Item::new("a", "b").with_unread(true).name, "a");
     }
 
     /// Space types a space, send types nothing, letters type themselves.

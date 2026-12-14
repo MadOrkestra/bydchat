@@ -15,9 +15,13 @@ day: the dropdown now repaints only itself (open) or the log rows it covered (cl
 the frame; groups are *discovered* from the cleartext ID in a `0x25` envelope, so a room we hold
 no key for is listed as `no key` rather than hidden (`Node::seen_group_ids`); and bench-only
 behaviour such as the automatic `ack:` reply moved behind `BITCHAT_DEV=1`.
-Open in P7: no word-wrap (long messages elide), no unread counts in the dropdown detail, a new
-message repaints the screen instead of shifting the log by one row, and a discovered group stays
-unreadable until the inner `0x06` invite is decoded.
+`design-ui.md` also answers "how do I know a message arrived": the header's right-hand slot
+carries an **unread dot** (it held a chevron before; a dot is the only thing the user cannot
+infer), and the dropdown marks the individual conversation with `*`. Opening a conversation
+clears its mark. Only a mark, no counts — a number in a 22 px row costs the name its width.
+Open in P7: no word-wrap (long messages elide), a new message repaints the screen instead of
+shifting the log by one row, and a discovered group stays unreadable until the inner `0x06`
+invite is decoded.
 
 **Last updated:** 2026-12-14 (late session). **Display solved for all three boards**: the
 green (`ec:64:c9:90:f9:28`) and black (`c0:cd:d6:85:75:9c`) boards are the **CYD2USB**

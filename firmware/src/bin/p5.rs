@@ -706,6 +706,7 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         log.lines[log.next] = Some(line);
         log.next = (log.next + 1) % log.lines.len();
     });
+    unread_note(target);
 }
 
 // ---------------------------------------------------------------------------
@@ -3278,6 +3279,72 @@ async fn halt() -> ! {
 /// header without reaching the input line.
 const ROOM_ROWS: usize = 8;
 
+/// Conversations with messages that arrived while they were not on screen, counted per
+/// conversation so several messages from one room are one mark.
+///
+/// Static and bounded: a message can arrive on the BLE task at any time, and the UI task
+/// reads this to decorate the header and the dropdown. Opening a conversation clears its
+/// mark, which is what "seen" means here — there is no separate read state on the wire.
+type UnreadRow = Option<(Target, u8)>;
+type Unread = ([UnreadRow; ROOM_ROWS], usize);
+static UNREAD: NonReentrantMutex<Unread> = NonReentrantMutex::new(([None; ROOM_ROWS], 0));
+
+/// Note that a message landed in `target`, unless that conversation is the one on screen.
+fn unread_note(target: Target) {
+    if SELECTED.with(|s| *s) == target {
+        return; // the user is looking at it
+    }
+    UNREAD.with(|(slots, n)| {
+        for slot in slots.iter_mut().take(*n) {
+            if let Some((t, count)) = slot
+                && *t == target
+            {
+                *count = count.saturating_add(1);
+                return;
+            }
+        }
+        if *n < slots.len() {
+            slots[*n] = Some((target, 1));
+            *n += 1;
+        }
+    });
+}
+
+/// Is any conversation other than the open one waiting? The header dot answers exactly this.
+fn unread_any() -> bool {
+    let selected = SELECTED.with(|s| *s);
+    UNREAD.with(|(slots, n)| {
+        slots
+            .iter()
+            .take(*n)
+            .flatten()
+            .any(|(t, count)| *t != selected && *count > 0)
+    })
+}
+
+/// Does this conversation have messages waiting in it?
+fn unread_for(target: Target) -> bool {
+    UNREAD.with(|(slots, n)| {
+        slots
+            .iter()
+            .take(*n)
+            .flatten()
+            .any(|(t, count)| *t == target && *count > 0)
+    })
+}
+
+/// Opening a conversation is reading it: clear its mark.
+fn unread_clear(target: Target) {
+    UNREAD.with(|(slots, n)| {
+        for slot in slots.iter_mut().take(*n) {
+            if slot.is_some_and(|(t, _)| t == target) {
+                *slot = None;
+                return;
+            }
+        }
+    });
+}
+
 /// The conversation list — public, every #channel seen, every peer we know, every group —
 /// as (target, label, detail). Drawing and hit-testing both walk this list in this order, so
 /// a row that is visible is a row that can be tapped.
@@ -3349,7 +3416,8 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layou
     let selected = SELECTED.with(|s| *s);
     let name = room_name(selected);
     Screen::clear(display);
-    Screen::draw_header(display, layout, &name);
+    // The name and, in the marker slot, whether anything else is waiting.
+    Screen::draw_header(display, layout, &name, unread_any());
 
     // Messages of *this* conversation, newest at the bottom, tail that fits.
     let lines = conversation();
@@ -3377,7 +3445,9 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
     let list = rooms();
     let items: alloc::vec::Vec<Item> = list
         .iter()
-        .map(|(_, label, detail)| Item::new(label.as_str(), detail.as_str()))
+        .map(|(target, label, detail)| {
+            Item::new(label.as_str(), detail.as_str()).with_unread(unread_for(*target))
+        })
         .collect();
     let open = list
         .iter()
@@ -3445,6 +3515,7 @@ fn ui_tap(
         if let Some(i) = dropdown_hit(list.len(), x, y) {
             let target = list[i].0;
             SELECTED.with(|s| *s = target);
+            unread_clear(target);
             p5!("ui: conversation selected: {:?}", target);
         }
         let changed = SELECTED.with(|s| *s) != before;
