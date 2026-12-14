@@ -186,11 +186,15 @@ const HCI_SLOTS: usize = 4;
 /// still leaves ~22 KB unused. The status line prints live use: raise this against
 /// `heap_used=` and the stack figures rather than by guess. NVS/identity persistence will
 /// want heap too.
-// 32 KiB, not 36: the P7 UI future (screen redraw with its formatting temporaries) shares the
-// main stack with the two role loops, and at 36 KiB the UI build tripped the stack guard on
-// ProCpu within seconds of boot (2026-12-13). Runtime heap use is ~15-19 KB, so 32 KiB still
-// leaves ~13 KB free; the trade is documented at the top of this file's memory note.
-const HEAP_BYTES: usize = 32 * 1024;
+// 28 KiB, not 30: the UI log ring grew to full message length (TEXT_LOG 64 → 255, so
+// long messages are not cut on the screen — #68 follow-up), +2.3 KiB of .bss that comes
+// straight off the stack, and the guard tripped at boot at BOTH 32 KiB and 30 KiB heap
+// ("write to the stack guard value", 2026-12-14): the node/NVS boot chain measured
+// ~34.6 KiB deep at the trip, so 30 KiB heap (stack 34,656) was still short. 28 KiB puts
+// .stack at ~36.7 KiB, ~2 KiB over the measured demand. Runtime heap use is ~15-19 KiB,
+// peak seen 17.4 KiB, so ~10 KiB stay free; the trade is documented at the top of this
+// file's memory note, and the status line's heap_used= is the thing to watch.
+const HEAP_BYTES: usize = 28 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
 
@@ -740,7 +744,12 @@ struct UiLine {
     target: Target,
     peer: [u8; 8],
     len: usize,
-    text: [u8; 64],
+    /// One message's text, up to the standard content maximum (`TEXT_LOG`, 255). Was 64,
+    /// which cut every longer message mid-word on the screen even though the wire had it
+    /// whole (#68 follow-up). Costs 191 more bytes per slot in .bss, which shares DRAM
+    /// with the main stack — the stack is ~1.9 KB above the size that once halted boot,
+    /// so a boot check on hardware is part of this change's verification.
+    text: [u8; TEXT_LOG],
     /// Arrival sequence of the frame that produced this line, so the log can be ordered by
     /// first arrival rather than by when a stashed frame was finally replayed (#3).
     seq: u32,
@@ -911,7 +920,7 @@ fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Opti
     }
     let text = body;
     note_activity(target);
-    let len = core::cmp::min(text.len(), 64);
+    let len = core::cmp::min(text.len(), TEXT_LOG);
     // Arrival order, not processing order: a frame replayed from the stash carries its
     // original seq via CURRENT_ARRIVAL; a local echo (no frame in progress) takes a fresh one.
     let current = CURRENT_ARRIVAL.load(Ordering::SeqCst);
@@ -924,7 +933,7 @@ fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Opti
         target,
         peer,
         len,
-        text: [0u8; 64],
+        text: [0u8; TEXT_LOG],
         seq,
         ts: (ts / 1000) as u32,
         id: id.map(|i| id_hash(&i)).unwrap_or(0),
@@ -1882,9 +1891,12 @@ fn node<R>(f: impl FnOnce(&mut Node) -> R) -> Option<R> {
     NODE.with(|slot| slot.as_mut().map(f))
 }
 
-/// Longest body text printed on one line. Enough for a chat message, short enough that one
-/// peer cannot bury the log in a single line.
-const TEXT_LOG: usize = 96;
+/// Longest body text kept for the screen and the log line. One message's content is at
+/// most `bitchat_proto::private_message::MAX_CONTENT` (255) bytes in the standard encoding,
+/// so this keeps every standard message whole — the old 96 cut messages mid-word on the
+/// screen (bench: "…when text needs to overflo", #68 follow-up). Content beyond 255 bytes
+/// (the extended encoding) still truncates here; the length printed next to it says so.
+const TEXT_LOG: usize = 255;
 
 /// `requestSync` — link-local, unimplemented in the node, answered here (`research/03` §3.2).
 const TYPE_REQUEST_SYNC: u8 = 0x21;
@@ -4995,7 +5007,10 @@ fn room_name(target: Target) -> alloc::string::String {
 /// peer table (active = announced within the mesh timeout); a DM counts the peer itself;
 /// a group with a stored roster counts roster members present and fresh. Groups joined by
 /// key only have no roster, so they show no count.
-fn header_title(target: Target) -> alloc::string::String {
+/// The header's text, split the way the header draws it: the room name, and the
+/// `(active/total)` count as its own piece — the count changes on every status tick while
+/// the name does not, and the tick's refresh only redraws the count (#68 follow-up).
+fn header_parts(target: Target) -> (alloc::string::String, Option<(usize, usize)>) {
     let name = room_name(target);
     // Monotonic clock: peer last_seen is stamped in uptime, so a wall-clock jump must not
     // make everyone look stale.
@@ -5010,10 +5025,7 @@ fn header_title(target: Target) -> alloc::string::String {
         }
         Target::Group(id) => node(|n| n.group_counts(&id, now)).flatten(),
     };
-    match counts {
-        Some((active, total)) => alloc::format!("{} ({}/{})", name, active, total),
-        None => name,
-    }
+    (name, counts)
 }
 
 /// The compose line as text, for drawing and for measuring the caret.
@@ -5030,16 +5042,50 @@ fn compose_text() -> alloc::string::String {
 /// bottom. Used both by the full repaint and on its own when a message lands in the chat that is
 /// already on screen — repainting the log band alone is what makes a new message *appear* instead
 /// of flashing the whole frame (bench, 2026-12-14).
-fn ui_draw_log(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
+fn ui_draw_log(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+) -> (usize, i32) {
     use cyd_ui::Screen;
     Screen::clear_log(display, layout);
-    let lines = conversation(layout);
-    let rows = layout.log_lines() as usize;
-    let shown = lines.len().min(rows);
-    let start = lines.len() - shown;
-    for (i, (mine, text, status)) in lines[start..].iter().enumerate() {
-        Screen::draw_log_line(display, layout, i as i32, text, *mine, *status);
+    let talks = conversation(layout);
+    // The tail that fits, whole messages only: a message whose bubble spans several lines
+    // is never cut in half at the top of the log. Drawn top-down from the band's top
+    // edge; the returned (count, pixel extent) lets the caller append one message later
+    // without a full-band repaint.
+    let (start, _extent) = visible_tail(&talks, layout);
+    let mut y = layout.log.y;
+    for talk in &talks[start..] {
+        let lines: alloc::vec::Vec<&str> = talk
+            .lines
+            .iter()
+            .map(alloc::string::String::as_str)
+            .collect();
+        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+        y += talk.h();
     }
+    (talks.len() - start, _extent)
+}
+
+/// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
+/// whole messages that fit between the band's top and bottom edges, oldest first. The
+/// pixel extent is what lets a caller append one message later at exactly `log.y +
+/// extent` — the one-message append repaint.
+fn visible_tail(talks: &[Talk], layout: &cyd_ui::Layout) -> (usize, i32) {
+    let mut count = 0usize;
+    let mut extent = 0i32;
+    for talk in talks.iter().rev() {
+        extent += talk.h();
+        if extent > layout.log.h {
+            break;
+        }
+        count += 1;
+    }
+    // Undo the overhang the loop added before it noticed the band was full.
+    if count < talks.len() {
+        extent -= talks[talks.len() - 1 - count].h();
+    }
+    (talks.len() - count, extent)
 }
 
 fn ui_draw(
@@ -5047,9 +5093,10 @@ fn ui_draw(
     layout: &cyd_ui::Layout,
     dropdown: bool,
     settings: bool,
-) {
+) -> (usize, i32) {
     use cyd_ui::Screen;
 
+    let mut shown = (0usize, 0i32);
     Screen::clear(display);
     if settings {
         // The settings screen owns the header and the log band; the compose strip stays
@@ -5064,11 +5111,12 @@ fn ui_draw(
         );
     } else {
         let selected = SELECTED.with(|s| *s);
-        let name = header_title(selected);
-        // The name and, in the marker slot, whether anything else is waiting.
-        Screen::draw_header(display, layout, &name, unread_any());
+        let (name, count) = header_parts(selected);
+        // The name, the (active/total) count and, in the marker slot, whether anything
+        // else is waiting.
+        Screen::draw_header(display, layout, &name, count, unread_any());
 
-        ui_draw_log(display, layout);
+        shown = ui_draw_log(display, layout);
     }
 
     let compose = compose_text();
@@ -5078,6 +5126,7 @@ fn ui_draw(
     if dropdown {
         ui_draw_dropdown(display);
     }
+    shown
 }
 
 /// Draw the conversation dropdown over whatever is on screen. Never paints the whole screen:
@@ -5106,18 +5155,66 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
 /// full screen.
 fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::Screen;
-    let rows = cyd_ui::dropdown_covered_rows(rooms().len() + 1, layout);
-    let lines = conversation(layout);
-    let visible = layout.log_lines() as usize;
-    let shown = lines.len().min(visible);
-    let start = lines.len() - shown;
-    for row in rows {
-        match start.checked_add(row as usize).and_then(|i| lines.get(i)) {
-            Some((mine, text, status)) => {
-                Screen::draw_log_line(display, layout, row, text, *mine, *status)
-            }
-            None => Screen::clear_log_line(display, layout, row),
+    let panel = cyd_ui::dropdown_rect(rooms().len() + 1);
+    let talks = conversation(layout);
+    if talks.is_empty() {
+        // Nothing to restore message by message: the panel covered only background.
+        Screen::clear_log(display, layout);
+        return;
+    }
+    // Redraw every message whose pixels the panel touched, in flow order. A message partly
+    // under the panel is redrawn whole; one fully outside is left alone, so the restore
+    // costs only what the panel actually covered.
+    let mut y = layout.log.y;
+    for talk in &talks {
+        let h = talk.h();
+        if y + h > panel.y && y < panel.bottom() {
+            let slot = cyd_ui::R::new(
+                layout.log.x,
+                y.max(panel.y),
+                layout.log.w,
+                (y + h).min(panel.bottom()) - y.max(panel.y),
+            );
+            // The slot includes the message's own air below it; the panel covered it, so
+            // it goes back to background before the bubble is drawn.
+            Screen::fill_rect(display, slot, cyd_ui::BG);
+            let lines: alloc::vec::Vec<&str> = talk
+                .lines
+                .iter()
+                .map(alloc::string::String::as_str)
+                .collect();
+            Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
         }
+        y += h;
+    }
+    // The band's top edge before the first message's slot is nobody's slot: the panel
+    // covered it, so it goes back to background here.
+    let strip = cyd_ui::R::new(
+        layout.log.x,
+        layout.log.y,
+        layout.log.w,
+        (panel.bottom() - layout.log.y).min(layout.log.h),
+    );
+    if strip.h > 0 {
+        Screen::fill_rect(display, strip, cyd_ui::BG);
+    }
+}
+
+/// One rendered message: whose it is, its receipt state, its `HH:MM` stamp (empty = none),
+/// and its text pre-wrapped into the lines the bubble will show. One message = one bubble
+/// over as many rows as its lines need — the old row-per-line rendering drew a multi-line
+/// message as a stack of separate bubbles (bench, #68 follow-up).
+struct Talk {
+    mine: bool,
+    status: u8,
+    ts: alloc::string::String,
+    lines: alloc::vec::Vec<alloc::string::String>,
+}
+
+impl Talk {
+    /// Height the message occupies in the log's flow: the bubble plus the air below it.
+    fn h(&self) -> i32 {
+        cyd_ui::bubble_height(self.lines.len()) + cyd_ui::BUBBLE_GAP
     }
 }
 
@@ -5125,7 +5222,7 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
 ///
 /// One builder for the three places that draw them (full paint, dropdown restore) so a
 /// partial repaint cannot disagree with the frame it lands in.
-fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string::String, u8)> {
+fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
     let selected = SELECTED.with(|s| *s);
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
     UI_LOG.with(|log| {
@@ -5143,27 +5240,38 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string
         matching.sort_by_key(|slot| slot.seq);
         for slot in matching {
             let raw = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
-            // #62: public bubbles carry the sender's name and every bubble its HH:MM stamp.
+            // #62: public bubbles carry the sender's name; the HH:MM stamp moved out of the
+            // bubble to the opposite screen edge (#68 follow-up).
             let mine = slot.peer == ours;
             let mut text = raw;
             if selected == Target::Public && !mine {
                 text = alloc::format!("@{} {}", peer_label(slot.peer), text);
             }
-            if slot.ts > 0 {
+            let ts = if slot.ts > 0 {
                 let secs = slot.ts as u64;
-                let hh = (secs / 3600) % 24;
-                let mm = (secs / 60) % 60;
-                text = alloc::format!("{} {:02}:{:02}", text, hh, mm);
-            }
+                alloc::format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+            } else {
+                alloc::string::String::new()
+            };
             let status = if mine && slot.id != 0 {
                 status_of(slot.peer, &slot.id)
             } else {
                 0
             };
-            // Word-wrap: a long message takes several rows instead of eliding (#30).
-            for chunk in layout.wrap(&text) {
-                v.push((mine, alloc::borrow::ToOwned::to_owned(chunk), status));
-            }
+            // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
+            // follow-up). A message with a stamp wraps inside the stamp's narrower budget
+            // on every line, so no bubble can reach across and overlap the stamp.
+            let limit = layout.wrap_limit(!ts.is_empty());
+            let lines = cyd_ui::wrap_text(&text, limit)
+                .into_iter()
+                .map(alloc::borrow::ToOwned::to_owned)
+                .collect();
+            v.push(Talk {
+                mine,
+                status,
+                ts,
+                lines,
+            });
         }
         v
     })
@@ -5179,13 +5287,28 @@ struct UiMode {
     editing_nick: bool,
 }
 
+/// What [`ui_tap`] did that the repaint loop has to react to. The loop used to key
+/// everything off a bool plus a typing-change check, which forced SEND through the
+/// full-screen repaint — the flash on every send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TapOutcome {
+    /// Nothing moved (or the tap repainted its own pixels already).
+    None,
+    /// A band moved: repaint the whole frame.
+    Full,
+    /// SEND closed the keyboard: the log band grew over the keys and the compose strip
+    /// moved down, but the header did not move — repaint exactly those two, never the
+    /// whole frame.
+    KeyboardClosed,
+}
+
 fn ui_tap(
     display: &mut cyd_board::display::Display<'_>,
     layout: &cyd_ui::Layout,
     mode: &mut UiMode,
     x: i32,
     y: i32,
-) -> bool {
+) -> TapOutcome {
     use cyd_ui::{Key, Screen, Setting, Tap, dropdown_hit, settings_hit, tap};
     let UiMode {
         dropdown,
@@ -5201,7 +5324,7 @@ fn ui_tap(
             *settings = false;
             *editing_nick = false;
             p5!("ui: settings closed");
-            return true;
+            return TapOutcome::Full;
         }
         match settings_hit(x, y) {
             Some(Setting::Nick) => {
@@ -5219,7 +5342,7 @@ fn ui_tap(
                 *editing_nick = true;
                 *typing = true;
                 p5!("ui: editing nickname");
-                return true;
+                return TapOutcome::Full;
             }
             Some(Setting::Stealth) => {
                 let now = !STEALTH.load(Ordering::Relaxed);
@@ -5232,7 +5355,7 @@ fn ui_tap(
                         "off"
                     }
                 );
-                return true;
+                return TapOutcome::Full;
             }
             Some(Setting::TtlDown) | Some(Setting::TtlUp) => {
                 let down = matches!(settings_hit(x, y), Some(Setting::TtlDown));
@@ -5246,9 +5369,9 @@ fn ui_tap(
                 };
                 OUT_TTL.store(next, Ordering::Relaxed);
                 p5!("ui: outbound ttl {}", next);
-                return true;
+                return TapOutcome::Full;
             }
-            None => return false,
+            None => return TapOutcome::None,
         }
     }
 
@@ -5277,13 +5400,13 @@ fn ui_tap(
         if changed {
             // A different conversation: every band says something new, so repaint the frame.
             *dropdown = false;
-            return true;
+            return TapOutcome::Full;
         }
         // Same conversation: erase the panel by repainting the rows it covered, and nothing
         // else — the header, the input line and every row below were never written over.
         // Returns false so the caller does *not* order a full repaint.
         *dropdown = false;
-        let rows = cyd_ui::dropdown_covered_rows(list.len(), layout);
+        let rows = cyd_ui::dropdown_covered_band(list.len(), layout);
         let t = Instant::now();
         ui_restore_dropdown(display, layout);
         p5!(
@@ -5291,7 +5414,7 @@ fn ui_tap(
             rows.end - rows.start,
             t.elapsed().as_millis()
         );
-        return false;
+        return TapOutcome::None;
     }
 
     match tap(layout, x, y) {
@@ -5305,35 +5428,52 @@ fn ui_tap(
             p5!("ui: dropdown opened in {} ms", t.elapsed().as_millis());
             // No frame repaint from this either: the panel is opaque, and dropping the
             // keyboard is the caller's business (it compares `typing`).
-            false
+            TapOutcome::None
         }
         Tap::Compose => {
             if *typing {
-                false
+                TapOutcome::None
             } else {
                 *typing = true;
-                true
+                TapOutcome::Full
             }
         }
         Tap::Dismiss => {
             if *typing {
                 *typing = false;
-                true
+                TapOutcome::Full
             } else {
-                false
+                TapOutcome::None
             }
         }
         Tap::Key(Key::Send) => {
             if *editing_nick {
                 ui_apply_nick(editing_nick);
-                false
+                TapOutcome::None
+            } else if ui_send() {
+                // Something was sent: the echo is already in the log (every send path
+                // pushes it), so closing the keyboard needs only the log band — which now
+                // covers where the keys were — and the compose strip at its new position.
+                // The header never moves, and a full-screen clear here is the flash the
+                // bench complained about (#68 follow-up).
+                *typing = false;
+                TapOutcome::KeyboardClosed
             } else {
-                ui_send()
+                // Empty compose: nothing to send, keep the keys up.
+                TapOutcome::None
             }
         }
         Tap::Key(key) => {
             Screen::draw_key(display, layout, key, true);
-            if let Some(c) = key.ch()
+            if key == Key::Bksp {
+                // The backspace button in the compose strip: drop the last character.
+                // Keyboard input is ASCII-only, so one byte is one character.
+                COMPOSE.with(|comp| {
+                    if comp.1 > 0 {
+                        comp.1 -= 1;
+                    }
+                });
+            } else if let Some(c) = key.ch()
                 && c.is_ascii()
             {
                 COMPOSE.with(|comp| {
@@ -5346,7 +5486,7 @@ fn ui_tap(
             let compose = compose_text();
             Screen::draw_compose(display, layout, &compose, true);
             Screen::draw_key(display, layout, key, false);
-            false
+            TapOutcome::None
         }
     }
 }
@@ -5458,10 +5598,11 @@ async fn ui_loop(
     let mut caret_on = true;
     let mut last_blink = Instant::now();
     let mut seen_generation = ui_generation();
-    // Rows of the selected conversation currently painted, so an appended message can repaint
-    // its own row instead of the whole log band (bench, 2026-12-14: clear+redraw of ~84% of the
-    // panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
-    let mut shown_lines = 0usize;
+    // How much of the selected conversation is currently painted: the message count and
+    // the pixel extent the drawn stack occupies, so an appended message can repaint its
+    // own slot instead of the whole log band (bench, 2026-12-14: clear+redraw of ~84% of
+    // the panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
+    let mut shown = (0usize, 0i32);
     loop {
         // Anything the other tasks changed for the screen (a delivered message, an unread mark, a
         // group invite naming a room) bumps [`UI_GEN`]. Without this the chat only repainted on a
@@ -5475,39 +5616,62 @@ async fn ui_loop(
                 // a message bubble over the NICK/STEALTH/TTL rows.
                 dirty = true;
             } else if UI_FULL.swap(false, Ordering::SeqCst) {
-                // A message landed in the conversation on screen. If it simply appended (the log
-                // did not scroll), only the new bottom row changed — draw that row alone. A
-                // scroll, or a conversation switch, still repaints the whole log band. The
-                // compose strip goes with it — a send clears the line, and the cleared line has
-                // to be drawn, not just emptied in memory.
-                let lines = conversation(&layout);
-                let rows = layout.log_lines() as usize;
-                let shown = lines.len().min(rows);
-                if lines.len() <= rows && shown == shown_lines + 1 {
-                    let (mine, text, status) = &lines[lines.len() - 1];
-                    cyd_ui::Screen::draw_log_line(
-                        &mut display,
-                        &layout,
-                        (lines.len() - 1) as i32,
-                        text,
-                        *mine,
-                        *status,
-                    );
-                    shown_lines = shown;
-                    p5!("ui: one-row append repaint (new message in the open chat)");
+                // A message landed in the conversation on screen. If it simply appended (the
+                // log did not scroll and the previous append left the log one message
+                // shorter), only the new message's rows changed — draw that message alone.
+                // A scroll, or a conversation switch, still repaints the whole log band. The
+                // compose strip goes with it — a send clears the line, and the cleared line
+                // has to be drawn, not just emptied in memory.
+                let talks = conversation(&layout);
+                // The fast path fires only when exactly ONE message was added to what is
+                // already painted, and the new message's slot still fits the band. Anything
+                // else (a scroll, a conversation switch) repaints the whole tail.
+                let (count, extent) = shown;
+                let last = talks.last();
+                let appends = talks.len() == count + 1;
+                if let (true, Some(talk)) = (appends, last) {
+                    let (top, ext) = (layout.log.y + extent, extent + talk.h());
+                    if ext <= layout.log.h {
+                        let lines: alloc::vec::Vec<&str> = talk
+                            .lines
+                            .iter()
+                            .map(alloc::string::String::as_str)
+                            .collect();
+                        cyd_ui::Screen::draw_log_message(
+                            &mut display,
+                            &layout,
+                            top,
+                            &lines,
+                            talk.mine,
+                            talk.status,
+                            &talk.ts,
+                        );
+                        shown = (count + 1, ext);
+                        p5!("ui: one-message append repaint (new message in the open chat)");
+                    } else {
+                        shown = ui_draw_log(&mut display, &layout);
+                        p5!("ui: log-only repaint (new message in the open chat)");
+                    }
                 } else {
-                    ui_draw_log(&mut display, &layout);
-                    shown_lines = shown;
+                    shown = ui_draw_log(&mut display, &layout);
                     p5!("ui: log-only repaint (new message in the open chat)");
                 }
                 let compose = compose_text();
                 cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
             } else {
-                // Only a mark moved (a message in another conversation, a new group): repaint the
-                // header band — and the dropdown, which carries the per-room `*` — not the frame.
+                // Only the count and the mark moved (a status tick, a message in another
+                // conversation, a new group): refresh those two in place — wiping and
+                // repainting the whole band made the header flicker on every tick. The
+                // dropdown, which carries the per-room counts, still goes with it.
                 let selected = SELECTED.with(|s| *s);
-                let name = header_title(selected);
-                cyd_ui::Screen::draw_header(&mut display, &layout, &name, unread_any());
+                let (name, count) = header_parts(selected);
+                cyd_ui::Screen::draw_header_status(
+                    &mut display,
+                    &layout,
+                    &name,
+                    count,
+                    unread_any(),
+                );
                 if mode.dropdown {
                     ui_draw_dropdown(&mut display);
                 }
@@ -5519,9 +5683,8 @@ async fn ui_loop(
         }
         if dirty {
             let t = Instant::now();
-            ui_draw(&mut display, &layout, mode.dropdown, mode.settings);
+            shown = ui_draw(&mut display, &layout, mode.dropdown, mode.settings);
             p5!("ui: repaint {} ms", t.elapsed().as_millis());
-            shown_lines = conversation(&layout).len().min(layout.log_lines() as usize);
             dirty = false;
         }
         let pressed = touch.pressed();
@@ -5531,16 +5694,37 @@ async fn ui_loop(
         {
             p5!("ui: tap at ({},{})", x, y);
             let was_typing = mode.typing;
-            if ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
-                dirty = true;
-            }
-            if mode.typing != was_typing {
-                layout = if mode.typing {
-                    cyd_ui::Layout::typing()
-                } else {
-                    cyd_ui::Layout::chat()
-                };
-                dirty = true;
+            match ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
+                TapOutcome::KeyboardClosed => {
+                    // SEND sent and dropped the keyboard. The layout changed, but only the
+                    // log band (now taller, covering the keys) and the compose strip moved;
+                    // the header is untouched. Repaint exactly those two — a full frame
+                    // clear here is the flash the bench complained about. The echo of our
+                    // own message is already in the log, so this paints it too; consume
+                    // UI_FULL so the next loop does not redraw the row again.
+                    layout = cyd_ui::Layout::chat();
+                    let t = Instant::now();
+                    shown = ui_draw_log(&mut display, &layout);
+                    cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                    UI_FULL.store(false, Ordering::SeqCst);
+                    p5!(
+                        "ui: send closed the keyboard in {} ms",
+                        t.elapsed().as_millis()
+                    );
+                }
+                outcome => {
+                    if outcome == TapOutcome::Full {
+                        dirty = true;
+                    }
+                    if mode.typing != was_typing {
+                        layout = if mode.typing {
+                            cyd_ui::Layout::typing()
+                        } else {
+                            cyd_ui::Layout::chat()
+                        };
+                        dirty = true;
+                    }
+                }
             }
             caret_on = true;
         }
