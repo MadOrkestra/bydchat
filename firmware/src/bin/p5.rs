@@ -943,6 +943,8 @@ struct AlignedSector([u8; GROUP_STORE_USED]);
 
 static GROUP_SECTOR: NonReentrantMutex<AlignedSector> =
     NonReentrantMutex::new(AlignedSector([0xFF; GROUP_STORE_USED]));
+/// Set when the group table changed since the last flash write; the status loop flushes it.
+static GROUP_STORE_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// Read the stored groups into the node and the name table. Called once at boot; a missing or
 /// corrupt sector just means "no groups yet", which is what a fresh board has anyway.
@@ -2615,7 +2617,9 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // group the phone had put us in showed up as `=7A7A` or not at all.
             let name = &out[..core::cmp::min(name_len, out.len())];
             remember_group_name(group_id, name);
-            group_store_save();
+            // Mark dirty, save on the status tick: one 4 KiB sector erase per invite is flash
+            // wear and a tens-of-ms stall in the BLE receive task (#13).
+            GROUP_STORE_DIRTY.store(true, Ordering::SeqCst);
             // A join/invite is a line in the group's own conversation, not just a mark: the roster
             // itself is not decoded yet, so the line names what the state actually said — who sent
             // it and which epoch — rather than guessing "x joined".
@@ -5802,6 +5806,10 @@ async fn status_loop() {
             && gone > 0
         {
             p5!("peer: {} stale entr(y/ies) expired", gone);
+        }
+        // One flash write per status tick at most, no matter how many invites arrived.
+        if GROUP_STORE_DIRTY.swap(false, Ordering::SeqCst) {
+            group_store_save();
         }
         let s = snapshot();
         let heap = esp_alloc::HEAP.stats();
