@@ -818,9 +818,17 @@ impl Node {
             let n = core::cmp::min(bytes.len(), frame::SIGNATURE_LEN);
             signature[..n].copy_from_slice(&bytes[..n]);
         }
-        let mut route = [0u8; 8];
-        let route_len = core::cmp::min(header.route.map(|r| r.len()).unwrap_or(0), route.len());
+        // A v2 source route is count(1) + count*8 bytes and the rebuild must carry it whole:
+        // the old 8-byte scratch silently truncated any route longer than one hop, changing
+        // the frame on relay. 8 hops is the sane bound; anything longer is refused (None),
+        // never truncated.
+        const MAX_ROUTE_BYTES: usize = 8 * 8;
+        let mut route = [0u8; MAX_ROUTE_BYTES];
         let has_route = header.route.is_some();
+        let route_len = header.route.map(|r| r.len()).unwrap_or(0);
+        if route_len > MAX_ROUTE_BYTES {
+            return None;
+        }
         if let Some(bytes) = header.route {
             route[..route_len].copy_from_slice(&bytes[..route_len]);
         }

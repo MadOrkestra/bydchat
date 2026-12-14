@@ -1582,3 +1582,55 @@ fn a_group_frame_arriving_twice_is_a_duplicate_the_second_time() {
         "the second copy of a group frame is a duplicate: first={first:?} second={second:?}"
     );
 }
+
+/// A compressed v2 frame with a source route longer than one hop (24 bytes) must rebuild
+/// byte-faithfully: the route is part of the frame and the old rebuild truncated it to 8.
+#[test]
+fn a_compressed_v2_frame_keeps_its_whole_route_on_rebuild() {
+    // zlib stream for b"route-rebuild-payload-" + b"x"*40, with the 4-byte v2 original length.
+    let deflate = hex("2bca2f2d49d52d4a4d2acdcc49d12d48acccc94f4cd1ad20120000"); // raw DEFLATE (wbits=-15)
+    let mut payload = 0x3E_u32.to_be_bytes().to_vec();
+    payload.extend_from_slice(&deflate);
+    let mut route = Vec::new();
+    for hop in 0xA0u8..0xA3 {
+        route.extend_from_slice(&[hop; 8]);
+    }
+    let alice_id = node(0x81, "alice").peer_id();
+    let f = Frame {
+        version: 2,
+        kind: bitchat_mesh::node::TYPE_MESSAGE,
+        ttl: 7,
+        timestamp: 1_766_000_000_000,
+        flags: Flags::HAS_ROUTE | Flags::IS_COMPRESSED | Flags::HAS_RECIPIENT,
+        sender: &alice_id,
+        recipient: Some(&node(0x73, "carol").peer_id()),
+        route: Some(&route),
+        payload: &payload,
+        signature: None,
+        consumed: 0,
+    };
+    let mut raw = [0u8; 256];
+    let n = frame::encode(&f, &mut raw).unwrap();
+    // The rebuilt frame is larger than the compressed original, so the receive buffer needs
+    // headroom (p5 sizes FRAME_BUF/OUT_BUF at 576 for exactly this reason).
+    let mut buf = vec![0u8; 576];
+    buf[..n].copy_from_slice(&raw[..n]);
+    let mut bob = node(0x92, "bob");
+    let event = bob.on_frame(&mut buf, n, 0, [0u8; 32], &mut [0u8; 576]);
+    // A frame for carol relays: buf now holds the rebuilt (inflated) frame with the full
+    // 24-byte route, not 8 bytes of it, and the compressed flag cleared.
+    assert!(
+        matches!(event, Event::Relay { ttl: 6, .. }),
+        "relayed: {event:?}"
+    );
+    let rebuilt = frame::decode(&buf).expect("rebuilt frame decodes");
+    assert_eq!(
+        rebuilt.route.map(|r| r.len()),
+        Some(24),
+        "route survives the rebuild whole: {event:?}"
+    );
+    assert!(
+        rebuilt.flags & Flags::IS_COMPRESSED == 0,
+        "compressed flag cleared"
+    );
+}
