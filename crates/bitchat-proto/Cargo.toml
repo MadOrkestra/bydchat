@@ -32,9 +32,12 @@ sha2 = { version = "0.11", default-features = false }
 # preimage in `signing`, and a peer that verifies will drop unsigned frames.
 #   default-features = false  → no `std`, no `alloc`, no RNG (`rand_core` off): signing is
 #                               deterministic, so a 32-byte seed is all we need.
-#   fast                      → precomputed basepoint tables; code size, and it is the
-#                               difference between ~200 µs and ~3 ms per verification on
-#                               this chip. Worth checking against the flash budget.
+#   fast                      → precomputed basepoint table (ED25519_BASEPOINT_TABLE_INNER,
+#                               30,720 B in .rodata). Measured 2026-12-14 (#36): dropping it
+#                               shrinks the p5 ELF by 39,824 B (1 % of the 4 MB part) and host
+#                               verify is only ~13 % slower without it (35.4 vs 40.9 µs on
+#                               x86_64); on Xtensa the table is the faster path, so it stays.
+#                               The table is confirmed in .rodata, not .data/DRAM.
 #   zeroize                  → the secret scalar is wiped when the key is dropped.
 #   signature                → the `Signer` trait impl; without it dalek exposes no signer.
 ed25519-dalek = { version = "3.0.0", default-features = false, features = [
