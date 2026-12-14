@@ -152,6 +152,32 @@ starts a full CI run (host job plus the esp32 firmware job), and a session that 
 times to push six runs spends minutes of CI on states nobody will look at. The local gate in
 §8.3 is what decides whether a change is good; CI is the backstop, not the loop.
 
+## 7a. Branches and pull requests
+
+These rules exist because of 2026-12-15's session, where a private-chat fix was merged into a
+settings branch instead of `main` (invisible on GitHub for a day) and a UI build was flashed
+from a stale target directory. Do not repeat either.
+
+- **A change gets its own branch off `main`**, named for the change (`fix/…`, `feat/…`,
+  `docs/…`). Before committing, check `git branch --show-current`: if the checkout is on a
+  branch that belongs to other work, `git switch` to the right branch (or cut one) first.
+- **One change set per pull request.** Never push a commit into an open PR that the PR was not
+  opened for; that hides the commit from the PR the reviewer expects and mixes change sets.
+  If the checkout sits on an open PR's branch and new unrelated work starts, cut a fresh
+  branch off `main` for it.
+- **The PR's base is `main`.** After `gh pr create`, read back the PR with
+  `gh pr view --json baseRefName` and fix it (`gh pr edit --base main`) when it is not.
+  `gh` may suggest the *parent* branch as base when the head was cut from one — that
+  suggestion is how the #68 mistake happened; `main` wins unless the owner says otherwise.
+- **Verify the merge state after pushing.** `gh pr view --json mergeable,mergeStateStatus` —
+  if `CONFLICTING`, resolve locally (merge `main` into the branch, re-run the §8.3 gates,
+  push). A merged PR must be on `main`: check `git log origin/main` or
+  `gh pr view --json state,baseRefName` after the merge, not just the PR's `MERGED` state.
+- **Flash only a binary you just built from HEAD.** Check the build artefact's mtime against
+  the newest commit (`stat` the ELF) before `espflash`; a stale build makes the bench show
+  bugs you already fixed (and hide ones you have not).
+
+
 ## 8. Definition of done for a task
 
 1. The change is in the right layer (codec vs transport vs UI) and the layer
