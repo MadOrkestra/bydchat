@@ -18,9 +18,12 @@ Layout note: nvs sectors 0x9000–0xC000 hold vendor WiFi data — the
 log treats 0xC000 as a dirty sector and appends/compacts on the 0xD000 side. **Proven on
 hardware 2026-12-14 (#24):** the group store also lives on this log now (keys 4–7, 77-byte
 records: id+key+epoch+name), the legacy raw sector at 0xE000 is migrated once and erased.
-Still owed: favourites/history record keys.
+**Proven on hardware 2026-12-14 (#22):** favourites live on the log too (key 8, count+4×8-byte
+peer ids, console `fav`/`unfav`/`favs`, room list marks them "favourite"). Message history
+stays a capped RAM ring **by design** (`05` §2.1: no PSRAM; a flash record would compact the
+12 KiB log sector every ~30 messages — flash wear), so no history record key.
 
-**Last updated:** 2026-12-14 (group store on the NVS log, #24, hardware-verified). **Creator-signed group invites/key
+**Last updated:** 2026-12-14 (group store + favourites on the NVS log, #24/#22, hardware-verified). **Creator-signed group invites/key
 updates (inner `0x06`/`0x07`) are now verified before the key table is touched — issues #17/#18
 closed** (session peer must be the named signer; stored-admin + pinned-key rules for held
 groups; Ed25519 over the v1/v2(/v3) content; creator pin and no epoch regression; `0x25` senders
@@ -374,7 +377,9 @@ peer, and the only reference implementation we can talk to. Plan of record:
    status tick. **Proven on hardware 2026-12-14 (#24):** `gnew`/`gjoin`/invites persist on the
    status tick to the NVS log and reload on boot (incl. across reflash); the legacy 0xE000
    sector is migrated once, then erased. Group names from invites display as `#name` in the
-   room list and survive reboot. Still owed: favourites/history record keys.
+   room list and survive reboot. **Favourites persist the same way (key 8, #22 remainder,
+   hardware-verified 2026-12-14).** Message history remains a RAM ring by design (see the
+   layout note above).
 3. **License files:** MIT OR Apache-2.0; still not added, and the repo now has code, so
    this is overdue before the repo is ever made public.
 4. **Compressed payloads — answered (2026-12-13), by the wire rather than by preference.**

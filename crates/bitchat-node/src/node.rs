@@ -571,9 +571,16 @@ impl Node {
         self.seen_count += 1;
     }
 
-    /// The peers we have tabled from announces: (peer id, nickname bytes).
+    /// The peers we have tabled from announces: (peer id, nickname bytes). Ourselves is never
+    /// listed: a relayed copy of our own announce upserts our own id into the mesh table, and a
+    /// board must not offer itself as a chat in the dropdown (seen on c1+c2, 2026-12-14).
     pub fn peers(&self) -> impl Iterator<Item = ([u8; PEER_ID_LEN], &[u8])> {
-        self.mesh.peers.iter().map(|p| (p.id, p.nickname()))
+        let own = self.identity.peer_id();
+        self.mesh
+            .peers
+            .iter()
+            .filter(move |p| p.id != own)
+            .map(|p| (p.id, p.nickname()))
     }
 
     /// The nickname our announces carry (the settings screen edits this, #21).

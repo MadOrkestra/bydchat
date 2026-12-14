@@ -1449,6 +1449,24 @@ boards (`BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1`, espflash 4.7.0):
   `a_group_invite_inside_a_session_tables_the_group_by_name` in bitchat-node's loopback
   tests; boards cannot originate a named invite (pairwise session with the phone app), so
   board-to-board name propagation is not exercisable with only c1+c2.
+- Dropdown self-listing (2026-12-14): both boards showed themselves as a chat (`@c1` on c1)
+  because a relayed copy of our own announce upserts our own id into the mesh peer table.
+  Fixed in `bitchat-node`: `peers()` filters out our own id. Host test
+  `a_relayed_copy_of_our_own_announce_does_not_table_ourselves`; hardware-verified via a
+  temporary room-list log — c1 shows `#PUBLIC, @anon3095, @c2, #D280`, c2 shows
+  `#PUBLIC, @c1, @anon3095, #test, #D280, …` — neither lists itself.
+
+## 6zh. Favourites on the NVS log (2026-12-14, #22 remainder)
+
+`Key::Favourites` = 8, record count(1) + 4×8-byte peer ids (33 B), console `fav`/`unfav`/
+`favs`, persisted on the status tick, marked "favourite" in the room list. Verified on c1:
+`fav cb521c9d98e1dd6c` → `pinned favourite … persisted on the next status tick`, key=8
+record with c2's id visible in a 0xD000 dump, and **reflash + boot logs
+`favourites: loaded 1 from the NVS log`**. `unfav` writes a count=0 record (next boot:
+`loaded 0`); c2, never pinned, boots with no favourites line and no panic. Message history
+stays a capped RAM ring by design (05 §2.1 — no PSRAM, and a flash record would compact the
+12 KiB log sector every ~30 messages), so no history record key; decision recorded in
+STATUS.md.
 
 ## 7. Notes and vendor claims (not yet verified)
 
