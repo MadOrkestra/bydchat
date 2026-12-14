@@ -45,6 +45,9 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{
@@ -249,6 +252,12 @@ impl Layout {
     /// The part of `text` that fits a bubble: a message longer than the panel is trimmed
     /// here rather than drawn past the bubble's right edge, which is what a capped width
     /// would otherwise do.
+    /// The message text split into rows that fit one bubble width, word-wrapped (#30).
+    pub fn wrap<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        let limit = self.log.w - 2 * BUBBLE_MARGIN - 2 * BUBBLE_PAD;
+        wrap_text(text, limit)
+    }
+
     pub fn bubble_shown<'a>(&self, text: &'a str) -> &'a str {
         let limit = self.log.w - 2 * BUBBLE_MARGIN - 2 * BUBBLE_PAD;
         let mut shown = text;
@@ -462,6 +471,46 @@ fn measure_with(font: &FontRenderer<&'static [u8]>, text: &str) -> i32 {
 /// call: a proportional font means *which* characters are there decides the cut.
 pub fn elide(text: &str, max_w: i32) -> (&str, bool) {
     elide_with(&body(), text, max_w)
+}
+
+/// Split `text` into lines that each fit `max_w` in the body font, breaking on spaces (and
+/// hard-breaking a word longer than a whole line). Empty input yields one empty line.
+/// Word-wrap for the chat log: a long message takes several rows instead of eliding (#30).
+pub fn wrap_text(text: &str, max_w: i32) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while measure(rest) > max_w {
+        // Prefer the last space that still fits; otherwise hard-break at the pixel limit.
+        let mut cut = rest.len();
+        let mut best_space = None;
+        for (i, c) in rest.char_indices() {
+            if c == ' ' && measure(&rest[..i]) <= max_w {
+                best_space = Some(i);
+            }
+            if measure(&rest[..i]) > max_w {
+                cut = i;
+                break;
+            }
+        }
+        let at = match best_space {
+            Some(i) if i < cut => i + 1, // break after the space
+            _ => cut.max(1),             // hard-break (long word)
+        };
+        // Never split inside a multi-byte char.
+        let mut at = at;
+        while !rest.is_char_boundary(at) {
+            at -= 1;
+        }
+        lines.push(rest[..at].trim_end());
+        rest = rest[at..].trim_start_matches(' ');
+        if rest.is_empty() {
+            break;
+        }
+    }
+    if !rest.is_empty() || lines.is_empty() {
+        lines.push(rest);
+    }
+    lines
 }
 
 /// The tail of `text` that stays visible in the compose strip: a proportional font means
@@ -922,6 +971,25 @@ mod tests {
             assert_eq!(b.x, 0);
             assert_eq!(b.w, PANEL_W);
         }
+    }
+
+    #[test]
+    fn wrap_text_breaks_on_spaces_and_hard_breaks_long_words() {
+        let w = 60; // narrow, so wrapping is visible
+        let lines = wrap_text("hello world this is long", w);
+        assert!(lines.len() > 1);
+        for l in &lines {
+            assert!(measure(l) <= w, "line too wide: {l:?}");
+        }
+        assert_eq!(lines.concat().replace(' ', ""), "helloworldthisislong");
+        // A single word wider than the line is hard-broken, never dropped.
+        let long = "a".repeat(200);
+        let lines = wrap_text(&long, w);
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat(), long);
+        // Short text stays one line; empty is one empty line.
+        assert_eq!(wrap_text("hi", w), vec!["hi"]);
+        assert_eq!(wrap_text("", w), vec![""]);
     }
 
     #[test]

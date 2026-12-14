@@ -4110,7 +4110,7 @@ fn compose_text() -> alloc::string::String {
 fn ui_draw_log(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::Screen;
     Screen::clear_log(display, layout);
-    let lines = conversation();
+    let lines = conversation(layout);
     let rows = layout.log_lines() as usize;
     let shown = lines.len().min(rows);
     let start = lines.len() - shown;
@@ -4164,7 +4164,7 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
 fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::Screen;
     let rows = cyd_ui::dropdown_covered_rows(rooms().len(), layout);
-    let lines = conversation();
+    let lines = conversation(layout);
     let visible = layout.log_lines() as usize;
     let shown = lines.len().min(visible);
     let start = lines.len() - shown;
@@ -4180,7 +4180,7 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
 ///
 /// One builder for the three places that draw them (full paint, dropdown restore) so a
 /// partial repaint cannot disagree with the frame it lands in.
-fn conversation() -> alloc::vec::Vec<(bool, alloc::string::String)> {
+fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string::String)> {
     let selected = SELECTED.with(|s| *s);
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
     UI_LOG.with(|log| {
@@ -4193,10 +4193,12 @@ fn conversation() -> alloc::vec::Vec<(bool, alloc::string::String)> {
             if let Some(slot) = &log.lines[(log.next + i) % n]
                 && slot.target == selected
             {
-                v.push((
-                    slot.peer == ours,
-                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned(),
-                ));
+                let text =
+                    alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
+                // Word-wrap: a long message takes several rows instead of eliding (#30).
+                for chunk in layout.wrap(&text) {
+                    v.push((slot.peer == ours, alloc::borrow::ToOwned::to_owned(chunk)));
+                }
             }
         }
         v
@@ -4398,7 +4400,7 @@ async fn ui_loop(
                 // scroll, or a conversation switch, still repaints the whole log band. The
                 // compose strip goes with it — a send clears the line, and the cleared line has
                 // to be drawn, not just emptied in memory.
-                let lines = conversation();
+                let lines = conversation(&layout);
                 let rows = layout.log_lines() as usize;
                 let shown = lines.len().min(rows);
                 if lines.len() <= rows && shown == shown_lines + 1 {
@@ -4438,7 +4440,7 @@ async fn ui_loop(
             let t = Instant::now();
             ui_draw(&mut display, &layout, dropdown);
             p5!("ui: repaint {} ms", t.elapsed().as_millis());
-            shown_lines = conversation().len().min(layout.log_lines() as usize);
+            shown_lines = conversation(&layout).len().min(layout.log_lines() as usize);
             dirty = false;
         }
         let pressed = touch.pressed();
