@@ -176,6 +176,14 @@ from a stale target directory. Do not repeat either.
 - **Flash only a binary you just built from HEAD.** Check the build artefact's mtime against
   the newest commit (`stat` the ELF) before `espflash`; a stale build makes the bench show
   bugs you already fixed (and hide ones you have not).
+- **Delete the branch once its PR is merged.** A merged branch is dead weight: it clutters
+  `git branch -a`, it can be re-pointed by mistake, and its existence suggests the work is
+  still open. Verify `origin/main` carries the merge first, then
+  `git push origin --delete <branch>` and prune locally (`git branch -d`).
+- **Close what the PR resolved, after the PR is merged.** Issues the PR fixes are closed only
+  once the merge has actually landed on `main` — with the PR number in the closing comment.
+  Do not close them at PR-open time: if the PR is reworked or not merged, the issue was
+  never resolved.
 
 
 ## 8. Definition of done for a task
