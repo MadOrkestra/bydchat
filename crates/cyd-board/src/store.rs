@@ -50,7 +50,7 @@
 //! [`SECTOR_LEN`] is 4096 bytes, the ESP32 erase block and the size of an ESP-IDF NVS sector.
 //! The log uses [`SECTORS`] = 2 of them, because compaction needs somewhere to write. The
 //! whole record set is 11+32 (Noise) + 11+32 (signing) + 11+24 (nickname) + 4×(11+77) (group
-//! slots) + 11+33 (favourites) = 517 bytes, so a sector is ~87 % free for updates when the log
+//! slots) + 11+33 (favourites) + 11+16 (clock) = 544 bytes, so a sector is ~87 % free for updates when the log
 //! is mounted, and compaction happens roughly every 3.6 KB of appends.
 //!
 //! Compaction, in order:
@@ -137,6 +137,10 @@ pub const FAVOURITE_SLOTS: usize = 4;
 /// One stored favourites record: count(1) + up to [`FAVOURITE_SLOTS`] peer ids (8 each).
 pub const FAVOURITE_RECORD_LEN: usize = 1 + FAVOURITE_SLOTS * 8;
 
+/// One stored clock record: wall_ms(8, LE) + boot_ms at save(8, LE) — lets the board resume
+/// the real-time line after a reboot (#28).
+pub const CLOCK_RECORD_LEN: usize = 16;
+
 /// Largest payload any key stores: the longest of the identity keys and a group record.
 const MAX_PAYLOAD: usize = GROUP_RECORD_LEN;
 
@@ -210,11 +214,13 @@ pub enum Key {
     Group3 = 7,
     /// Favourites: count(1) + up to [`FAVOURITE_SLOTS`] peer ids (8 bytes each).
     Favourites = 8,
+    /// Clock: wall_ms(8 LE) + boot_ms at save(8 LE).
+    Clock = 9,
 }
 
 impl Key {
     /// Every key, in a fixed order so a scan or a compaction is deterministic.
-    pub const ALL: [Key; 8] = [
+    pub const ALL: [Key; 9] = [
         Key::NoiseStatic,
         Key::SigningSeed,
         Key::Nickname,
@@ -223,10 +229,11 @@ impl Key {
         Key::Group2,
         Key::Group3,
         Key::Favourites,
+        Key::Clock,
     ];
 
     /// How many keys there are; the size of the in-RAM index.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     /// The group slots, in order — what a group-store migration iterates.
     pub const GROUPS: [Key; GROUP_SLOTS] = [Key::Group0, Key::Group1, Key::Group2, Key::Group3];
@@ -248,6 +255,7 @@ impl Key {
             6 => Some(Key::Group2),
             7 => Some(Key::Group3),
             8 => Some(Key::Favourites),
+            9 => Some(Key::Clock),
             _ => None,
         }
     }
@@ -268,6 +276,7 @@ impl Key {
             Key::Group2 => "group2",
             Key::Group3 => "group3",
             Key::Favourites => "favourites",
+            Key::Clock => "clock",
         }
     }
 
@@ -289,6 +298,7 @@ impl Key {
             Key::Nickname => len <= MAX_NICKNAME,
             Key::Group0 | Key::Group1 | Key::Group2 | Key::Group3 => len == GROUP_RECORD_LEN,
             Key::Favourites => len == FAVOURITE_RECORD_LEN,
+            Key::Clock => len == CLOCK_RECORD_LEN,
         }
     }
 }
@@ -1506,6 +1516,25 @@ mod tests {
             store.read_into(Key::Favourites, &mut back),
             Err(Error::Absent)
         );
+    }
+
+    #[test]
+    fn clock_record_round_trips() {
+        let mut store = Store::mount(MemFlash::<0x4000>::erased()).expect("mount");
+        // wall_ms(8 LE) + boot_ms at save(8 LE).
+        let mut rec = [0u8; CLOCK_RECORD_LEN];
+        rec[..8].copy_from_slice(&1_700_000_000_000u64.to_le_bytes());
+        rec[8..].copy_from_slice(&60_000u64.to_le_bytes());
+        store.write(Key::Clock, &rec).expect("write clock");
+        assert_eq!(store.write(Key::Clock, &rec[..10]), Err(Error::BadLength));
+
+        let mut back = [0u8; CLOCK_RECORD_LEN];
+        assert_eq!(store.read_into(Key::Clock, &mut back), Ok(CLOCK_RECORD_LEN));
+        assert_eq!(&back, &rec);
+
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(store.read_into(Key::Clock, &mut back), Ok(CLOCK_RECORD_LEN));
+        assert_eq!(&back, &rec);
     }
 
     #[test]

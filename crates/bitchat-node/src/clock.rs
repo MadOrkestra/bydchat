@@ -112,6 +112,19 @@ impl Clock {
         self.offset
             .map(|_| saturating_i64(peer_ms).saturating_sub(saturating_i64(self.now_ms(boot_ms))))
     }
+
+    /// Restore a persisted `(wall_ms, boot_ms_at_save)` pair after a reboot (#28): the offset
+    /// becomes `wall - boot_at_save`, so `now_ms` continues the real-time line the last run
+    /// was on. Power-off time is *not* counted (no RTC), so the estimate is stale by exactly
+    /// the downtime — fine inside the peers' ±120 s window for short reboots, corrected by
+    /// the first peer sample beyond that (see [`RESYNC_MS`]). Returns `true` when this makes
+    /// the clock synced.
+    pub fn restore(&mut self, wall_ms: u64, boot_ms_at_save: u64) -> bool {
+        let candidate = saturating_i64(wall_ms).saturating_sub(saturating_i64(boot_ms_at_save));
+        let was_synced = self.synced();
+        self.offset = Some(candidate);
+        !was_synced
+    }
 }
 
 /// `u64 → i64` without the silent wrap: anything above `i64::MAX` (a quarter of a billion
@@ -224,5 +237,28 @@ mod tests {
         assert_eq!(clock.offset_ms(), Some(-4_000));
         assert_eq!(clock.now_ms(5_000), 1_000);
         assert_eq!(clock.now_ms(9_000), 5_000);
+    }
+    #[test]
+    fn restore_reestablishes_the_real_time_line_after_a_reboot() {
+        let mut clock = Clock::new();
+        assert!(!clock.synced());
+        // Last run: synced at real time 1_700_000_000_000, saved when uptime was 60_000.
+        assert!(clock.observe(1_700_000_000_000, 60_000));
+        // Reboot: restore from the persisted pair, uptime starts at 0 again.
+        let mut clock = Clock::new();
+        assert!(
+            clock.restore(1_700_000_000_000, 60_000),
+            "restore marks the clock synced"
+        );
+        assert!(clock.synced());
+        // 10 s after the reboot the estimate is real time + 10 s (downtime not counted).
+        assert_eq!(clock.now_ms(10_000), 1_700_000_000_000 - 60_000 + 10_000);
+        // A peer sample beyond jitter corrects the residual downtime error.
+        let real_now = 1_700_000_000_000 - 60_000 + 10_000 + 3_600_000; // 1 h of downtime
+        assert!(
+            clock.observe(real_now, 10_000),
+            "a large forward correction is accepted"
+        );
+        assert_eq!(clock.now_ms(10_000), real_now);
     }
 }

@@ -744,6 +744,11 @@ struct UiLine {
     /// Arrival sequence of the frame that produced this line, so the log can be ordered by
     /// first arrival rather than by when a stashed frame was finally replayed (#3).
     seq: u32,
+    /// Wall-clock stamp of the frame in seconds (0 = unknown), shown as HH:MM (#62). Kept
+    /// small: UI_LOG lives in .bss, which shares DRAM with the main stack on this board.
+    ts: u32,
+    /// FNV hash of our own DM's message id (0 = not a DM we sent) — drives the receipt mark.
+    id: u64,
 }
 
 /// Monotonic arrival counter: one seq per frame entering [`node_on_frame`].
@@ -864,6 +869,12 @@ fn ui_generation() -> u32 {
 
 /// Record one delivered message for the screen, in the conversation it belongs to.
 fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
+    ui_push_full(target_in, peer, text, wall_ms(), None);
+}
+
+/// [`ui_push`] with the frame's timestamp and (for our own DMs) its message id, so bubbles
+/// can show HH:MM and a read-receipt mark (#62).
+fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Option<[u8; 16]>) {
     if !UI_ENABLED {
         return;
     }
@@ -915,6 +926,8 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         len,
         text: [0u8; 64],
         seq,
+        ts: (ts / 1000) as u32,
+        id: id.map(|i| id_hash(&i)).unwrap_or(0),
     };
     // Shown exactly as it arrived: the old screen uppercased everything because cyd-board's
     // 5×7 font had no lowercase glyphs. The U8g2 face has them (measured: "hello" 26 px,
@@ -1233,6 +1246,49 @@ fn favourite_load() {
                 f.1 = count;
             });
             p5!("favourites: loaded {} from the NVS log", count);
+        }
+    });
+}
+
+/// Restore the last-known wall clock from the NVS log at boot (#28): the offset becomes
+/// `wall - boot_at_save`, so frames we send right after a reboot are stamped in real time
+/// instead of ~1970. Power-off time is not counted (no RTC) — the estimate is stale by the
+/// downtime and the first peer sample beyond jitter corrects it.
+fn clock_load() {
+    use cyd_board::store::Key;
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::CLOCK_RECORD_LEN];
+        if store.read_into(Key::Clock, &mut rec) == Ok(cyd_board::store::CLOCK_RECORD_LEN) {
+            let wall = u64::from_le_bytes(rec[..8].try_into().unwrap_or([0; 8]));
+            let boot_at_save = u64::from_le_bytes(rec[8..].try_into().unwrap_or([0; 8]));
+            if wall > 0 && CLOCK.with(|c| c.restore(wall, boot_at_save)) {
+                p5!(
+                    "nvs: clock restored from the log (wall={}, saved at uptime {} ms) — synced",
+                    wall,
+                    boot_at_save
+                );
+            }
+        }
+    });
+}
+
+/// Persist (wall_ms, boot_ms) on the status tick, only while synced (#28).
+fn clock_save() {
+    use cyd_board::store::Key;
+    if !CLOCK.with(|c| c.synced()) {
+        return;
+    }
+    let mut rec = [0u8; cyd_board::store::CLOCK_RECORD_LEN];
+    rec[..8].copy_from_slice(&wall_ms().to_le_bytes());
+    rec[8..].copy_from_slice(&boot_ms().to_le_bytes());
+    IDENTITY_STORE.with(|slot| {
+        if let Some(store) = slot.as_mut()
+            && store.write(Key::Clock, &rec).is_err()
+        {
+            p5!("nvs: could not persist the clock");
         }
     });
 }
@@ -1926,6 +1982,137 @@ type DmKey = ([u8; 8], [u8; 16]);
 type SeenDm = ([DmKey; SEEN_DM_SLOTS], usize);
 
 /// Is this message one we have already displayed? Records it when it is new.
+/// One sent-DM receipt record: (peer, message id, status) — 1 = sent, 2 = delivered, 3 = read.
+type SentReceipt = ([u8; 8], u64, u8);
+/// Receipt status of our own sent DMs (#62).
+static SENT_STATUS: NonReentrantMutex<[Option<SentReceipt>; 8]> = NonReentrantMutex::new([None; 8]);
+/// One received-but-unread DM id: (peer, message id) (#62).
+type UnreadDm = ([u8; 8], [u8; 16]);
+/// Received DM ids not yet acknowledged with a read receipt, per peer (#62).
+static RECV_UNREAD: NonReentrantMutex<[Option<UnreadDm>; 8]> = NonReentrantMutex::new([None; 8]);
+
+fn id16(id: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let n = core::cmp::min(id.len(), 16);
+    out[..n].copy_from_slice(&id[..n]);
+    out
+}
+
+/// FNV-1a of a message id, as a compact receipt key (the 8-slot tables make collisions
+/// harmless; the full id still goes on the wire).
+fn id_hash(id: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in id {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Record that we sent DM `id` to `peer` (status = sent).
+fn note_sent(peer: [u8; 8], id: &[u8]) {
+    SENT_STATUS.with(|slots| {
+        if slots
+            .iter()
+            .any(|s| s.is_some_and(|(p, i, _)| p == peer && i == id_hash(id)))
+        {
+            return;
+        }
+        let at = slots.iter().position(|s| s.is_none()).unwrap_or(0);
+        slots[at] = Some((peer, id_hash(id), 1));
+    });
+}
+
+/// A delivered (0x03) / read (0x02) receipt arrived for `id` from `peer`: bump the status.
+fn note_receipt(peer: [u8; 8], kind: u8, id: &[u8]) {
+    let status = if kind == inner::TYPE_READ_RECEIPT {
+        3
+    } else {
+        2
+    };
+    SENT_STATUS.with(|slots| {
+        for s in slots.iter_mut() {
+            if s.is_some_and(|(p, i, _)| p == peer && i == id_hash(id)) {
+                if let Some((_, _, st)) = s.as_mut() {
+                    *st = (*st).max(status);
+                }
+                return;
+            }
+        }
+    });
+    ui_wake();
+}
+
+/// The current receipt status of our own DM `id` to `peer` (0 = unknown).
+fn status_of(peer: [u8; 8], id: &u64) -> u8 {
+    SENT_STATUS.with(|slots| {
+        slots
+            .iter()
+            .flatten()
+            .find(|(p, i, _)| *p == peer && i == id)
+            .map(|(_, _, st)| *st)
+            .unwrap_or(0)
+    })
+}
+
+/// Remember a received DM id until the conversation is opened and a read receipt goes out.
+fn note_unread_dm(peer: [u8; 8], id: &[u8]) {
+    RECV_UNREAD.with(|slots| {
+        if slots
+            .iter()
+            .any(|s| s.is_some_and(|(p, i)| p == peer && i == id16(id)))
+        {
+            return;
+        }
+        let at = slots.iter().position(|s| s.is_none()).unwrap_or(0);
+        slots[at] = Some((peer, id16(id)));
+    });
+}
+
+/// Seal and queue a delivered/read receipt (`kind` = 0x03/0x02) for message id `id` (#62).
+fn send_receipt(peer: &[u8; 8], kind: u8, id: &[u8]) {
+    let mut out = [0u8; OUT_BUF];
+    match node(|n| n.send_private(peer, kind, id, out_ttl(), wall_ms(), &mut out)) {
+        Some(Ok(len)) => {
+            let link = LAST_SESSION.with(|s| *s).map(|(_, l)| l);
+            if let Some(link) = link {
+                let mut frame = [0u8; OUT_BUF];
+                frame[..len].copy_from_slice(&out[..len]);
+                let _ = queue_outbound(link, *peer, &frame[..len]);
+                p5!(
+                    "pm: sent {} receipt to {:02x?} for message id {:02x?}",
+                    if kind == inner::TYPE_READ_RECEIPT {
+                        "read"
+                    } else {
+                        "delivered"
+                    },
+                    peer,
+                    id
+                );
+            }
+        }
+        _ => p5!("pm: could not seal a receipt to {:02x?}", peer),
+    }
+}
+
+/// Opening a DM conversation marks its pending messages read: send 0x02 for each (#62).
+fn send_read_receipts_for(peer: [u8; 8]) {
+    if STEALTH.load(Ordering::Relaxed) {
+        return; // upstream also disables read receipts in stealth mode
+    }
+    RECV_UNREAD.with(|slots| {
+        for s in slots.iter_mut() {
+            if let Some((p, i)) = s
+                && *p == peer
+            {
+                let id = *i;
+                send_receipt(&peer, inner::TYPE_READ_RECEIPT, &id);
+                *s = None;
+            }
+        }
+    });
+}
+
 fn seen_dm_first_time(from: [u8; 8], id: &[u8], id_len: usize) -> bool {
     let mut key_id = [0u8; 16];
     let n = core::cmp::min(id_len, key_id.len());
@@ -2570,7 +2757,11 @@ fn next_message_id() -> [u8; 16] {
 /// [`TEST_DM`] the bench uses to originate one. The frame it produces is a whole `0x11`; whether
 /// it fits one ATT write or needs fragments is the transport's business (`plan_outbound`), not
 /// this function's.
-fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitchat_node::Error> {
+fn seal_text(
+    peer: &[u8; 8],
+    text: &[u8],
+    out: &mut [u8],
+) -> Result<(usize, [u8; 16]), bitchat_node::Error> {
     let msg_id = next_message_id();
     let reply = private_message::PrivateMessage {
         message_id: &msg_id,
@@ -2594,7 +2785,11 @@ fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitch
             out,
         )
     }) {
-        Some(result) => result,
+        Some(Ok(len)) => {
+            note_sent(*peer, &msg_id);
+            Ok((len, msg_id))
+        }
+        Some(Err(e)) => Err(e),
         None => Err(bitchat_node::Error::BufferTooSmall),
     }
 }
@@ -2739,6 +2934,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     &out[..len],
                     len
                 );
+                note_receipt(from, kind, &out[..len]);
                 return Action::Nothing;
             }
             let mut text = [0u8; TEXT_LOG];
@@ -2794,7 +2990,22 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 }
             };
             if seen_dm_first_time(from, &message_id, id_len) {
-                ui_push(Target::Dm(from), from, &text[..n]);
+                ui_push_full(
+                    Target::Dm(from),
+                    from,
+                    &text[..n],
+                    wall_ms(),
+                    Some(id16(&message_id[..id_len])),
+                );
+                // Read receipt: if this conversation is on screen, mark it read now;
+                // otherwise it goes out when the user opens the chat (upstream behavior,
+                // suppressed in stealth mode). #62.
+                let open = SELECTED.with(|s| *s) == Target::Dm(from);
+                if open && !STEALTH.load(Ordering::Relaxed) {
+                    send_receipt(&from, inner::TYPE_READ_RECEIPT, &message_id[..id_len]);
+                } else if !open {
+                    note_unread_dm(from, &message_id[..id_len]);
+                }
                 p5!(
                     "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
                     from,
@@ -2833,7 +3044,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // run, 2026-12-13), so a text that already carries our prefix gets the receipt
             // only.
             if DEV && !text[..n].starts_with(prefix) {
-                match seal_text(&from, &content[..prefix.len() + echo_len], out) {
+                match seal_text(&from, &content[..prefix.len() + echo_len], out).map(|(l, _)| l) {
                     Ok(echo_len) => {
                         if queue_outbound(link, from, &out[..echo_len]) {
                             p5!(
@@ -2911,7 +3122,8 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // second, "hashed" line on the sender's own screen (bench, 2026-12-14).
             let own = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
             if from != own {
-                ui_push(Target::Public, from, &out[..len]);
+                let ts = if timestamp != 0 { timestamp } else { wall_ms() };
+                ui_push_full(Target::Public, from, &out[..len], ts, None);
             }
             if channel.is_empty() {
                 p5!(
@@ -3030,6 +3242,15 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 // run's well-formed XX message 1 went unanswered.
                 if dev_seed_identity() {
                     p5!("noise: dev-seed identity — not dialing {:02x?} (#23)", peer);
+                    return Action::Nothing;
+                }
+                // Unsynced our msg1 would carry a ~1970 stamp and be silently dropped (#28);
+                // the peer's next announce syncs us and then we initiate.
+                if !CLOCK.with(|c| c.synced()) {
+                    p5!(
+                        "noise: clock not synced yet — not starting XX with {:02x?}",
+                        peer
+                    );
                     return Action::Nothing;
                 }
                 match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), out)) {
@@ -3251,6 +3472,13 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     if dev_seed_identity() {
                         p5!(
                             "noise: dev-seed identity — not dialing {:02x?} after its 0x11 (#23)",
+                            peer
+                        );
+                        return Action::Nothing;
+                    }
+                    if !CLOCK.with(|c| c.synced()) {
+                        p5!(
+                            "noise: clock not synced yet — not answering 0x11 from {:02x?} with XX msg1",
                             peer
                         );
                         return Action::Nothing;
@@ -3767,6 +3995,7 @@ async fn main(_spawner: Spawner) {
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
     group_store_load();
     favourite_load();
+    clock_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
         core::mem::size_of::<Node>()
@@ -3887,7 +4116,13 @@ async fn main(_spawner: Spawner) {
         .with_miso(peripherals.GPIO12);
         let mut display = Display::new(lcd_spi, dc, cs);
         let id = display.read_id();
-        p5!("ui: panel RDDID id={:02x?} (85 85 52 = ST7789)", id);
+        // RDDID (0x04) on these CYD boards returns garbage (MISO is unreliable/unwired:
+        // c1 read 00 0c 03 pre-init and 02 01 c0 post-init; c2 read 02 02 00 — never the
+        // ST7789's 85 85 52), so the panel is identified functionally, not by ID (#31).
+        p5!(
+            "ui: panel RDDID id={:02x?} (unreliable on this board; ST7789 = 85 85 52)",
+            id
+        );
         let panel = panel();
         p5!(
             "ui: panel init {:?} for mac={:02x?}",
@@ -4422,8 +4657,12 @@ fn console_pub(rest: &str) {
 /// conversation. What is *typed* is drawn on our own screen only — what leaves the board is
 /// unchanged (a digest for anything public), same rule as `ui_send`'s echo.
 fn console_echo(target: Target, body: &str) {
+    console_echo_id(target, body, None);
+}
+
+fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
-    ui_push(target, ours, body.as_bytes());
+    ui_push_full(target, ours, body.as_bytes(), wall_ms(), id);
 }
 
 fn console_dm_to(peer: [u8; 8], body: &str) {
@@ -4459,7 +4698,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
     }
     let mut frame = [0u8; OUT_BUF];
     match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
-        Ok(len) => {
+        Ok((len, msg_id)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
                     "console: queued a {} byte DM to {:02x?} on the {} link; it leaves on the next tick",
@@ -4467,7 +4706,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
                     peer,
                     link.label()
                 );
-                console_echo(Target::Dm(peer), &body[..end]);
+                console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
             }
@@ -4507,7 +4746,7 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
     }
     let mut frame = [0u8; OUT_BUF];
     match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
-        Ok(len) => {
+        Ok((len, msg_id)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
                     "console: queued a {} byte DM to {:02x?} on the {} link; it leaves on the next tick",
@@ -4515,7 +4754,7 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
                     peer,
                     link.label()
                 );
-                console_echo(Target::Dm(peer), &body[..end]);
+                console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
             }
@@ -4784,8 +5023,8 @@ fn ui_draw_log(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::L
     let rows = layout.log_lines() as usize;
     let shown = lines.len().min(rows);
     let start = lines.len() - shown;
-    for (i, (mine, text)) in lines[start..].iter().enumerate() {
-        Screen::draw_log_line(display, layout, i as i32, text, *mine);
+    for (i, (mine, text, status)) in lines[start..].iter().enumerate() {
+        Screen::draw_log_line(display, layout, i as i32, text, *mine, *status);
     }
 }
 
@@ -4860,7 +5099,9 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
     let start = lines.len() - shown;
     for row in rows {
         match start.checked_add(row as usize).and_then(|i| lines.get(i)) {
-            Some((mine, text)) => Screen::draw_log_line(display, layout, row, text, *mine),
+            Some((mine, text, status)) => {
+                Screen::draw_log_line(display, layout, row, text, *mine, *status)
+            }
             None => Screen::clear_log_line(display, layout, row),
         }
     }
@@ -4870,7 +5111,7 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
 ///
 /// One builder for the three places that draw them (full paint, dropdown restore) so a
 /// partial repaint cannot disagree with the frame it lands in.
-fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string::String)> {
+fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string::String, u8)> {
     let selected = SELECTED.with(|s| *s);
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
     UI_LOG.with(|log| {
@@ -4887,10 +5128,27 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string
             .collect();
         matching.sort_by_key(|slot| slot.seq);
         for slot in matching {
-            let text = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
+            let raw = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
+            // #62: public bubbles carry the sender's name and every bubble its HH:MM stamp.
+            let mine = slot.peer == ours;
+            let mut text = raw;
+            if selected == Target::Public && !mine {
+                text = alloc::format!("@{} {}", peer_label(slot.peer), text);
+            }
+            if slot.ts > 0 {
+                let secs = slot.ts as u64;
+                let hh = (secs / 3600) % 24;
+                let mm = (secs / 60) % 60;
+                text = alloc::format!("{} {:02}:{:02}", text, hh, mm);
+            }
+            let status = if mine && slot.id != 0 {
+                status_of(slot.peer, &slot.id)
+            } else {
+                0
+            };
             // Word-wrap: a long message takes several rows instead of eliding (#30).
             for chunk in layout.wrap(&text) {
-                v.push((slot.peer == ours, alloc::borrow::ToOwned::to_owned(chunk)));
+                v.push((mine, alloc::borrow::ToOwned::to_owned(chunk), status));
             }
         }
         v
@@ -4995,6 +5253,9 @@ fn ui_tap(
                 let target = list[i].0;
                 SELECTED.with(|s| *s = target);
                 unread_clear(target);
+                if let Target::Dm(peer) = target {
+                    send_read_receipts_for(peer);
+                }
                 p5!("ui: conversation selected: {:?}", target);
             }
         }
@@ -5209,13 +5470,14 @@ async fn ui_loop(
                 let rows = layout.log_lines() as usize;
                 let shown = lines.len().min(rows);
                 if lines.len() <= rows && shown == shown_lines + 1 {
-                    let (mine, text) = &lines[lines.len() - 1];
+                    let (mine, text, status) = &lines[lines.len() - 1];
                     cyd_ui::Screen::draw_log_line(
                         &mut display,
                         &layout,
                         (lines.len() - 1) as i32,
                         text,
                         *mine,
+                        *status,
                     );
                     shown_lines = shown;
                     p5!("ui: one-row append repaint (new message in the open chat)");
@@ -6497,6 +6759,12 @@ fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
 }
 
 fn announce_frame(out: &mut [u8]) -> Option<usize> {
+    // Unsynced, our stamp is raw uptime (~1970) and stock peers drop the frame silently
+    // (±120 s window, research/03 §7 point 9). The clock comes from a persisted record
+    // (clock_load, #28) or the first peer announce — until then we listen but stay quiet.
+    if !CLOCK.with(|c| c.synced()) {
+        return None;
+    }
     if STEALTH.load(Ordering::Relaxed) {
         // Stealth mode (settings screen, #21): we still receive and relay, but we do not
         // put our own name on the air.
@@ -6621,6 +6889,9 @@ async fn status_loop() {
         if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
             favourite_save();
         }
+        // Persist the wall clock every tick while synced, so a reboot resumes the real-time
+        // line (#28).
+        clock_save();
         // Same debounce for the nickname (settings screen edits).
         if NICKNAME_DIRTY.swap(false, Ordering::SeqCst) {
             nickname_save();

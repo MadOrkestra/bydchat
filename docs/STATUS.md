@@ -2,6 +2,19 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-14 (#20/#31/#36 session, host-verified). **Fuzz-lite landed**
+(`bitchat-proto/tests/fuzz_lite.rs` + the earlier router-level `bitchat-node` suite): every
+truncation, every single-byte flip and 256 seeded random mutations per seed across
+`frame::decode`, `fragment`, `inner`, `private_message`, `tlv` readers, capabilities and
+inflate — 2,390 cases, no panic, runs in CI as an ordinary test (#20). **Panel identified
+functionally as ST7789** (#31): RDDID (0x04) with CS properly toggled returns garbage on
+both boards (never `85 85 52`; MISO unreliable on these clones), so the boot log says so
+honestly — `docs/bringup-log.md` §6zq. **Ed25519 basepoint table decision** (#36): the
+`fast` feature's 30,720 B table stays — dropping it saves only 39,824 B of ELF (~1 % of
+the 4 MB part) and host verify is just ~13 % slower without it; confirmed in `.rodata`,
+not DRAM. All host suites (20 test binaries, 6 crates), fmt, host clippy, esp clippy
+`-D warnings` and the `--locked` p5 build are green.
+
 **Last updated:** 2026-12-14 (NVS identity persistence, #22 — hardware-verified). **The
 identity is no longer compiled in**: Noise static key, Ed25519 seed and nickname live in two
 sectors of the `nvs` partition (0xC000–0xDFFF) via `cyd_board::store`'s host-tested
@@ -495,6 +508,12 @@ peer, and the only reference implementation we can talk to. Plan of record:
       does not scan for us).
    2. `P5 clock: adopted the peer's time, offset … ms` — the phone stamped a frame and our
       timestamps are now inside its ±120 s window (`clock=synced` in the status line).
+      **2026-12-14 (#28):** the clock is also persisted to the NVS log (`Key::Clock`, saved on
+      the status tick, restored at boot), so a reboot starts synced instead of at ~1970;
+      announces and XX initiation are gated on `clock=synced`. Hardware-verified: reflash
+      boots with `nvs: clock restored from the log … — synced`. Long power-off still needs
+      RTC/SNTP (no RTC on this board) — the residual downtime error is corrected by the first
+      peer sample.
    3. `P5 noise: starting XX with …` then `P5 noise: handshake role=central step=2 …
       established=yes sessions=1` — **XX completed and a session exists.** `step=3` is the
       same thing when the *app* opens the handshake and we answer; `step=1` means we answered

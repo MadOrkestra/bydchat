@@ -1550,6 +1550,61 @@ Hardware check on c1+c2: DMs `first-dm`, `second-dm` from c2 arrived in order
 needs a mid-flight session drop (the phone's ~25–30 s drops, #16) to trigger — seq carriage
 through push/drain is code-reviewed, display order on the bench confirms the sort.
 
+## 6zo. Clock persisted to the NVS log + sends gated on synced clock (2026-12-14, #28)
+
+The announce/frame timestamp was boot-relative until a peer clock was adopted, so frames
+sent in that window were silently dropped by stock peers (±120 s freshness, research/03 §7
+point 9 — the §6t handshake failure and likely contributor to #16). Fix, two parts:
+
+- `Key::Clock` (9) in the log: wall_ms(8 LE) + boot_ms-at-save(8 LE), saved on every status
+  tick while synced, restored at boot via the new `Clock::restore` (offset = wall −
+  boot_at_save). Power-off time is not counted (no RTC): the estimate is stale by exactly the
+  downtime, and the first peer sample beyond the 5 s jitter threshold corrects it. Host test
+  `restore_reestablishes_the_real_time_line_after_a_reboot`; store test
+  `clock_record_round_trips` (45 cyd-board tests green).
+- Announces (`announce_frame`) and XX initiation (both `begin_handshake` sites) are now
+  gated on `clock synced` — unsynced we listen but stay quiet, instead of sending frames the
+  peer must drop.
+
+Hardware-verified on c1: after one synced run, a reflash boots with
+`nvs: clock restored from the log (wall=1797271325006, saved at uptime 50965 ms) — synced`
+*before* any peer frame, and the next peer sample only trimmed the ~24 s of downtime
+(offset 1797271274041 → 1797271349526). Long-term (RTC/SNTP over WiFi) remains the real fix
+for long power-off; this closes the reboot case.
+
+## 6zp. Bubble usernames/timestamps + read receipts (2026-12-14, #62)
+
+- Bubbles now carry `@nick ` (public, others' messages) and a `HH:MM` stamp (from the frame's
+  wall timestamp, or wall clock at arrival). `UiLine` keeps `ts: u32` (seconds) and a u64
+  FNV hash of our own DM's message id — deliberately small: the first version with a 16-byte
+  id per line grew UI_LOG past the DRAM/stack budget and crashed at boot with "write to the
+  stack guard value on ProCpu" (the stash comment in p5.rs documents the same constraint).
+- Read receipts (upstream inner 0x02 read / 0x03 delivered, body = message id): we track sent
+  DMs (`SENT_STATUS`, 1=sent/2=delivered/3=read), bump on incoming receipts, send 0x02 when a
+  DM arrives in the open conversation or when the conversation is opened from the dropdown
+  (suppressed in stealth, like upstream). Our own bubbles render ✓/✓✓/ACCENT ✓✓ at the
+  right edge (`Screen::draw_receipt`, polylines — the 5×7 font has no ✓ glyph).
+- Hardware-verified on c1+c2: c2 `dmto` → queued, c1 logged the DM and its delivered receipt
+  came back to c2 (`pm: from=[ed,13,…] delivered receipt for message id …`), note_receipt
+  path exercised, no panic, sessions=1. Read-on-open needs a screen tap (bench-only).
+- Harness note: after `espflash flash` the CH340 leaves the board in reset — a DTR low→high
+  pulse boots it reliably (uart2.py updated).
+
+## 6zq. Panel controller ID read (RDDID) — garbage on both boards; identified functionally as ST7789 (2026-12-14, #31)
+
+`read_id()` now asserts CS low/high around the RDDID (0x04) exchange — the first attempt
+omitted the CS toggling and read zeros. With CS handled, both boards still return
+nonsense, never ST7789's expected `85 85 52`:
+
+- c1: pre-init `00 0c 03`, post-init `02 01 c0`
+- c2: `02 02 00`
+
+MISO on these CYD clones is unreliable for the display, so the panel is identified
+**functionally as ST7789** (the CYD2USB init sequence drives it correctly — P1 proved
+RGB order, MADCTL and inversion behaviour). The `p5` boot log says this honestly instead
+of printing a bogus ID. Panel selection for new boards stays a two-candidate sweep
+(`05` R6); no panel-specific init is hard-coded from an ID read.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

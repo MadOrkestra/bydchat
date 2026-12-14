@@ -112,12 +112,16 @@ impl<'d> Display<'d> {
     /// ST7789. Needs MISO on the display bus; harmless if the pin is not wired — the read
     /// just returns garbage, which is exactly what the bring-up log wants to see (#31).
     pub fn read_id(&mut self) -> [u8; 3] {
-        // RDDID (0x04) answers with one dummy byte then the 3 ID bytes.
+        // RDDID (0x04) answers with one dummy byte then the 3 ID bytes. CS must be low for
+        // the whole exchange — without it the panel never sees the command and MISO reads
+        // zeros (that is what the first read returned, 2026-12-14, #31).
         let mut buf = [0u8; 4];
+        self.cs.set_low();
         self.dc.set_low();
         let _ = self.spi.write(&[0x04]);
         self.dc.set_high();
         let _ = self.spi.transfer(&mut buf);
+        self.cs.set_high();
         [buf[1], buf[2], buf[3]]
     }
 

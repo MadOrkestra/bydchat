@@ -51,7 +51,7 @@ use alloc::vec::Vec;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{
-    Circle, CornerRadii, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle,
+    Circle, CornerRadii, Polyline, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle,
 };
 use u8g2_fonts::FontRenderer;
 use u8g2_fonts::fonts::{u8g2_font_boutique_bitmap_9x9_bold_tf, u8g2_font_boutique_bitmap_9x9_tf};
@@ -893,13 +893,16 @@ impl Screen {
         text_at(d, vx, ttl_row.y + 15, &value, FG);
     }
 
-    /// One log line: `mine` right-aligns it, otherwise it hangs left.
+    /// One log line: `mine` right-aligns it, otherwise it hangs left. `status` is the read
+    /// receipt state for our own lines (0 = none, 1 = sent, 2 = delivered, 3 = read), drawn
+    /// as checkmarks inside the bubble's right edge (#62).
     pub fn draw_log_line<D: DrawTarget<Color = Rgb565>>(
         d: &mut D,
         layout: &Layout,
         index: i32,
         text: &str,
         mine: bool,
+        status: u8,
     ) {
         if index < 0 || index >= layout.log_lines() {
             return;
@@ -914,6 +917,31 @@ impl Screen {
             layout.bubble_shown(text),
             FG,
         );
+        if mine && status > 0 {
+            Self::draw_receipt(d, br, status);
+        }
+    }
+
+    /// One checkmark = sent, two = delivered, two in ACCENT = read (upstream's
+    /// DeliveryStatusView distinction, drawn with lines because the 5×7 font has no ✓).
+    fn draw_receipt<D: DrawTarget<Color = Rgb565>>(d: &mut D, br: R, status: u8) {
+        let colour = if status >= 3 { ACCENT } else { DIM };
+        let n = if status >= 2 { 2 } else { 1 };
+        let w = 5 * n + 2 * (n - 1); // check width 5, 2 px apart
+        let x0 = br.right() - BUBBLE_PAD - w;
+        let y = br.y + br.h / 2;
+        for k in 0..n {
+            let x = x0 + k * (5 + 2);
+            let check = [
+                Point::new(x, y + 2),
+                Point::new(x + 2, y + 4),
+                Point::new(x + 5, y - 1),
+            ];
+            Polyline::new(&check)
+                .into_styled(PrimitiveStyle::with_stroke(colour, 1))
+                .draw(d)
+                .ok();
+        }
     }
 
     /// Clear one log line (used when the log scrolls).
