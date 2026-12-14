@@ -33,7 +33,7 @@ fn seed_payloads() -> Vec<Vec<u8>> {
         kind: 0x02,
         ttl: 7,
         timestamp: 1_766_000_000_000,
-        flags: (Flags::HAS_SIGNATURE | Flags::IS_COMPRESSED) as u8,
+        flags: Flags::HAS_SIGNATURE | Flags::IS_COMPRESSED,
         sender: &[0x11; 8],
         recipient: Some(&[0x22; 8]),
         route: None,
