@@ -1332,6 +1332,22 @@ All observed on green `ec:64:c9:90:f9:28` (/dev/ttyUSB0, c1) and black `c0:cd:d6
   (logs `logs/p5ui-c1-…`, `logs/p5ui-c2-…`). Build note: `p5` only drives the display when compiled
   with `BITCHAT_UI=1` — without it the boot log is healthy and the glass stays dark; that is a
   build flag, not a fault.
+* **"c2 reachable on mesh but never security-verified" — root-caused (2026-12-14, night).** The
+  `Event::Peer` duplicate-link check condemned the link an announce arrived on whenever the
+  announce's *sender* was served on another slot — but a relayed announce names a third party:
+  c1's announce riding the phone's link to c2 hung up the *phone's* link mid-handshake
+  (`logs/inv-c2-20261214T023331Z.log`: `step=1 … established=no` then `redundant link …
+  disconnecting`; zero `established=yes` with the phone on c2, while c1 completed repeatedly).
+  Fix: only an announce whose sender equals the link's own `SESSION_PEERS` entry may mark the
+  link duplicate. Verified after the fix: c2 logs `established=yes` with the phone
+  (`logs/fix-c2-20261214T024107Z.log`).
+* **A touchscreen-sent message drew twice on the sender's screen (2026-12-14).** `ui_send`
+  pushed the local echo into `UI_LOG` and then the `console_dm_to`/`console_pub`/`console_gdm`
+  path echoed again via `console_echo` — one send, two log lines ("OP", then "OP2", on c2).
+  Fixed by removing the push from `ui_send` (6b32e80).
+* **Incoming message in the open chat cleared and redrew the whole log band** (~84% of the
+  panel — a visible flash). It now draws only the new bottom row when the log does not scroll
+  (`ui: one-row append repaint`, 9dc2c17); a scroll still repaints the band.
 
 * **White screens were the panel build flag, not the panel.** `BITCHAT_PANEL` was a compile-time
   choice and the daily builds forgot it, so both boards ran the generic ILI9341 start-up on ST7789
