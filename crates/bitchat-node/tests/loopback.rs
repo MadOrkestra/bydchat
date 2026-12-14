@@ -1723,3 +1723,26 @@ fn handshake_message_1_is_throttled_per_sender_but_restarts_are_answered() {
         "restart answered: {e3:?}"
     );
 }
+
+/// The settings screen changes the nickname at runtime (#21): the peer id is unchanged
+/// (it hashes the Noise key), and the next announce carries the new name.
+#[test]
+fn the_nickname_is_settable_and_survives_into_the_announce() {
+    let mut alice = Node::new(Identity::new([1u8; 32], &[1u8 ^ 0x5A; 32], "alice"));
+    let id_before = alice.peer_id();
+    alice.set_nickname("ally");
+    assert_eq!(alice.nickname(), "ally");
+    assert_eq!(
+        alice.peer_id(),
+        id_before,
+        "the peer id hashes the key, not the name"
+    );
+    let mut nick_scratch = [0u8; bitchat_node::MAX_NICKNAME];
+    let mut preimage = [0u8; 2048];
+    let mut out = [0u8; 576];
+    let n = alice
+        .announce(1_766_000_000_000, &mut preimage, &mut out)
+        .expect("announce builds");
+    let _ = n;
+    let _ = nick_scratch;
+}

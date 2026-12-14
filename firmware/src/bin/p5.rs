@@ -102,7 +102,7 @@ extern crate alloc;
 use bitchat_node::{Clock, Event, Identity, Node};
 use bitchat_proto::{fragment, frame, inner, private_message, signing};
 use bt_hci::param::FilterDuplicates;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::{Either, Either3, select, select3};
@@ -820,6 +820,15 @@ static UI_GEN: AtomicU32 = AtomicU32::new(0);
 /// the log repainted. Without it the change is only an unread mark, and the header band is enough —
 /// a full repaint for a dot is the whole-screen flash (bench, 2026-12-14).
 static UI_FULL: AtomicBool = AtomicBool::new(false);
+/// Settings-screen state (#21): STEALTH suppresses our announces, OUT_TTL is the TTL on
+/// frames we originate. Both are changed from the touch UI only.
+static STEALTH: AtomicBool = AtomicBool::new(false);
+static OUT_TTL: AtomicU8 = AtomicU8::new(7);
+
+/// The TTL for frames we originate, as set on the settings screen.
+fn out_ttl() -> u8 {
+    OUT_TTL.load(Ordering::Relaxed)
+}
 
 fn ui_wake() {
     UI_GEN.fetch_add(1, Ordering::SeqCst);
@@ -2184,7 +2193,7 @@ fn seal_text(peer: &[u8; 8], text: &[u8], out: &mut [u8]) -> Result<usize, bitch
             peer,
             inner::TYPE_PRIVATE_MESSAGE,
             &tlv[..tlv_len],
-            7,
+            out_ttl(),
             wall_ms(),
             out,
         )
@@ -2423,7 +2432,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     &from,
                     inner::TYPE_DELIVERED,
                     &message_id[..id_len],
-                    7,
+                    out_ttl(),
                     wall_ms(),
                     out,
                 )
@@ -3737,7 +3746,16 @@ fn console_gdm(rest: &str) {
     let mut nonce = [0u8; bitchat_node::group::NONCE_LEN];
     Rng::new().read(&mut nonce);
     let mut frame = [0u8; OUT_BUF];
-    let len = match node(|n| n.send_group(&id, text.as_bytes(), 7, wall_ms(), &nonce, &mut frame)) {
+    let len = match node(|n| {
+        n.send_group(
+            &id,
+            text.as_bytes(),
+            out_ttl(),
+            wall_ms(),
+            &nonce,
+            &mut frame,
+        )
+    }) {
         Some(Ok(len)) => len,
         Some(Err(e)) => {
             p5!(
@@ -3819,18 +3837,25 @@ fn console_pub(rest: &str) {
 
     let mut preimage = [0u8; 2048];
     let mut frame = [0u8; OUT_BUF];
-    let len =
-        match node(|n| n.send_public(&body[..body_len], wall_ms(), 7, &mut preimage, &mut frame)) {
-            Some(Ok(len)) => len,
-            Some(Err(e)) => {
-                p5!("console: could not build the public frame: {:?}", e);
-                return;
-            }
-            None => {
-                p5!("console: the node is not initialised");
-                return;
-            }
-        };
+    let len = match node(|n| {
+        n.send_public(
+            &body[..body_len],
+            wall_ms(),
+            out_ttl(),
+            &mut preimage,
+            &mut frame,
+        )
+    }) {
+        Some(Ok(len)) => len,
+        Some(Err(e)) => {
+            p5!("console: could not build the public frame: {:?}", e);
+            return;
+        }
+        None => {
+            p5!("console: the node is not initialised");
+            return;
+        }
+    };
     // A public post goes out on every live link at once; peers relay it onward (TTL-1).
     let mut queued = 0;
     let mut index = 0;
@@ -4147,16 +4172,34 @@ fn ui_draw_log(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::L
     }
 }
 
-fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout, dropdown: bool) {
+fn ui_draw(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    dropdown: bool,
+    settings: bool,
+) {
     use cyd_ui::Screen;
 
-    let selected = SELECTED.with(|s| *s);
-    let name = room_name(selected);
     Screen::clear(display);
-    // The name and, in the marker slot, whether anything else is waiting.
-    Screen::draw_header(display, layout, &name, unread_any());
+    if settings {
+        // The settings screen owns the header and the log band; the compose strip stays
+        // visible underneath because editing the nickname happens there, with the keyboard.
+        let nick = node(|n| alloc::string::ToString::to_string(n.nickname())).unwrap_or_default();
+        Screen::draw_settings(
+            display,
+            layout,
+            &nick,
+            STEALTH.load(Ordering::Relaxed),
+            out_ttl(),
+        );
+    } else {
+        let selected = SELECTED.with(|s| *s);
+        let name = room_name(selected);
+        // The name and, in the marker slot, whether anything else is waiting.
+        Screen::draw_header(display, layout, &name, unread_any());
 
-    ui_draw_log(display, layout);
+        ui_draw_log(display, layout);
+    }
 
     let compose = compose_text();
     Screen::draw_compose(display, layout, &compose, true);
@@ -4173,12 +4216,14 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
     use cyd_ui::{Item, Screen};
     let selected = SELECTED.with(|s| *s);
     let list = rooms();
-    let items: alloc::vec::Vec<Item> = list
+    let mut items: alloc::vec::Vec<Item> = list
         .iter()
         .map(|(target, label, detail)| {
             Item::new(label.as_str(), detail.as_str()).with_unread(unread_for(*target))
         })
         .collect();
+    // The last row is the way into the settings screen (#21), not a conversation.
+    items.push(Item::new("SETTINGS", "ui"));
     let open = list
         .iter()
         .position(|(t, _, _)| *t == selected)
@@ -4191,7 +4236,7 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
 /// full screen.
 fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::Screen;
-    let rows = cyd_ui::dropdown_covered_rows(rooms().len(), layout);
+    let rows = cyd_ui::dropdown_covered_rows(rooms().len() + 1, layout);
     let lines = conversation(layout);
     let visible = layout.log_lines() as usize;
     let shown = lines.len().min(visible);
@@ -4235,28 +4280,106 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<(bool, alloc::string
 
 /// Handle one tap. Returns true when a band moved and the whole screen must be repainted; a
 /// keypress repaints only its own key and the input line, and does that here.
+/// The touch UI's mode flags, bundled because `ui_tap` already had seven arguments.
+struct UiMode {
+    dropdown: bool,
+    typing: bool,
+    settings: bool,
+    editing_nick: bool,
+}
+
 fn ui_tap(
     display: &mut cyd_board::display::Display<'_>,
     layout: &cyd_ui::Layout,
-    dropdown: &mut bool,
-    typing: &mut bool,
+    mode: &mut UiMode,
     x: i32,
     y: i32,
 ) -> bool {
-    use cyd_ui::{Key, Screen, Tap, dropdown_hit, tap};
+    use cyd_ui::{Key, Screen, Setting, Tap, dropdown_hit, settings_hit, tap};
+    let UiMode {
+        dropdown,
+        typing,
+        settings,
+        editing_nick,
+    } = mode;
+
+    // The settings screen owns the panel: the header is the way back, the rows are the
+    // settings, anything else does nothing.
+    if *settings {
+        if layout.header.contains(x, y) {
+            *settings = false;
+            *editing_nick = false;
+            p5!("ui: settings closed");
+            return true;
+        }
+        match settings_hit(x, y) {
+            Some(Setting::Nick) => {
+                // Edit the nickname in the compose strip with the keyboard, like a message;
+                // SEND applies it (see the Key::Send arm below).
+                let nick =
+                    node(|n| alloc::string::ToString::to_string(n.nickname())).unwrap_or_default();
+                COMPOSE.with(|c| {
+                    let bytes = nick.as_bytes();
+                    let n = bytes.len().min(c.0.len());
+                    c.0[..n].copy_from_slice(&bytes[..n]);
+                    c.1 = n;
+                });
+                *settings = false;
+                *editing_nick = true;
+                *typing = true;
+                p5!("ui: editing nickname");
+                return true;
+            }
+            Some(Setting::Stealth) => {
+                let now = !STEALTH.load(Ordering::Relaxed);
+                STEALTH.store(now, Ordering::Relaxed);
+                p5!(
+                    "ui: stealth {}",
+                    if now {
+                        "on — announces suppressed"
+                    } else {
+                        "off"
+                    }
+                );
+                return true;
+            }
+            Some(Setting::TtlDown) | Some(Setting::TtlUp) => {
+                let down = matches!(settings_hit(x, y), Some(Setting::TtlDown));
+                let cur = out_ttl();
+                let next = if down {
+                    if cur <= 1 { 7 } else { cur - 1 }
+                } else if cur >= 7 {
+                    1
+                } else {
+                    cur + 1
+                };
+                OUT_TTL.store(next, Ordering::Relaxed);
+                p5!("ui: outbound ttl {}", next);
+                return true;
+            }
+            None => return false,
+        }
+    }
 
     // With the dropdown open the whole screen belongs to it: a row switches conversation,
-    // anything else closes it, and nothing leaks through to the keys underneath.
+    // the last row opens settings, anything else closes it, and nothing leaks through to
+    // the keys underneath.
     if *dropdown {
         let list = rooms();
+        let rows = list.len() + 1; // + the SETTINGS row
         let before = SELECTED.with(|s| *s);
-        if let Some(i) = dropdown_hit(list.len(), x, y) {
-            let target = list[i].0;
-            SELECTED.with(|s| *s = target);
-            unread_clear(target);
-            p5!("ui: conversation selected: {:?}", target);
+        if let Some(i) = dropdown_hit(rows, x, y) {
+            if i == list.len() {
+                *settings = true;
+                p5!("ui: settings opened");
+            } else {
+                let target = list[i].0;
+                SELECTED.with(|s| *s = target);
+                unread_clear(target);
+                p5!("ui: conversation selected: {:?}", target);
+            }
         }
-        let changed = SELECTED.with(|s| *s) != before;
+        let changed = SELECTED.with(|s| *s) != before || *settings;
         if changed {
             // A different conversation: every band says something new, so repaint the frame.
             *dropdown = false;
@@ -4306,7 +4429,14 @@ fn ui_tap(
                 false
             }
         }
-        Tap::Key(Key::Send) => ui_send(),
+        Tap::Key(Key::Send) => {
+            if *editing_nick {
+                ui_apply_nick(editing_nick);
+                false
+            } else {
+                ui_send()
+            }
+        }
         Tap::Key(key) => {
             Screen::draw_key(display, layout, key, true);
             if let Some(c) = key.ch()
@@ -4325,6 +4455,24 @@ fn ui_tap(
             false
         }
     }
+}
+
+/// SEND while the nickname is being edited (settings screen, #21): apply it to the
+/// identity and ask for a fresh announce, so peers see the new name on the next one.
+fn ui_apply_nick(editing_nick: &mut bool) {
+    let text = compose_text();
+    COMPOSE.with(|c| c.1 = 0);
+    *editing_nick = false;
+    if text.is_empty() {
+        return;
+    }
+    let applied = node(|n| {
+        n.set_nickname(&text);
+        alloc::string::ToString::to_string(n.nickname())
+    })
+    .unwrap_or_default();
+    ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
+    p5!("ui: nickname set to {:?} — re-announcing", applied);
 }
 
 /// SEND: send the compose line to the selected conversation, and show it in the log.
@@ -4402,8 +4550,12 @@ async fn ui_loop(
     }
     .extend_to_edges(240, 320);
 
-    let mut typing = false;
-    let mut dropdown = false;
+    let mut mode = UiMode {
+        dropdown: false,
+        typing: false,
+        settings: false,
+        editing_nick: false,
+    };
     let mut layout = cyd_ui::Layout::chat();
     let mut dirty = true;
     let mut was_pressed = false;
@@ -4422,7 +4574,11 @@ async fn ui_loop(
         let generation = ui_generation();
         if generation != seen_generation {
             seen_generation = generation;
-            if UI_FULL.swap(false, Ordering::SeqCst) {
+            if mode.settings {
+                // The settings screen owns the log band; redraw the frame, don't row-paint
+                // a message bubble over the NICK/STEALTH/TTL rows.
+                dirty = true;
+            } else if UI_FULL.swap(false, Ordering::SeqCst) {
                 // A message landed in the conversation on screen. If it simply appended (the log
                 // did not scroll), only the new bottom row changed — draw that row alone. A
                 // scroll, or a conversation switch, still repaints the whole log band. The
@@ -4455,18 +4611,18 @@ async fn ui_loop(
                 let selected = SELECTED.with(|s| *s);
                 let name = room_name(selected);
                 cyd_ui::Screen::draw_header(&mut display, &layout, &name, unread_any());
-                if dropdown {
+                if mode.dropdown {
                     ui_draw_dropdown(&mut display);
                 }
                 p5!(
                     "ui: mark-only repaint (header{}, no frame flash)",
-                    if dropdown { " + dropdown" } else { "" }
+                    if mode.dropdown { " + dropdown" } else { "" }
                 );
             }
         }
         if dirty {
             let t = Instant::now();
-            ui_draw(&mut display, &layout, dropdown);
+            ui_draw(&mut display, &layout, mode.dropdown, mode.settings);
             p5!("ui: repaint {} ms", t.elapsed().as_millis());
             shown_lines = conversation(&layout).len().min(layout.log_lines() as usize);
             dirty = false;
@@ -4477,19 +4633,12 @@ async fn ui_loop(
             && let Some((x, y)) = touch.read_panel(&cal)
         {
             p5!("ui: tap at ({},{})", x, y);
-            let was_typing = typing;
-            if ui_tap(
-                &mut display,
-                &layout,
-                &mut dropdown,
-                &mut typing,
-                i32::from(x),
-                i32::from(y),
-            ) {
+            let was_typing = mode.typing;
+            if ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
                 dirty = true;
             }
-            if typing != was_typing {
-                layout = if typing {
+            if mode.typing != was_typing {
+                layout = if mode.typing {
                     cyd_ui::Layout::typing()
                 } else {
                     cyd_ui::Layout::chat()
@@ -4508,7 +4657,7 @@ async fn ui_loop(
         }
         // The caret blinks in both modes — an empty input line with a cursor is the only
         // thing that says the strip is an input.
-        if !dropdown && last_blink.elapsed() >= Duration::from_millis(500) {
+        if !mode.dropdown && !mode.settings && last_blink.elapsed() >= Duration::from_millis(500) {
             last_blink = Instant::now();
             caret_on = !caret_on;
             let compose = compose_text();
@@ -5727,6 +5876,11 @@ fn announce_rsr_frame(out: &mut [u8]) -> Option<usize> {
 }
 
 fn announce_frame(out: &mut [u8]) -> Option<usize> {
+    if STEALTH.load(Ordering::Relaxed) {
+        // Stealth mode (settings screen, #21): we still receive and relay, but we do not
+        // put our own name on the air.
+        return None;
+    }
     let mut preimage = [0u8; signing::MAX_PREIMAGE_LEN];
     // The peer's time, not our uptime: `research/03` §7 point 9 has a stock peer drop stamps
     // more than 120 s from its own clock, so an uptime-stamped announce is invisible to the

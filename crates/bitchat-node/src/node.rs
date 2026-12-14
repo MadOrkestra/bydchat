@@ -42,7 +42,7 @@ use bitchat_proto::inner::Inner;
 use bitchat_proto::peer_id::PEER_ID_LEN;
 
 use crate::group;
-use crate::identity::{Identity, MAX_NICKNAME};
+use crate::identity::{Identity, MAX_NICKNAME, Nickname};
 use crate::session::{Error, Session};
 
 /// Sessions kept at once. One per link, and this board has one link at a time; four leaves
@@ -571,6 +571,18 @@ impl Node {
     /// The peers we have tabled from announces: (peer id, nickname bytes).
     pub fn peers(&self) -> impl Iterator<Item = ([u8; PEER_ID_LEN], &[u8])> {
         self.mesh.peers.iter().map(|p| (p.id, p.nickname()))
+    }
+
+    /// The nickname our announces carry (the settings screen edits this, #21).
+    pub fn nickname(&self) -> &str {
+        self.identity.nickname.as_str()
+    }
+
+    /// Replace the nickname, truncated to `MAX_NICKNAME` on a character boundary. The peer id
+    /// does not change (it hashes the Noise key, not the name); the next announce carries the
+    /// new one, which is why the caller re-announces.
+    pub fn set_nickname(&mut self, nick: &str) {
+        self.identity.nickname = Nickname::new(nick);
     }
 
     /// Store a group's shared key. Returns false when the table is full.

@@ -454,6 +454,61 @@ pub fn tap_row(layout: &Layout, x: i32, y: i32) -> Option<i32> {
     }
 }
 
+// ---------------------------------------------------------------- settings screen
+
+/// What a tap on the settings screen landed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    /// The NICK row: edit it with the keyboard.
+    Nick,
+    /// The STEALTH row: toggle it.
+    Stealth,
+    /// The left half of the TTL row: one less.
+    TtlDown,
+    /// The right half of the TTL row: one more.
+    TtlUp,
+}
+
+/// Settings rows are the same 22 px as dropdown rows and start at the header's bottom edge.
+pub const SETTINGS_ROW_H: i32 = DROPDOWN_ROW;
+/// NICK, STEALTH, TTL.
+pub const SETTINGS_ROWS: usize = 3;
+
+/// One settings row. The settings screen draws its rows from the header down, full width,
+/// so a row you can tap is by construction a row that was drawn.
+pub fn settings_row(i: usize) -> R {
+    R::new(
+        0,
+        HEADER_H + i as i32 * SETTINGS_ROW_H,
+        PANEL_W,
+        SETTINGS_ROW_H,
+    )
+}
+
+/// Hit-test a tap on the settings screen. The header is deliberately not handled here: in
+/// settings mode the header is the way back, exactly as it opens the dropdown in chat mode.
+/// The TTL row splits at the panel's midline — left half minus, right half plus.
+pub fn settings_hit(x: i32, y: i32) -> Option<Setting> {
+    for i in 0..SETTINGS_ROWS {
+        let row = settings_row(i);
+        if !row.contains(x, y) {
+            continue;
+        }
+        return Some(match i {
+            0 => Setting::Nick,
+            1 => Setting::Stealth,
+            _ => {
+                if x < PANEL_W / 2 {
+                    Setting::TtlDown
+                } else {
+                    Setting::TtlUp
+                }
+            }
+        });
+    }
+    None
+}
+
 /// Width of `text` in the body font, in pixels — what bubble and caret geometry use, so a
 /// proportional font cannot make a bubble too narrow for its own text.
 pub fn measure(text: &str) -> i32 {
@@ -775,6 +830,54 @@ impl Screen {
                 text_right(d, row.right() - 6, baseline, item.detail, DIM);
             }
         }
+    }
+
+    /// The settings screen, drawn in the chat layout: the header says SETTINGS with a back
+    /// chevron (the header tap is the way back), and the log band carries the NICK, STEALTH
+    /// and TTL rows. The compose strip stays visible below — editing the nickname happens
+    /// there, with the keyboard, exactly like a message.
+    pub fn draw_settings<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        nick: &str,
+        stealth: bool,
+        ttl: u8,
+    ) {
+        Self::fill(d, layout.header, HEADER);
+        let hbase = layout.header.y + 16;
+        text_at(d, 4, hbase, "< SETTINGS", FG);
+        Self::fill(d, layout.log, BG);
+
+        let nick_row = settings_row(0);
+        Self::fill(d, nick_row, HEADER);
+        text_at(d, nick_row.x + 6, nick_row.y + 15, "NICK", FG);
+        // The value is right-aligned in what the name leaves; a nickname is capped at 24
+        // bytes upstream, so eliding to the value column is enough.
+        let (nick_shown, _) = elide(nick, nick_row.w - 60);
+        text_right(d, nick_row.right() - 6, nick_row.y + 15, nick_shown, DIM);
+
+        let stealth_row = settings_row(1);
+        Self::fill(d, stealth_row, HEADER);
+        text_at(d, stealth_row.x + 6, stealth_row.y + 15, "STEALTH", FG);
+        text_right(
+            d,
+            stealth_row.right() - 6,
+            stealth_row.y + 15,
+            if stealth { "on" } else { "off" },
+            DIM,
+        );
+
+        let ttl_row = settings_row(2);
+        Self::fill(d, ttl_row, HEADER);
+        text_at(d, ttl_row.x + 6, ttl_row.y + 15, "TTL", FG);
+        // The row's right half is the steppers: `-` at its left edge, `+` at its right edge,
+        // the value between them — and the hit test splits at the same midline.
+        let half_x = ttl_row.x + ttl_row.w / 2;
+        text_at(d, half_x + 8, ttl_row.y + 15, "-", DIM);
+        text_right(d, ttl_row.right() - 8, ttl_row.y + 15, "+", DIM);
+        let value = alloc::format!("{ttl}");
+        let vx = half_x + (ttl_row.w / 2 - measure(&value)) / 2;
+        text_at(d, vx, ttl_row.y + 15, &value, FG);
     }
 
     /// One log line: `mine` right-aligns it, otherwise it hangs left.
@@ -1420,5 +1523,50 @@ mod tests {
         assert_eq!(Key::Char(3, 6).ch(), Some('M'));
         assert_eq!(Key::Space.ch(), Some(' '));
         assert_eq!(Key::Send.ch(), None);
+    }
+    /// Settings rows tile down from the header's bottom edge, full width, no overlap, and
+    /// stay on the panel — the same contract the dropdown rows have.
+    #[test]
+    fn settings_rows_tile_from_the_header_down() {
+        assert_eq!(settings_row(0).y, HEADER_H);
+        for i in 0..SETTINGS_ROWS {
+            let r = settings_row(i);
+            assert_eq!(r.w, PANEL_W);
+            assert_eq!(r.h, SETTINGS_ROW_H);
+            assert!(r.bottom() <= PANEL_H);
+            if i > 0 {
+                assert_eq!(r.y, settings_row(i - 1).bottom());
+            }
+        }
+    }
+
+    /// A tap inside a settings row hits exactly the setting that row draws, the TTL row
+    /// splits at the midline, and the header is *not* a setting (it is the way back).
+    #[test]
+    fn settings_taps_match_the_drawn_rows() {
+        let nick = settings_row(0);
+        assert_eq!(settings_hit(nick.x + 5, nick.y + 5), Some(Setting::Nick));
+        let stealth = settings_row(1);
+        assert_eq!(
+            settings_hit(stealth.x + 5, stealth.y + 5),
+            Some(Setting::Stealth)
+        );
+        let ttl = settings_row(2);
+        assert_eq!(settings_hit(ttl.x + 5, ttl.y + 5), Some(Setting::TtlDown));
+        assert_eq!(
+            settings_hit(ttl.right() - 5, ttl.y + 5),
+            Some(Setting::TtlUp)
+        );
+        assert_eq!(
+            settings_hit(PANEL_W / 2 - 1, ttl.y + 5),
+            Some(Setting::TtlDown)
+        );
+        assert_eq!(settings_hit(PANEL_W / 2, ttl.y + 5), Some(Setting::TtlUp));
+        assert_eq!(
+            settings_hit(120, 8),
+            None,
+            "the header is the way back, not a row"
+        );
+        assert_eq!(settings_hit(120, PANEL_H - 2), None, "below the last row");
     }
 }
