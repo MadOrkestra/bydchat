@@ -116,7 +116,10 @@ unread dot was a visible flash (`UI_FULL` vs `UI_GEN`, log line `ui: mark-only r
 
 Open: the phone's own link to a board still drops within ~30 s when both boards are in the room
 (the app reports the board "reachable on mesh" but unverified until an XX with it completes);
-long messages elide instead of wrapping; unread counts are marks, not numbers.
+long messages elide instead of wrapping. **Unread counts are numbers now (2026-12-14, #29):**
+the dropdown shows the per-conversation count where the asterisk was; the header keeps its dot.
+The room list sorts newest-activity-first (#PUBLIC pinned on top), and the header, compose strip
+and keyboard keys carry the dropdown's 1 px ACCENT frame.
 
 **The per-`inflated`-frame heap growth is root-caused (2026-12-14, #15):** not a leak in our
 code. `bitchat-node`/`bitchat-mesh`/`bitchat-proto` are `#![no_std]` and allocator-free, so

@@ -1468,6 +1468,22 @@ stays a capped RAM ring by design (05 §2.1 — no PSRAM, and a flash record wou
 12 KiB log sector every ~30 messages), so no history record key; decision recorded in
 STATUS.md.
 
+## 6zi. Dropdown sorting, unread counts, chrome frames (2026-12-14, #29 + UI request)
+
+- Room list sorts newest-activity-first (`#PUBLIC` pinned on top) via a monotonic
+  last-activity stamp recorded in `ui_push`. Hardware-verified: c2 sent `pub #bench …`,
+  `pub #zebra …`, `pub plain…`; c1's room list read
+  `#PUBLIC, #ZEBRA(1), #BENCH(1), @anon3095, #D280` — newest room first, unread counts shown.
+- Unread indicators are per-conversation counts in the dropdown (#29), not asterisks;
+  `Item.unread` is now a `u8`. Header keeps the any-unread dot.
+- The dropdown's 1 px ACCENT frame is now drawn on the header, the compose strip and every
+  keyboard key (same `frame()` helper in cyd-ui), so the interactive chrome reads as one
+  family. Visual — confirmed no repaint regressions on the bench (`ui: mark-only repaint`,
+  `ui: log-only repaint`, no panics).
+- Bug found by this test: `pub #tag text` panicked (`copy_from_slice` length mismatch) — the
+  channel tag is `text[1..end]` (end-1 bytes) but was copied into `[..end]`. Off-by-one also
+  made duplicate detection compare mismatched slices. Fixed in `ui_push`.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

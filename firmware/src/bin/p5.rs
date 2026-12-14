@@ -863,20 +863,23 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
     if target == Target::Public && text.first() == Some(&b'#') {
         let end = text.iter().position(|&b| b == b' ').unwrap_or(text.len());
         if end > 1 && end <= 24 {
+            // The tag is text[1..end] — end-1 bytes; `end` is the space's index, not the tag's
+            // length (off-by-one here panicked on every `pub #tag text`, found 2026-12-14).
+            let tag_len = end - 1;
             CHANNELS.with(|c| {
                 let known =
                     c.0.iter()
                         .take(c.1)
-                        .any(|(t, l)| *l == end && t[..end] == text[1..end]);
+                        .any(|(t, l)| *l == tag_len && t[..tag_len] == text[1..end]);
                 if !known && c.1 < 4 {
-                    c.0[c.1] = ([0u8; 24], end);
-                    c.0[c.1].0[..end].copy_from_slice(&text[1..end]);
+                    c.0[c.1] = ([0u8; 24], tag_len);
+                    c.0[c.1].0[..tag_len].copy_from_slice(&text[1..end]);
                     c.1 += 1;
                 }
             });
             let mut tag = [0u8; 24];
-            tag[..end].copy_from_slice(&text[1..end]);
-            target = Target::Channel(tag, end);
+            tag[..tag_len].copy_from_slice(&text[1..end]);
+            target = Target::Channel(tag, tag_len);
             body = if end < text.len() {
                 &text[end + 1..]
             } else {
@@ -885,6 +888,7 @@ fn ui_push(target_in: Target, peer: [u8; 8], text: &[u8]) {
         }
     }
     let text = body;
+    note_activity(target);
     let len = core::cmp::min(text.len(), 64);
     let mut line = UiLine {
         target,
@@ -4527,14 +4531,61 @@ fn unread_any() -> bool {
     })
 }
 
-/// Does this conversation have messages waiting in it?
-fn unread_for(target: Target) -> bool {
+/// How many messages wait in this conversation (#29: the dropdown shows the count, not a dot).
+fn unread_for(target: Target) -> u8 {
     UNREAD.with(|(slots, n)| {
         slots
             .iter()
             .take(*n)
             .flatten()
-            .any(|(t, count)| *t == target && *count > 0)
+            .find(|(t, _)| *t == target)
+            .map(|(_, count)| *count)
+            .unwrap_or(0)
+    })
+}
+
+/// Last-activity sequence number per conversation, for sorting the room list newest first.
+/// `None` = never active; the counter only has to be monotonic, not wall-clock.
+static ACTIVITY: NonReentrantMutex<[Option<(Target, u32)>; 12]> =
+    NonReentrantMutex::new([const { None }; 12]);
+static ACTIVITY_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Stamp `target` as the most recently active conversation.
+fn note_activity(target: Target) {
+    let seq = ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    ACTIVITY.with(|slots| {
+        for slot in slots.iter_mut() {
+            if slot.is_some_and(|(t, _)| t == target) {
+                *slot = Some((target, seq));
+                return;
+            }
+        }
+        // New conversation: take the first free slot, else evict the oldest.
+        let slot = match slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => slot,
+            None => {
+                let oldest = slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.map(|(_, q)| q).unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                &mut slots[oldest]
+            }
+        };
+        *slot = Some((target, seq));
+    });
+}
+
+/// The last-activity stamp of a conversation (0 = never active).
+fn activity_of(target: Target) -> u32 {
+    ACTIVITY.with(|slots| {
+        slots
+            .iter()
+            .flatten()
+            .find(|(t, _)| *t == target)
+            .map(|(_, seq)| *seq)
+            .unwrap_or(0)
     })
 }
 
@@ -4609,6 +4660,14 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
         out.push((Target::Group(id), label, detail));
     }
     out.truncate(ROOM_ROWS);
+    // Newest first: #PUBLIC stays pinned on top, everything else sorts by last activity,
+    // newest at the top; never-active rooms keep their relative order at the bottom (the sort
+    // is stable).
+    if out.len() > 1 {
+        let mut tail = out.split_off(1);
+        tail.sort_by(|a, b| activity_of(b.0).cmp(&activity_of(a.0)));
+        out.extend(tail);
+    }
     out
 }
 
