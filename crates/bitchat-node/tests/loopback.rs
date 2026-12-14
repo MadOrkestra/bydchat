@@ -918,15 +918,15 @@ fn a_public_message_from_an_unknown_author_is_delivered_but_counted() {
 /// room for a value that size before it lands in a static. The first `p5` boot proved what
 /// happens otherwise: on a 23.8 KB main stack the 22.9 KB temporary walked `sp` 21,856 bytes
 /// past the bottom and esp-hal's guard panicked before the radio was even up. This test is the
-/// budget, so a future field cannot quietly break the boot. It is 9,688 bytes today; 12 KiB
-/// leaves room for the temporary, the caller's frame and its arguments on the smallest stack
-/// the linker will hand the firmware (24 KB at a 48 KiB heap).
+/// budget, so a future field cannot quietly break the boot. The main stack is 34,464 bytes
+/// since 2026-12-14 (the group-store buffer shrank from 4 KiB to 324 B), so 13 KiB leaves
+/// room for the temporary, the caller's frame and its arguments.
 #[test]
 fn the_node_fits_the_stack_that_has_to_hold_a_temporary_of_it() {
     let size = core::mem::size_of::<Node>();
     assert!(
-        size <= 12 * 1024,
-        "Node is {size} bytes; the main stack is ~24 KB and has to hold a temporary of it"
+        size <= 13 * 1024,
+        "Node is {size} bytes; the main stack is 34,464 bytes and has to hold a temporary of it"
     );
     // The largest piece is the reassembler's static slots (`MAX_FRAME` per slot), so name it.
     let reassembly = bitchat_mesh::reassembly::MAX_FRAME * bitchat_mesh::reassembly::MAX_CONCURRENT;
@@ -1632,5 +1632,61 @@ fn a_compressed_v2_frame_keeps_its_whole_route_on_rebuild() {
     assert!(
         rebuilt.flags & Flags::IS_COMPRESSED == 0,
         "compressed flag cleared"
+    );
+}
+
+/// XX message 1 throttle: on a wall clock, a second fresh message 1 from a *different* sender
+/// inside the gap is a flood and is ignored; a restart from the peer that owns the incoming
+/// slot is always answered (a stock app restarts XX, §6i).
+#[test]
+fn handshake_message_1_is_throttled_per_sender_but_restarts_are_answered() {
+    use bitchat_proto::frame::{self, Frame};
+    let now: u64 = 1_766_000_000_000;
+    let mut bob = node(0x92, "bob");
+    let msg1 = |sender: [u8; 8], out: &mut [u8]| {
+        let wire = Frame {
+            version: 1,
+            kind: bitchat_mesh::node::TYPE_NOISE_HANDSHAKE,
+            ttl: 7,
+            timestamp: now,
+            flags: 0,
+            sender: &sender,
+            recipient: None,
+            route: None,
+            payload: &[0x42u8; 32],
+            signature: None,
+            consumed: 0,
+        };
+        frame::encode(&wire, out).unwrap()
+    };
+    let alice = node(0x81, "alice").peer_id();
+    let mallory = node(0x77, "mallory").peer_id();
+    let mut buf = [0u8; 128];
+    // alice's message 1 is answered (step 1).
+    let n = msg1(alice, &mut buf);
+    let mut f1 = vec![0u8; 576];
+    f1[..n].copy_from_slice(&buf[..n]);
+    let e1 = bob.on_frame(&mut f1, n, now, [0u8; 32], &mut [0u8; 576]);
+    assert!(matches!(e1, Event::Handshake { step: 1, .. }), "{e1:?}");
+    // mallory's message 1 500 ms later: throttled.
+    let n = msg1(mallory, &mut buf);
+    let mut f2 = vec![0u8; 576];
+    f2[..n].copy_from_slice(&buf[..n]);
+    let e2 = bob.on_frame(&mut f2, n, now + 500, [0u8; 32], &mut [0u8; 576]);
+    assert!(
+        matches!(
+            ignored_reason(&e2),
+            Some(bitchat_mesh::node::Ignored::TooManyHandshakes)
+        ),
+        "a flood of message 1s from new senders is throttled: {e2:?}"
+    );
+    // alice restarts her own handshake: answered again.
+    let n = msg1(alice, &mut buf);
+    let mut f3 = vec![0u8; 576];
+    f3[..n].copy_from_slice(&buf[..n]);
+    let e3 = bob.on_frame(&mut f3, n, now + 600, [0u8; 32], &mut [0u8; 576]);
+    assert!(
+        matches!(e3, Event::Handshake { step: 1, .. }),
+        "restart answered: {e3:?}"
     );
 }

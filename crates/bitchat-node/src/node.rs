@@ -48,6 +48,8 @@ use crate::session::{Error, Session};
 /// Sessions kept at once. One per link, and this board has one link at a time; four leaves
 /// room for a peer that re-handshakes without tearing the old session down first.
 pub const MAX_SESSIONS: usize = 4;
+/// Minimum gap between an answered XX message 1 and a *different* sender's message 1.
+const HANDSHAKE_MIN_GAP_MS: u64 = 2_000;
 
 /// TTL on the frames this node originates. Upstream's default is 7.
 pub const DEFAULT_TTL: u8 = 7;
@@ -172,6 +174,9 @@ pub struct Node {
     seen_count: usize,
     outgoing: Option<Pending>,
     incoming: Option<Pending>,
+    /// Last answered XX message 1: (sender, at). A fresh message 1 from a *different* sender
+    /// inside the gap is a flood — any 32-byte blob resets the single incoming slot otherwise.
+    last_handshake_answer: Option<([u8; PEER_ID_LEN], u64)>,
     /// Compressed frames expanded since construction. Not mesh policy — the mesh never learns a
     /// frame was compressed — so it is counted here, where the work happens.
     inflated: u32,
@@ -189,6 +194,7 @@ impl Node {
             seen_count: 0,
             outgoing: None,
             incoming: None,
+            last_handshake_answer: None,
             inflated: 0,
         }
     }
@@ -1001,6 +1007,24 @@ impl Node {
         if frame.payload.len() != 32 {
             return Event::Unusable;
         }
+        // Throttle: a fresh message 1 from a sender other than the one we last answered,
+        // inside the gap, is a flood — it would reset the single incoming slot. Only on a
+        // wall clock (boot-relative ms cannot measure a gap), and a restart from the last
+        // answered peer is always allowed (a stock app restarts XX, §6i).
+        const WALL_CLOCK_FLOOR_MS: u64 = 86_400_000;
+        let throttled = now_ms >= WALL_CLOCK_FLOOR_MS
+            && match self.last_handshake_answer {
+                Some((peer, at)) => {
+                    peer != sender && now_ms.saturating_sub(at) < HANDSHAKE_MIN_GAP_MS
+                }
+                None => false,
+            };
+        if throttled {
+            return Event::Ignored {
+                kind: Some(mesh::TYPE_NOISE_HANDSHAKE),
+                reason: mesh::Ignored::TooManyHandshakes,
+            };
+        }
         let mut handshake = HandshakeState::new(Role::Responder, &[], self.identity.noise_static);
         handshake.set_ephemeral(ephemeral);
         if handshake.read_message(frame.payload, &mut message).is_err() {
@@ -1014,6 +1038,7 @@ impl Node {
             handshake,
             peer: Some(sender),
         });
+        self.last_handshake_answer = Some((sender, now_ms));
         match self.encode_handshake(&sender, &reply[..len], now_ms, out) {
             Ok(written) => Event::Handshake {
                 peer: Some(sender),

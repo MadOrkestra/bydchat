@@ -97,6 +97,17 @@ pub enum Ignored {
     /// Opened, but the bytes inside are not a `bitchat` inner payload, or do not fit the caller's
     /// buffer. The session is fine, so this points at the inner format rather than the crypto.
     BadInner,
+    /// The frame's timestamp is more than ±120 s from our own clock — a replay, not live
+    /// traffic (`docs/research/03` §7 point 9, upstream's freshness rule). Only enforced when
+    /// the caller's clock is a wall clock, never on boot-relative milliseconds.
+    Stale,
+    /// A leave (`0x03`) without a valid signature. Unsigned leaves are not trusted: they would
+    /// let any radio peer evict anyone from the table.
+    UnsignedLeave,
+    /// An XX message 1 answered too soon after the last one from the same sender. Any 32-byte
+    /// blob reads as a message 1, so without a throttle a flood resets the single incoming
+    /// handshake slot at will and starves a real handshake.
+    TooManyHandshakes,
 }
 
 /// What the caller should do with the frame it just handed over.
@@ -164,6 +175,8 @@ pub struct Stats {
     pub bad_signatures: u32,
     /// Signed frames from a peer we have no key for. Accepted, but uncheckable.
     pub unverifiable: u32,
+    /// Frames dropped by the ±120 s timestamp freshness rule.
+    pub stale: u32,
 }
 
 pub struct Node {
@@ -224,7 +237,6 @@ impl Node {
         };
         let announces_here = kind == TYPE_ANNOUNCE;
         let is_fragment = kind == TYPE_FRAGMENT;
-        let is_leave = kind == TYPE_LEAVE;
         let signed = frame.flags & Flags::HAS_SIGNATURE != 0;
         if signed {
             self.stats.signed = self.stats.signed.saturating_add(1);
@@ -232,6 +244,15 @@ impl Node {
         if self.seen.check_and_insert(key, now_ms) {
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
             return Outcome::Ignored(Ignored::Duplicate);
+        }
+
+        // Upstream's freshness rule (±120 s, `docs/research/03` §7 point 9): a captured signed
+        // frame replayed after the 300 s dedup window must not re-enter the mesh. Only
+        // enforceable on a wall clock — boot-relative ms cannot be compared to a peer's stamp.
+        const WALL_CLOCK_FLOOR_MS: u64 = 86_400_000; // 1 day: no real boot is that old, in ms
+        if now_ms >= WALL_CLOCK_FLOOR_MS && timestamp != 0 && timestamp.abs_diff(now_ms) > 120_000 {
+            self.stats.stale = self.stats.stale.saturating_add(1);
+            return Outcome::Ignored(Ignored::Stale);
         }
 
         if is_fragment {
@@ -262,15 +283,6 @@ impl Node {
                     self.relay_or_drop(buf, ttl)
                 }
                 Err(e) => Outcome::Ignored(Ignored::FragmentRejected(e)),
-            };
-        }
-
-        if is_leave {
-            self.peers.remove(&sender);
-            let relay = self.decrement_ttl(buf, ttl);
-            return Outcome::Left {
-                from: sender,
-                relay,
             };
         }
 
@@ -377,6 +389,20 @@ impl Node {
         }
 
         match kind {
+            TYPE_LEAVE => {
+                // Signature verification above already dropped a *forged* signed leave;
+                // an unsigned one is dropped here. Either way an attacker cannot evict a
+                // peer from the table with one frame.
+                if !signed {
+                    return Outcome::Ignored(Ignored::UnsignedLeave);
+                }
+                self.peers.remove(&sender);
+                let relay = self.decrement_ttl(buf, ttl);
+                Outcome::Left {
+                    from: sender,
+                    relay,
+                }
+            }
             TYPE_MESSAGE => {
                 self.stats.messages = self.stats.messages.saturating_add(1);
                 let relay = self.decrement_ttl(buf, ttl);
@@ -1579,5 +1605,105 @@ mod tests {
             ),
             "a TableFull announce is flooded, not dropped"
         );
+    }
+
+    /// Upstream's ±120 s freshness rule: a replayed frame (stamp far from our wall clock) is
+    /// dropped as stale; a fresh one passes; and the rule is inert on a boot-relative clock.
+    #[test]
+    fn a_stale_frame_is_dropped_and_a_fresh_one_passes() {
+        let now: u64 = 1_766_000_000_000; // a wall clock
+        let sender = [0x11u8; 8];
+        let make = |timestamp: u64| {
+            let wire = Frame {
+                version: 1,
+                kind: TYPE_MESSAGE,
+                ttl: 7,
+                timestamp,
+                flags: 0,
+                sender: &sender,
+                recipient: None,
+                route: None,
+                payload: b"ping",
+                signature: None,
+                consumed: 0,
+            };
+            let mut buf = [0u8; 64];
+            let n = frame::encode(&wire, &mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let mut node = node();
+        let mut out = [0u8; 64];
+        // 200 s old: stale.
+        let mut stale = make(now - 200_000);
+        assert!(matches!(
+            node.on_frame(&mut stale, now, &mut out),
+            Outcome::Ignored(Ignored::Stale)
+        ));
+        // 60 s old: fine.
+        let mut fresh = make(now - 60_000);
+        assert!(matches!(
+            node.on_frame(&mut fresh, now, &mut out),
+            Outcome::Message { .. }
+        ));
+        // Same old stamp on a boot-relative clock (5 s uptime): no wall clock, no rule.
+        let mut boot = make(999_999_999);
+        assert!(matches!(
+            node.on_frame(&mut boot, 5_000, &mut out),
+            Outcome::Message { .. }
+        ));
+    }
+
+    /// A leave must be signed and verify: unsigned leaves are dropped, signed ones evict.
+    #[test]
+    fn an_unsigned_leave_is_ignored_and_a_signed_one_evicts() {
+        let mut node = node();
+        let mut out = [0u8; 256];
+        // Table alice.
+        let n = build(&keys(), b"alice", 1_000, 7, &mut out);
+        let mut buf = [0u8; 256];
+        buf[..n].copy_from_slice(&out[..n]);
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1_000, &mut out),
+            Outcome::Peer { .. }
+        ));
+        let alice = bitchat_proto::peer_id::peer_id(&NOISE_KEY);
+        let sender = alice;
+        let leave = |signed: bool, timestamp: u64, out: &mut [u8]| {
+            let wire = Frame {
+                version: 1,
+                kind: TYPE_LEAVE,
+                ttl: 7,
+                timestamp,
+                flags: if signed { Flags::HAS_SIGNATURE } else { 0 },
+                sender: &sender,
+                recipient: None,
+                route: None,
+                payload: b"",
+                signature: None,
+                consumed: 0,
+            };
+            if signed {
+                let mut preimage = [0u8; MAX_PREIMAGE_LEN];
+                encode_signed(&keys(), &wire, &mut preimage, out).unwrap()
+            } else {
+                frame::encode(&wire, out).unwrap()
+            }
+        };
+        // Unsigned: ignored, alice stays.
+        let mut buf = [0u8; 256];
+        let n = leave(false, 2_000, &mut buf);
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 2_000, &mut out),
+            Outcome::Ignored(Ignored::UnsignedLeave)
+        ));
+        assert_eq!(node.peers.len(), 1, "an unsigned leave evicts nobody");
+        // Signed by alice: evicts and relays.
+        let mut buf = [0u8; 256];
+        let n = leave(true, 3_000, &mut buf);
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 3_000, &mut out),
+            Outcome::Left { relay: Some(6), .. }
+        ));
+        assert!(node.peers.is_empty(), "a signed leave evicts");
     }
 }
