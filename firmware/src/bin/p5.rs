@@ -4688,6 +4688,29 @@ fn room_name(target: Target) -> alloc::string::String {
     alloc::string::String::from("#PUBLIC")
 }
 
+/// The header title: the room name plus `(active/total)` users. Public/channel counts the
+/// peer table (active = announced within the mesh timeout); a DM counts the peer itself;
+/// a group with a stored roster counts roster members present and fresh. Groups joined by
+/// key only have no roster, so they show no count.
+fn header_title(target: Target) -> alloc::string::String {
+    let name = room_name(target);
+    let now = wall_ms();
+    let counts: Option<(usize, usize)> = match target {
+        Target::Public | Target::Channel(..) => {
+            Some(node(|n| n.peer_counts(now)).unwrap_or((0, 0)))
+        }
+        Target::Dm(id) => {
+            let active = node(|n| n.peer_active(&id, now)).unwrap_or(false);
+            Some((active as usize, 1))
+        }
+        Target::Group(id) => node(|n| n.group_counts(&id, now)).flatten(),
+    };
+    match counts {
+        Some((active, total)) => alloc::format!("{} ({}/{})", name, active, total),
+        None => name,
+    }
+}
+
 /// The compose line as text, for drawing and for measuring the caret.
 fn compose_text() -> alloc::string::String {
     let (buf, len) = COMPOSE.with(|c| *c);
@@ -4736,7 +4759,7 @@ fn ui_draw(
         );
     } else {
         let selected = SELECTED.with(|s| *s);
-        let name = room_name(selected);
+        let name = header_title(selected);
         // The name and, in the marker slot, whether anything else is waiting.
         Screen::draw_header(display, layout, &name, unread_any());
 
@@ -5153,7 +5176,7 @@ async fn ui_loop(
                 // Only a mark moved (a message in another conversation, a new group): repaint the
                 // header band — and the dropdown, which carries the per-room `*` — not the frame.
                 let selected = SELECTED.with(|s| *s);
-                let name = room_name(selected);
+                let name = header_title(selected);
                 cyd_ui::Screen::draw_header(&mut display, &layout, &name, unread_any());
                 if mode.dropdown {
                     ui_draw_dropdown(&mut display);

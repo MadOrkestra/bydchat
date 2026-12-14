@@ -583,6 +583,52 @@ impl Node {
             .map(|p| (p.id, p.nickname()))
     }
 
+    /// (active, total) peers in the table at `now_ms`: active = announced within
+    /// [`mesh::PEER_TIMEOUT_MS`]. Total includes stale entries until `expire_peers` removes
+    /// them, which is exactly the active/total split a room header wants to show.
+    pub fn peer_counts(&self, now_ms: u64) -> (usize, usize) {
+        let mut active = 0;
+        let mut total = 0;
+        for p in self.mesh.peers.iter() {
+            total += 1;
+            if now_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS {
+                active += 1;
+            }
+        }
+        (active, total)
+    }
+
+    /// Is this peer active at `now_ms` (announced within the timeout)?
+    pub fn peer_active(&self, id: &[u8; PEER_ID_LEN], now_ms: u64) -> bool {
+        self.mesh
+            .peers
+            .get(id)
+            .map(|p| now_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS)
+            .unwrap_or(false)
+    }
+
+    /// (active, total) members of a group we hold, at `now_ms`: total is the stored roster
+    /// size, active counts roster members whose peer id is fresh in the peer table.
+    /// `None` when the group is unknown or was joined by key only (no roster to count).
+    pub fn group_counts(
+        &self,
+        id: &[u8; group::GROUP_ID_LEN],
+        now_ms: u64,
+    ) -> Option<(usize, usize)> {
+        let g = self.group_key(id)?;
+        if !g.has_roster() {
+            return None;
+        }
+        let mut active = 0;
+        for m in &g.members[..g.member_count] {
+            let pid = bitchat_proto::peer_id::peer_id(&m.signing_key);
+            if self.peer_active(&pid, now_ms) {
+                active += 1;
+            }
+        }
+        Some((active, g.member_count))
+    }
+
     /// The nickname our announces carry (the settings screen edits this, #21).
     pub fn nickname(&self) -> &str {
         self.identity.nickname.as_str()

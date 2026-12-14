@@ -523,6 +523,43 @@ fn an_announce_from_one_node_reaches_the_other() {
     assert_eq!(bob.stats().verified, 1, "and its signature verified");
 }
 
+/// The header's (active/total) user count: a tabled peer is active while its announce is
+/// within the mesh timeout, and still counts toward the total until `expire_peers` drops it.
+#[test]
+fn peer_counts_split_active_from_total() {
+    let mut alice = node(0x71, "alice");
+    let mut bob = node(0x72, "bob");
+    let alice_id = alice.peer_id();
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    let mut out = [0u8; 256];
+    deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+
+    assert_eq!(bob.peer_counts(1_000), (1, 1), "fresh announce: active");
+    assert_eq!(
+        bob.peer_counts(1_000 + 29_000),
+        (1, 1),
+        "still inside the 30 s window"
+    );
+    assert_eq!(
+        bob.peer_counts(1_000 + 31_000),
+        (0, 1),
+        "stale but not yet expired: total only"
+    );
+    assert!(bob.peer_active(&alice_id, 1_000));
+    assert!(!bob.peer_active(&alice_id, 1_000 + 31_000));
+    assert_eq!(
+        bob.expire_peers(1_000 + 31_000),
+        1,
+        "then the tick drops it"
+    );
+    assert_eq!(bob.peer_counts(1_000 + 31_000), (0, 0));
+}
+
 /// A relayed copy of our *own* announce must not put ourselves in our own peer list — the
 /// dropdown would offer the board a chat with itself (seen on c1+c2, 2026-12-14).
 #[test]

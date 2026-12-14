@@ -1504,6 +1504,18 @@ STATUS.md.
   (AGENTS.md §4) — "real posts unhashed" would be a deliberate change to that rule, not made
   here.
 
+## 6zk. (active/total) user count in the header (2026-12-14)
+
+The header title now carries `#ROOM (active/total)`: public/channel counts the mesh peer
+table (active = announced within `PEER_TIMEOUT_MS` = 30 s; total includes stale entries until
+the 10 s expire tick drops them), a DM counts the peer itself (1/1 or 0/1), and a group with
+a stored roster counts fresh roster members / member count (key-only groups show no count).
+New `bitchat-node` APIs `peer_counts` / `peer_active` / `group_counts`, host-tested by
+`peer_counts_split_active_from_total` (39 node tests green). Note the count includes the
+board itself (the raw table does; only the dropdown's chat list filters self). Hardware-
+verified on c1: header read `#PUBLIC (3/3)` with c1+c2+phone around, then `(2/2)` after the
+phone's announce aged past 30 s.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
