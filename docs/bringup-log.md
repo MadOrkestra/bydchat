@@ -1605,6 +1605,63 @@ RGB order, MADCTL and inversion behaviour). The `p5` boot log says this honestly
 of printing a bogus ID. Panel selection for new boards stays a two-candidate sweep
 (`05` R6); no panel-specific init is hard-coded from an ID read.
 
+## 6zr. Phone↔board XX regression: the HW SHA wrapper dropped `update()` remainders (2026-12-14, #65)
+
+**Symptom.** After the #35 HW-SHA session, no board could complete Noise XX with the
+stock phone app: the app sent XX message 1 every ~15–30 s, the board answered with a
+96-byte message 2, and the app never sent message 3 (`logs/relayK/L/M-c1.log`). At the
+same time c1↔c2 XX still established — the fact that made the bug hard to see.
+
+**Root cause.** `bitchat_proto::sha256::sha256_parts` (the `hw-sha` path added by #35,
+commit `e88da7b` at 11:24 — after the last verified phone handshake on 12-13) called
+
+```rust
+let _ = nb::block!(digest.update(part));
+```
+
+but esp-hal 1.3.0's `ShaDigest::update` **returns the tail of the input that did not fit
+the engine's 64-byte chunk**, and the caller must feed it back (esp-hal does exactly that
+internally: `remaining = nb::block!(Self::update(self, remaining))` in a loop, sha.rs
+`fn update(&mut self, mut remaining: &[u8])`). Discarding the tail truncated every hash
+whose input crossed a chunk boundary inside one `update()` call. In the XX responder's
+message 2 that is exactly `mix_hash` of the encrypted static key — `hash(h(32) || ct(48))`,
+whose boundary falls inside the 48-byte part — so the transcript hash `h` was wrong from
+there on and the message 2's final 16-byte tag (empty-payload AEAD over `AD = h`) was
+wrong. A correct peer (the app) rejects message 2 and retries message 1 forever.
+
+**Why c1↔c2 still worked.** Both boards run the same truncated hash, so each computes the
+*identical* wrong `h` and the wrong tags cancel: two wrong implementations agree with each
+other and disagree with the spec. The bench had no true cross-check of the handshake — the
+stock app was the only correct reference. Announce signatures kept verifying throughout
+because Ed25519 verify uses curve25519-dalek's own SHA-512, not this wrapper.
+
+**Proof (host replay, no board needed).** c1 ran the dev-seed generation-3 identity, so
+its Noise static key is derivable from the repo. Replaying all 22 message-2 transmissions
+captured in `relayM-c1.log`: every on-wire message 2 matches a host `bitchat-noise` replay
+for bytes 0..80 (ephemeral + encrypted static, tag included — proving the message-1
+ephemeral, our ephemeral, the static key and the hash state to that point were all
+correct) and diverges at exactly byte 80, the final tag. 22/22.
+
+**Fix.** `sha256_parts` feeds `update`'s remainder back until the part is consumed. The
+boot self-test gained a known-answer vector for the failing shape (32-byte + 48-byte
+parts, boundary inside the second part, NIST-independent digest computed offline) — the
+old "abc" vector (3 bytes, one part) cannot catch this class.
+
+**Verified on hardware (2026-12-14 21:49–22:00).** Both boards flashed with the fix;
+NVS identities preserved (c1 `ed13dfd8ce30ca6c`, c2 `cb521c9d98e1dd6c`):
+
+- boot: `hw sha256 self-test ok (NIST abc + 32+48 chunk-boundary vectors)`;
+- phone→c1 XX completed with **no cache clearing and no app restart**:
+  `handshake link=peripheral0 step=2 ... established=yes sessions=1` and
+  `SESSION UP: [e0, ab, ...] authenticated us (inner 0x21)`. This also disproves #65's
+  stale-key hypothesis — the app re-learns a peer's new key from the announce, nothing to
+  forget;
+- a console DM from c1 reached the app, which answered with the delivered receipt
+  (inner 0x03) — message round trip verified in both directions;
+- c1↔c2 XX re-established post-flash (`sessions=1`, relay counters moving).
+
+The NVS erase earlier that evening was a red herring for the handshake failure.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

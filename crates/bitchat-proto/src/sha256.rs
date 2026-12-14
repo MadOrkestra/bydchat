@@ -56,7 +56,24 @@ mod imp {
                 // The engine can be busy between blocks; `block!` spins until the
                 // (infallible) update lands. We hold the only context, so this cannot
                 // deadlock against another hasher of ours.
-                let _ = nb::block!(digest.update(part));
+                //
+                // `update` returns the tail of `part` that did not fit the engine's
+                // 64-byte chunk — the caller must feed it back, or the tail never
+                // enters the hash. Dropping it corrupted every transcript hash whose
+                // input crossed a chunk boundary (the Noise msg2/msg3 `mix_hash` of a
+                // 48-byte ciphertext does, on every handshake) — our own boards
+                // cancelled the error against each other, a stock app rightly refused
+                // the handshake (#65). esp-hal feeds the remainder back the same way
+                // (esp-hal sha.rs, `fn update(&mut self, mut remaining: &[u8])`).
+                let mut remaining: &[u8] = part;
+                while !remaining.is_empty() {
+                    // nb 1.x `block!` still wraps in `Result`; the error type is
+                    // `Infallible`, so the Err arm is unreachable.
+                    match nb::block!(digest.update(remaining)) {
+                        Ok(rest) => remaining = rest,
+                        Err(e) => match e {},
+                    }
+                }
             }
             let _ = nb::block!(digest.finish(&mut out));
             out
