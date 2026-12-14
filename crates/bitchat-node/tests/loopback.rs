@@ -523,6 +523,32 @@ fn an_announce_from_one_node_reaches_the_other() {
     assert_eq!(bob.stats().verified, 1, "and its signature verified");
 }
 
+/// A relayed copy of our *own* announce must not put ourselves in our own peer list — the
+/// dropdown would offer the board a chat with itself (seen on c1+c2, 2026-12-14).
+#[test]
+fn a_relayed_copy_of_our_own_announce_does_not_table_ourselves() {
+    let mut alice = node(0x61, "alice");
+    let alice_id = alice.peer_id();
+
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+
+    // Bob relays the announce back to alice, as the mesh does.
+    let mut out = [0u8; 256];
+    let (event, _) = deliver(&mut alice, &frame[..n], 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Peer { .. }),
+        "the announce is still processed"
+    );
+    assert!(
+        !alice.peers().any(|(id, _)| id == alice_id),
+        "but our own id is filtered out of the peer list"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Fragmentation, end to end
 //

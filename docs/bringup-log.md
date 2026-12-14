@@ -1449,6 +1449,12 @@ boards (`BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1`, espflash 4.7.0):
   `a_group_invite_inside_a_session_tables_the_group_by_name` in bitchat-node's loopback
   tests; boards cannot originate a named invite (pairwise session with the phone app), so
   board-to-board name propagation is not exercisable with only c1+c2.
+- Dropdown self-listing (2026-12-14): both boards showed themselves as a chat (`@c1` on c1)
+  because a relayed copy of our own announce upserts our own id into the mesh peer table.
+  Fixed in `bitchat-node`: `peers()` filters out our own id. Host test
+  `a_relayed_copy_of_our_own_announce_does_not_table_ourselves`; hardware-verified via a
+  temporary room-list log — c1 shows `#PUBLIC, @anon3095, @c2, #D280`, c2 shows
+  `#PUBLIC, @c1, @anon3095, #test, #D280, …` — neither lists itself.
 
 ## 6zh. Favourites on the NVS log (2026-12-14, #22 remainder)
 
