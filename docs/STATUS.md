@@ -377,7 +377,15 @@ peer, and the only reference implementation we can talk to. Plan of record:
    dev seeds are used only when the store is empty AND `ALLOW_DEV_IDENTITY=1`, and such a
    boot is gated (`dev_seed_identity`) and warned about. A persisted identity survives reboot
    *and* reflash. The nickname (settings screen) is persisted the same way, debounced on the
-   status tick. **Proven on hardware 2026-12-14 (#24):** `gnew`/`gjoin`/invites persist on the
+   status tick. **Keys at rest are plaintext (open, #24):** the remaining half of #24 is ESP32
+   flash encryption (eFuse `FLASH_CRYPT_CNT`/`FLASH_CRYPT_CONFIG`) — the only mechanism that
+   fits (NVS encryption doesn't apply to our raw esp-storage sectors; per-boot keys break
+   persistence). Deliberately NOT burned on the dev boards yet: they run dev-seed identities
+   (public by construction, gated by #23), so encrypting them protects nothing, and the eFuse
+   burn is irreversible — espflash 4.7.0 also can't flash encrypted images, so this needs
+   espefuse/esp-idf tooling plus an encryption-enabled bootloader build. Sequenced for
+   deployment day after #16/#28 and moving off dev seeds; plan written up on #24 (2026-12-14).
+   **Proven on hardware 2026-12-14 (#24):** `gnew`/`gjoin`/invites persist on the
    status tick to the NVS log and reload on boot (incl. across reflash); the legacy 0xE000
    sector is migrated once, then erased. Group names from invites display as `#name` in the
    room list and survive reboot. **Favourites persist the same way (key 8, #22 remainder,
