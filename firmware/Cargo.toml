@@ -23,6 +23,10 @@ path = "src/bin/p3.rs"
 # Feature esp32, not esp32s3: espflash board-info reports "esp32 (revision v3.1)"
 # for the board on the desk (2026-12-12), 4 MB flash, no PSRAM.
 esp-hal = { version = "1.3.0", features = ["esp32"] }
+# Raw access to one flash sector (the tail of the `nvs` partition) for the group table —
+# esp-hal 1.3 exposes no NVS API, and a reflash used to wipe every group name and key.
+esp-storage = { version = "0.11", features = ["esp32"] }
+embedded-storage = "0.3"
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32"] }
 # uart: a classic ESP32 has no USB-Serial-JTAG — the port is a CH34x/CP210x bridge
 # (/dev/cu.usbserial-* on macOS, /dev/ttyUSB0 on Linux) — so logs leave through

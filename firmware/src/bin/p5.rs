@@ -901,6 +901,146 @@ macro_rules! p5 {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Group table in flash. A reflash used to wipe every group key and name (they lived in RAM
+// only), so after each flash a board showed #341C again and could not read #yolo until the phone
+// re-sent the invite. esp-hal 1.3 has no NVS API, so the table lives in the last 4 KiB sector of
+// the `nvs` partition (0xE000), which nothing else in this firmware uses. One sector, one magic,
+// a checksum, at most four records — a bench room never has more groups than that.
+// ---------------------------------------------------------------------------
+
+/// Offset of the group-store sector: the tail of the `nvs` partition (0x9000 + 0x6000 - 0x1000).
+const GROUP_STORE_OFFSET: u32 = 0xE000;
+const GROUP_STORE_MAGIC: &[u8; 8] = b"CYDGRP01";
+/// One stored group: id(16) + key(32) + epoch(4) + name length(1) + name(24).
+const GROUP_RECORD: usize = 16 + 32 + 4 + 1 + bitchat_node::group::MAX_GROUP_NAME;
+const GROUP_STORE_MAX: usize = 4;
+
+/// FNV-1a, 32-bit: enough to notice a torn write, not a security boundary (the sector is not
+/// secret — the group key inside it is, and it is exactly as protected as it was in RAM).
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for b in bytes {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// The one sector buffer, in DRAM rather than on a stack: `group_store_load` runs inside
+/// `node_init` on the main task, and a 4 KiB stack array there wrote past the stack guard and
+/// halted both boards (2026-12-14).
+static GROUP_SECTOR: NonReentrantMutex<[u8; 4096]> = NonReentrantMutex::new([0xFF; 4096]);
+
+/// Read the stored groups into the node and the name table. Called once at boot; a missing or
+/// corrupt sector just means "no groups yet", which is what a fresh board has anyway.
+fn group_store_load() {
+    // `Peripherals::steal()` because the peripheral is otherwise taken by `esp_hal::init`; the
+    // documented "panics if called more than once" is `Flash::new`'s singleton check, which the
+    // steal bypasses, so load and save can each build their own handle.
+    let mut flash =
+        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    GROUP_SECTOR.with(|sector| {
+        if flash.read(GROUP_STORE_OFFSET, sector).is_err() {
+            p5!("group store: read failed — groups start empty");
+            return;
+        }
+        if &sector[..8] != GROUP_STORE_MAGIC {
+            return; // never written
+        }
+        let count = sector[8] as usize;
+        if count > GROUP_STORE_MAX {
+            return;
+        }
+        let crc_stored = u32::from_le_bytes(sector[9..13].try_into().unwrap_or([0; 4]));
+        if fnv1a(&sector[13..13 + count * GROUP_RECORD]) != crc_stored {
+            p5!("group store: checksum mismatch — groups start empty");
+            return;
+        }
+        for record in sector[13..13 + count * GROUP_RECORD].chunks(GROUP_RECORD) {
+            let mut id = [0u8; 16];
+            id.copy_from_slice(&record[..16]);
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&record[16..48]);
+            let epoch = u32::from_le_bytes(record[48..52].try_into().unwrap_or([0; 4]));
+            let name_len = record[52] as usize;
+            let name = &record[53..53 + name_len];
+            let group = bitchat_node::Group::unnamed(id, key, epoch);
+            if node(|n| n.join_group(group)).unwrap_or(false) {
+                remember_group_name(id, name);
+                p5!(
+                    "group store: loaded {:02x?} epoch={} name=\"{}\"",
+                    id,
+                    epoch,
+                    ascii(name)
+                );
+            }
+        }
+    });
+}
+
+/// Write the current group table (node keys + names) back to the sector.
+fn group_store_save() {
+    let mut flash =
+        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    // Snapshot what is stored: the node's groups and the names beside them.
+    let groups: alloc::vec::Vec<([u8; 16], [u8; 32], u32)> = node(|n| {
+        n.group_ids()
+            .copied()
+            .collect::<alloc::vec::Vec<_>>()
+            .into_iter()
+            .map(|id| {
+                let g = n_group(&id);
+                (id, g.0, g.1)
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    GROUP_SECTOR.with(|image| {
+        image.fill(0xFF);
+        image[..8].copy_from_slice(GROUP_STORE_MAGIC);
+        let count = core::cmp::min(groups.len(), GROUP_STORE_MAX);
+        image[8] = count as u8;
+        let mut at = 13;
+        for (id, key, epoch) in groups.iter().take(count) {
+            let record = &mut image[at..at + GROUP_RECORD];
+            record[..16].copy_from_slice(id);
+            record[16..48].copy_from_slice(key);
+            record[48..52].copy_from_slice(&epoch.to_le_bytes());
+            let name = group_name(*id).unwrap_or_default();
+            let bytes = name.as_bytes();
+            let len = core::cmp::min(bytes.len(), bitchat_node::group::MAX_GROUP_NAME);
+            record[52] = len as u8;
+            record[53..53 + len].copy_from_slice(&bytes[..len]);
+            at += GROUP_RECORD;
+        }
+        let crc = fnv1a(&image[13..at]);
+        image[9..13].copy_from_slice(&crc.to_le_bytes());
+        if flash
+            .erase(GROUP_STORE_OFFSET, GROUP_STORE_OFFSET + 4096)
+            .is_ok()
+        {
+            if flash.write(GROUP_STORE_OFFSET, image).is_ok() {
+                p5!("group store: wrote {} group(s) to flash", count);
+            } else {
+                p5!("group store: write failed — the table lives until the next reboot");
+            }
+        } else {
+            p5!("group store: erase failed — the table lives until the next reboot");
+        }
+    });
+}
+
+/// One group's key and epoch out of the node, for the store's snapshot.
+fn n_group(id: &[u8; 16]) -> ([u8; 32], u32) {
+    node(|n| {
+        n.group_key(id)
+            .map(|g| (g.key, g.epoch))
+            .unwrap_or(([0u8; 32], 0))
+    })
+    .unwrap_or(([0u8; 32], 0))
+}
+
 /// The two BLE roles. A role is a *direction*, not a link: the console's `dmc`/`dmp` name it,
 /// and each role owns [`SLOTS`] links.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1248,6 +1388,9 @@ fn node_init() {
     let signing_seed = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
     let identity = Identity::new(noise_static, &signing_seed, nickname());
     NODE.with(|slot| *slot = Some(Node::new(identity)));
+    // Groups the phone invited us to last run, so a reflash does not cost the group its name or
+    // key (bench, 2026-12-14: after every flash the dropdown went back to #341C).
+    group_store_load();
 }
 
 /// Run `f` against the node, or `None` if it was never initialised (only possible if `main`
@@ -1291,6 +1434,21 @@ fn sanitise(bytes: &[u8], out: &mut [u8]) -> usize {
 
 /// A sanitised buffer as text. [`sanitise`] only stores printable ASCII, so this cannot fail;
 /// `unwrap_or` keeps the path infallible without a panic.
+/// A short label for a peer id in a system line: the nickname if we have tabled one, else the id
+/// in hex.
+fn peer_label(peer: [u8; 8]) -> alloc::string::String {
+    let nick = node(|n| {
+        n.peers()
+            .find(|(id, _)| *id == peer)
+            .map(|(_, nick)| alloc::string::String::from_utf8_lossy(nick).into_owned())
+    })
+    .flatten();
+    match nick {
+        Some(nick) if !nick.is_empty() => alloc::format!("@{}", nick),
+        _ => alloc::format!("{:02x?}", peer),
+    }
+}
+
 fn ascii(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
 }
@@ -2423,8 +2581,16 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // group the phone had put us in showed up as `=7A7A` or not at all.
             let name = &out[..core::cmp::min(name_len, out.len())];
             remember_group_name(group_id, name);
-            // A new room is something to look at: same mark as an unread message, so the header dot
-            // and the dropdown's `*` say "there is a room you have not opened".
+            group_store_save();
+            // A join/invite is a line in the group's own conversation, not just a mark: the roster
+            // itself is not decoded yet, so the line names what the state actually said — who sent
+            // it and which epoch — rather than guessing "x joined".
+            let mut line = alloc::string::String::from("group state from ");
+            line.push_str(&peer_label(from));
+            line.push_str(&alloc::format!(" (epoch {})", epoch));
+            line.truncate(64);
+            ui_push(Target::Group(group_id), from, line.as_bytes());
+            // A new room is something to look at when it is not the one on screen.
             unread_note(Target::Group(group_id));
             ui_wake();
             p5!(
@@ -3889,6 +4055,22 @@ fn compose_text() -> alloc::string::String {
 ///
 /// Only called when a band moved: a mode change, a room switch, a new message, the dropdown
 /// opening or closing. Typing a key redraws that key and the input line instead.
+/// Draw only the conversation band: the tail of this conversation's messages, newest at the
+/// bottom. Used both by the full repaint and on its own when a message lands in the chat that is
+/// already on screen — repainting the log band alone is what makes a new message *appear* instead
+/// of flashing the whole frame (bench, 2026-12-14).
+fn ui_draw_log(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
+    use cyd_ui::Screen;
+    Screen::clear_log(display, layout);
+    let lines = conversation();
+    let rows = layout.log_lines() as usize;
+    let shown = lines.len().min(rows);
+    let start = lines.len() - shown;
+    for (i, (mine, text)) in lines[start..].iter().enumerate() {
+        Screen::draw_log_line(display, layout, i as i32, text, *mine);
+    }
+}
+
 fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout, dropdown: bool) {
     use cyd_ui::Screen;
 
@@ -3898,14 +4080,7 @@ fn ui_draw(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layou
     // The name and, in the marker slot, whether anything else is waiting.
     Screen::draw_header(display, layout, &name, unread_any());
 
-    // Messages of *this* conversation, newest at the bottom, tail that fits.
-    let lines = conversation();
-    let rows = layout.log_lines() as usize;
-    let shown = lines.len().min(rows);
-    let start = lines.len() - shown;
-    for (i, (mine, text)) in lines[start..].iter().enumerate() {
-        Screen::draw_log_line(display, layout, i as i32, text, *mine);
-    }
+    ui_draw_log(display, layout);
 
     let compose = compose_text();
     Screen::draw_compose(display, layout, &compose, true);
@@ -4162,7 +4337,14 @@ async fn ui_loop(
         if generation != seen_generation {
             seen_generation = generation;
             if UI_FULL.swap(false, Ordering::SeqCst) {
-                dirty = true;
+                // A message landed in the conversation on screen: redraw the log band only, so
+                // the new bubble appears where it belongs and the header/keyboard stay put. The
+                // compose strip goes with it — a send clears the line, and the cleared line has
+                // to be drawn, not just emptied in memory.
+                ui_draw_log(&mut display, &layout);
+                let compose = compose_text();
+                cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
+                p5!("ui: log-only repaint (new message in the open chat)");
             } else {
                 // Only a mark moved (a message in another conversation, a new group): repaint the
                 // header band — and the dropdown, which carries the per-room `*` — not the frame.

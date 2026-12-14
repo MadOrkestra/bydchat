@@ -71,12 +71,14 @@ dependencies = [
  "embassy-futures",
  "embassy-time",
  "embedded-graphics",
+ "embedded-storage",
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-println",
  "esp-radio",
  "esp-rtos",
+ "esp-storage",
  "esp-sync 0.4.0",
  "static_cell",
  "trouble-host",
@@ -1198,6 +1200,21 @@ dependencies = [
  "portable-atomic",
  "riscv",
  "xtensa-lx",
+]
+
+[[package]]
+name = "esp-storage"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2799898c6cd8e92aa1ec2cc77337717d8c5535c8228b4aa48c998f608a12981"
+dependencies = [
+ "document-features",
+ "esp-hal",
+ "esp-hal-procmacros",
+ "esp-metadata-generated 0.7.0",
+ "esp-rom-sys",
+ "esp-sync 0.4.0",
+ "esp32",
 ]
 
 [[package]]
