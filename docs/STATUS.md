@@ -294,6 +294,8 @@ peer, and the only reference implementation we can talk to. Plan of record:
 - `sha2` builds `no_std` for `xtensa-esp32-none-elf`; it is the crate's only runtime
   dependency (peer IDs *are* a SHA-256 prefix).
 - `espflash save-image --chip esp32 --flash-size 4mb` accepts the ELF (85 KB app at P0).
+- **`compose.macos.yaml`'s `!reset` tags parse**: owner-reported on macOS 2026-12-14 with
+  Docker Compose **v5.8.1** (`docker compose version`; ≥ 2.24 required — #32 closed).
 
 **Assumed, not verified (do not build on these silently):**
 - ~~`p4` has never run on target~~ — it has, 11/11 on 2026-12-13.
@@ -302,7 +304,6 @@ peer, and the only reference implementation we can talk to. Plan of record:
   once, and with one board and one phone there is no way to find out. Do not depend on it.
 - `esp-radio`'s BLE for `esp32` works: it is what `p3` runs on, and it has been flashed and
   run. What it has *not* been asked to do is hold two links at once (decision 0a).
-- `compose.macos.yaml` uses Compose `!reset` tags → needs Compose ≥ 2.24.
 - The panel controller is still unknown; nothing needs it, but a future panel-specific init
   sequence would.
 
