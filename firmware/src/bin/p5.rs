@@ -2285,7 +2285,17 @@ const fn parse_mac(text: &[u8]) -> Option<[u8; 6]> {
         out += 1;
         at += 2;
     }
-    if out == 6 { Some(bytes) } else { None }
+    if out == 6 {
+        // The controller advertises the EFUSE MAC as a **static random** address: the two top
+        // bits of the last byte are forced on (`0x28` -> `0xe8`, measured on today's boards;
+        // the older bench MACs — `0xfc`, `0xec` — already had them set, which is why the raw
+        // form used to compare equal). Without this, a `DIAL_ONLY` given the EFUSE MAC never
+        // matches the advertised address and the policy silently filters *everything*.
+        bytes[5] |= 0xC0;
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 const fn hex_nibble(byte: u8) -> Option<u8> {
@@ -2433,6 +2443,15 @@ fn pick_dialable() -> Option<Address> {
         table
             .iter()
             .filter_map(|entry| entry.0)
+            // Same bench policy as the adv handler: a peer this build must never talk to is
+            // never dialled. The table is populated *before* that check (the scan reports each
+            // address once, so refused addresses must still be remembered for the serve side's
+            // refusal log), so the filter has to be repeated here — without it the first relay
+            // test dialled the phone straight out of this table (2026-12-15).
+            .filter(|addr| match DIAL_ONLY {
+                Some(only) => *addr == Address::random(only),
+                None => true,
+            })
             .find(|addr| !is_linked(*addr) && addr_has_session(*addr).is_none())
     })
 }
