@@ -2498,14 +2498,24 @@ fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
     })
 }
 
-/// Take the queued frame if it belongs to `link` — and only if that link still holds the session
-/// the frame was sealed for.
+/// Take the queued frame if this link carries a session with the frame's peer.
 ///
-/// The link alone is not enough: between queueing and the next tick the link can end and a
-/// *different* peer can take it (a peripheral slot is reused by whoever dials next), and sending
-/// one peer's sealed message over another's link looks like a delivered message that never arrives
-/// (observed 2026-12-13: `queued a 113 byte DM` with no `pm:` on the other board). Mismatched
-/// frames are dropped, loudly.
+/// Matching is on the *peer*, not the link the frame was queued for: between queueing and the
+/// next tick the link can end and the peer can come back on a different slot (a peripheral slot
+/// is reused by whoever dials next), and the peer-matched check sends the frame wherever that
+/// peer's session actually lives. Sending one peer's sealed message over another's link looks
+/// like a delivered message that never arrives (observed 2026-12-13: `queued a 113 byte DM`
+/// with no `pm:` on the other board).
+///
+/// A session slot of `None` means "no session on this link *yet*" — the link can be up with its
+/// handshake still running — so the frame *waits* rather than being dropped. Dropping there ate
+/// a queued DM exactly when its link came back (2026-12-15: `queued a 76 byte DM` → link up →
+/// `dropped a queued frame … the central0 link now carries None` → the reply never left). The
+/// frame was sealed under the peer's session, which survives link drops, so waiting delivers it
+/// on the next tick once the session slot is repopulated. Known limit (not fixed here): if the
+/// peer *re-handshakes* while the frame waits, the seal is stale and the phone's decrypt fails —
+/// the app then clears and re-initiates; the frame left, but its content is lost. Re-sealing at
+/// send time is the thorough fix.
 /// The peer tag a broadcast frame (a public post) carries: no single recipient, so it is taken
 /// on whatever link it was queued for.
 const BROADCAST_PEER: [u8; 8] = [0; 8];
@@ -2513,21 +2523,13 @@ const BROADCAST_PEER: [u8; 8] = [0; 8];
 fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
     let current = SESSION_PEERS.with(|slots| slots[link.index()]);
     OUTBOUND.with(|slot| match slot {
-        Some(outbound) if outbound.link == link => {
-            if outbound.peer == BROADCAST_PEER || current == Some(outbound.peer) {
-                slot.take()
-            } else {
-                let stale = slot.take();
-                p5!(
-                    "console: dropped a queued frame for {:02x?} — the {} link now carries {:02x?}",
-                    stale.as_ref().map(|out| out.peer),
-                    link.label(),
-                    current
-                );
-                None
-            }
-        }
-        _ => None,
+        // A broadcast leaves on the link it was queued for, whatever that link carries.
+        Some(outbound) if outbound.peer == BROADCAST_PEER && outbound.link == link => slot.take(),
+        // A DM leaves on the first link whose session is with its peer — the queued link is
+        // only a hint. No session (or another peer's session) here: the frame stays queued.
+        Some(outbound) if current.is_some() && current == Some(outbound.peer) => slot.take(),
+        Some(_) => None,
+        None => None,
     })
 }
 
