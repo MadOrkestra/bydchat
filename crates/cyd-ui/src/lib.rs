@@ -777,14 +777,18 @@ fn text_at<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, text: &str,
     render_with(d, &body(), x, y, text, colour);
 }
 
-/// The page indicator (#79): how many messages the window sits above the live tail, with
-/// an upward chevron. A badge floating OVER the input bar's top edge — bottom edge at the
-/// strip's top, extending up into the log band (owner's move, 2026-12-17 bench): green
-/// (`ACCENT`) background, white (`FG`) text. Drawn only while scrolled, after the band and
-/// strip paints (a band repaint would take its top, a strip repaint its bottom); erased
-/// when the view returns to live by the strip repaint.
-pub const SCROLL_HINT_H: i32 = 12;
+/// Probe only (the glyph-probe test): render one string at a fixed spot so the test can
+/// count pixels and tell a present glyph from a silent fallback.
+#[doc(hidden)]
+pub fn draw_probe_text<D: DrawTarget<Color = Rgb565>>(d: &mut D, text: &str) {
+    text_at(d, 10, 20, text, FG);
+}
 
+/// The page indicator (#79): how many messages the window sits above the live tail. A
+/// badge ON the input strip's right side (owner's move, 2026-12-17 bench), `compose.h - 2`
+/// tall so a 1 px gap of strip shows above and below it; green (`ACCENT`) background,
+/// white (`FG`) marks. Drawn only while scrolled, after the strip's own paint; erased when
+/// the view returns to live by the strip repaint.
 pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, n: usize) {
     if n == 0 {
         return;
@@ -802,19 +806,27 @@ pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layou
         }
     }
     num[..len].reverse();
-    let w = 14 + len as i32 * 6;
-    let x = (PANEL_W - w) / 2;
-    let y = layout.compose.y - SCROLL_HINT_H;
-    Screen::fill_rect(d, R::new(x, y, w, SCROLL_HINT_H), ACCENT);
-    // An upward chevron, four bars narrowing upward, beside the count. ASCII only — the
-    // Boutique face's arrow glyphs are not something to bet a bench round on.
-    let cx = x + 3;
-    let cy = y + 6;
-    for (i, dx, bw) in [(0i32, 0i32, 7i32), (1, 1, 5), (2, 2, 3), (3, 3, 1)] {
-        Screen::fill_rect(d, R::new(cx + dx, cy - i, bw, 1), FG);
+    // Triangle 7 px wide + gap + count, with a little padding each side.
+    let w = 12 + len as i32 * 6;
+    let x = layout.compose.x + layout.compose.w - 4 - w;
+    let y = layout.compose.y + 1;
+    let h = layout.compose.h - 2;
+    Screen::fill_rect(d, R::new(x, y, w, h), ACCENT);
+    // A solid upward triangle, one 1-px row per step (1, 3, 5, 7 px). The Boutique face
+    // carries NO arrow glyphs — measured in the glyph-probe test (↑ ⌃ ˄ ▲ ‹ ˆ all render
+    // zero pixels; ASCII only) — so the mark has to be drawn, and a filled pyramid reads
+    // cleaner than the stepped chevron it replaces (bench, 2026-12-17).
+    let tx = x + 3;
+    let rows = h.min(4);
+    for (i, width) in [1i32, 3, 5, 7].into_iter().take(rows as usize).enumerate() {
+        Screen::fill_rect(
+            d,
+            R::new(tx + (7 - width) / 2, y + 2 + i as i32, width, 1),
+            FG,
+        );
     }
     if let Ok(digits) = core::str::from_utf8(&num[..len]) {
-        text_at(d, x + 13, y + 8, digits, FG);
+        text_at(d, x + 12, y + h - 3, digits, FG);
     }
 }
 
