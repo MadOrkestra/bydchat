@@ -2479,6 +2479,48 @@ fn peer_for_addr(addr: Address) -> Option<[u8; 8]> {
     })
 }
 
+/// Which link each peer id was last *heard* on — the link its most recent authenticated
+/// evidence (a signed announce, or a completed handshake) arrived on.
+///
+/// `link_carrying` needs this for the session its slot map has lost (#81: one link can carry
+/// two sessions, the one-peer-per-link slot names whichever completed last) — and, since #110,
+/// it is the ONLY fallback: the peer's latest traffic names the link a reply can leave from,
+/// because "reachable through this relay" and "gone from the mesh" look identical to a slot
+/// map. Bench 2026-12-16: the phone's link dropped with its session still in the table, the
+/// old fallback sealed a DM for it and handed the frame to c2, which relayed the undecryptable
+/// cargo into the mesh where dedup dropped it — and the single outbound slot burned with it.
+const PEER_LINK_SLOTS: usize = 4;
+
+/// One `(peer id, link index)` entry; see [`PEER_LINK`].
+type PeerLink = (Option<[u8; 8]>, Option<u8>);
+
+static PEER_LINK: NonReentrantMutex<[PeerLink; PEER_LINK_SLOTS]> =
+    NonReentrantMutex::new([(None, None); PEER_LINK_SLOTS]);
+
+/// Remember the link a peer id was last heard on (a relayed announce names the relay's link —
+/// that is the point: the relay is the path back to the peer).
+fn remember_peer_link(peer: [u8; 8], link: LinkId) {
+    PEER_LINK.with(|table| {
+        if let Some(entry) = table.iter_mut().find(|entry| entry.0 == Some(peer)) {
+            entry.1 = Some(link.index() as u8);
+            return;
+        }
+        if let Some(entry) = table.iter_mut().find(|entry| entry.0.is_none()) {
+            *entry = (Some(peer), Some(link.index() as u8));
+        }
+    });
+}
+
+fn peer_last_link(peer: [u8; 8]) -> Option<LinkId> {
+    PEER_LINK.with(|table| {
+        table
+            .iter()
+            .find(|entry| entry.0 == Some(peer))
+            .and_then(|entry| entry.1)
+            .map(|index| LinkId::from_index(index as usize))
+    })
+}
+
 /// The peer id behind `addr` when a session with it already exists: dialling it again would be the
 /// duplicate link [`PEER_ADDR`] describes.
 fn addr_has_session(addr: Address) -> Option<[u8; 8]> {
@@ -3086,6 +3128,10 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 if let Some(peer_id) = peer {
                     LAST_SESSION.with(|slot| *slot = Some((peer_id, link)));
                     SESSION_PEERS.with(|slots| slots[link.index()] = Some(peer_id));
+                    // The session's own evidence of where this peer lives — the completing
+                    // handshake frames arrived on `link` (for a relayed handshake, the relay's
+                    // link), which is exactly the fallback knowledge `PEER_LINK` exists for.
+                    remember_peer_link(peer_id, link);
                 }
             }
             // `step == 1` is the responder's reply to a fresh message 1. While unsynced, our
@@ -3377,6 +3423,10 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     None => Action::Nothing,
                 };
             }
+            // An authenticated announce from a foreign peer: this link is where the peer was
+            // last heard (its own link, or the relay's — both are a path back to it), so
+            // remember it for `link_carrying`'s fallback ([`PEER_LINK`], #110).
+            remember_peer_link(peer, link);
             // Identity dedupe, first half: learn which address this peer id answers on, and notice
             // when the link we heard it on is a *second* link to a peer another slot already
             // serves. The phone reconnects under a fresh resolvable-random address, so the
@@ -4941,15 +4991,16 @@ fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
             }
             index += 1;
         }
-        let mut index = 0;
-        while index < ROLE_SLOTS {
-            let link = LinkId::from_index(index);
-            if s.up(link) {
-                return Some(link);
-            }
-            index += 1;
+        // #110: the only fallback is the link the peer was last heard on. The old fallback —
+        // any up link — could not tell "reachable through this relay" from "gone from the
+        // mesh", and sealed a DM for a vanished peer onto whichever link was up: the frame is
+        // undecryptable there, the relay floods it into dedup, and the outbound slot burns.
+        // The last-heard link is proven by the peer's own traffic ([`PEER_LINK`]); without
+        // fresh traffic, there is no path and the caller learns so.
+        match peer_last_link(peer) {
+            Some(link) if s.up(link) => Some(link),
+            _ => None,
         }
-        None
     })
 }
 
@@ -4968,7 +5019,10 @@ fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
 fn console_dm_to(peer: [u8; 8], body: &str) {
     let link = link_carrying(peer);
     let Some(link) = link else {
-        p5!("console: no link is up — dmto has nowhere to leave from");
+        p5!(
+            "console: no link carries {:02x?} — the DM is not sent (a session without a link cannot be delivered; #110)",
+            peer
+        );
         return;
     };
     let mut end = core::cmp::min(body.len(), private_message::MAX_CONTENT);
@@ -5005,7 +5059,11 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
                 .with(|slots| slots[link.index()])
                 .map(|peer| (peer, link))
         }),
-        None => LAST_SESSION.with(|slot| *slot),
+        // #110: the remembered session's link may have dropped or changed hands since; re-resolve
+        // the peer's link the same way `console_dm_to` does, and refuse when nothing carries it.
+        None => LAST_SESSION
+            .with(|slot| *slot)
+            .and_then(|(peer, _)| link_carrying(peer).map(|link| (peer, link))),
     };
     let Some((peer, link)) = chosen else {
         p5!("console: no session on that link yet — dm needs one (watch for SESSION UP)");
