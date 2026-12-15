@@ -784,42 +784,59 @@ pub fn draw_probe_text<D: DrawTarget<Color = Rgb565>>(d: &mut D, text: &str) {
     text_at(d, 10, 20, text, FG);
 }
 
-/// The page indicator (#79): how many messages sit above the visible window. A badge on
-/// the input strip's right side, inset so 1 px of strip background shows between it and
-/// the strip's frame on every side (owner's bench round, 2026-12-17 — the first draw sat
-/// flush on the frame and, both being green, read as one slab); green (`ACCENT`)
-/// background, white (`FG`) marks. `n` = messages above the window — drawn on the live
-/// tail too when history hides above it, so scrollability is visible before the first
-/// scroll. Callers gate it on the keyboard being DOWN (it yields the strip to typing) and
-/// draw it after the strip's own paint, which erases it.
-pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, n: usize) {
-    if n == 0 {
+/// The page indicator (#79): the window's page as `x/y`, where page `y` is the live tail
+/// and page 1 the conversation's oldest message at the band's top — a chat that opens on
+/// the live tail shows `y/y` immediately, so scrollability is visible before the first
+/// scroll. A badge on the input strip's right side, inset so 1 px of strip background
+/// shows between it and the strip's frame on every side (owner's bench round,
+/// 2026-12-17 — the first draw sat flush on the frame and, both being green, read as one
+/// slab); green (`ACCENT`) background, white (`FG`) marks. Callers gate it on the
+/// keyboard being DOWN (it yields the strip to typing) and draw it after the strip's own
+/// paint, which erases it.
+pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    layout: &Layout,
+    page: usize,
+    pages: usize,
+) {
+    if pages <= 1 {
         return;
     }
-    // Digits only, so from_utf8 cannot fail; no alloc for a counter.
-    let mut num = [0u8; 10];
+    // Digits, '/', digits — from_utf8 cannot fail on that; no alloc for a counter.
+    let mut text = [0u8; 21];
     let mut len = 0;
-    let mut v = n;
-    loop {
-        num[len] = b'0' + (v % 10) as u8;
-        len += 1;
-        v /= 10;
-        if v == 0 {
-            break;
+    for value in [page, pages] {
+        let mut digits = [0u8; 10];
+        let mut dl = 0;
+        let mut v = value;
+        loop {
+            digits[dl] = b'0' + (v % 10) as u8;
+            dl += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
         }
+        digits[..dl].reverse();
+        if len > 0 {
+            text[len] = b'/';
+            len += 1;
+        }
+        text[len..len + dl].copy_from_slice(&digits[..dl]);
+        len += dl;
     }
-    num[..len].reverse();
-    // Triangle 7 px wide + gap + count, with a little padding each side.
+    let text = &text[..len];
+    // "x/y" is len characters wide (~6 px each in the body face) + triangle + padding.
     let w = 13 + len as i32 * 6;
     let x = layout.compose.x + layout.compose.w - 2 - w;
     let y = layout.compose.y + 2;
     let h = layout.compose.h - 4;
     Screen::fill_rect(d, R::new(x, y, w, h), ACCENT);
-    // One centre line for both marks: the digits sit on the header's centring formula,
-    // the triangle's four rows straddle the same glyph-box middle. The Boutique face
-    // carries NO arrow glyphs — measured in the glyph-probe test (↑ ⌃ ˄ ▲ ‹ ˆ all render
-    // zero pixels; ASCII only) — so the mark is drawn: a solid 7×4 pyramid, which the
-    // bench prefers over a stepped chevron.
+    // One centre line for both marks: the text sits on the header's centring formula, the
+    // triangle's four rows straddle the same glyph-box middle. The Boutique face carries
+    // NO arrow glyphs — measured in the glyph-probe test (↑ ⌃ ˄ ▲ ‹ ˆ all render zero
+    // pixels; ASCII only) — so the mark is drawn: a solid 7×4 pyramid, which the bench
+    // prefers over a stepped chevron.
     let box_top = y + (h - BODY_H) / 2;
     let baseline = box_top + BODY_ASCENT;
     let centre = box_top + BODY_H / 2;
@@ -831,8 +848,8 @@ pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layou
             FG,
         );
     }
-    if let Ok(digits) = core::str::from_utf8(&num[..len]) {
-        text_at(d, x + 11, baseline, digits, FG);
+    if let Ok(label) = core::str::from_utf8(text) {
+        text_at(d, x + 11, baseline, label, FG);
     }
 }
 
