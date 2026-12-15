@@ -10,9 +10,13 @@ phone reconnects into the offered slot (fix was `83b883b`). Logs: `logs/monitor-
 `bringup-log.md` §6zy/§6zz. New bench tool: `/tmp/monitor-in.py` (not in the repo) is a
 stdin-forwarding serial monitor — one process holds the port, commands go to its stdin, and
 no RTS toggle means driving the console no longer reboots the board. Next in the queue:
-#108 (0x21 sync variants), #74 (USERS row, the peer-name cache from #120 is its foundation),
+#74 (USERS row, the peer-name cache from #120 is its foundation),
 #16 (phone kills links — today's logs again show it terminating the peripheral link every
-few minutes on its own), #24 (group keys in plaintext flash), #76/#78/#83.
+few minutes on its own), #24 (group keys in plaintext flash), #76/#78/#83. #108's mesh fix
+is MERGED (#129): requestSync is a known type (`Outcome::SyncRequest` /
+`Ignored::SyncNotLinkLocal`, parsed and logged on every arrival); both boards run it and
+the monitors are live — the on-glass confirmation (the phone's 0x21 variants logging as
+"sync: request") lands the next time the phone's app is open.
 
 **Last updated:** 2026-12-15 (bench session: #120's feature is done and its three bench
 bugs are fixed and hardware-verified — `feat/120-offline-rooms`, PR #126). The feature:
