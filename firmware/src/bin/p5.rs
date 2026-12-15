@@ -6321,66 +6321,6 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_
     });
 }
 
-/// Repaint the rows the dropdown covered — the whole of closing it. Everything the panel
-/// did not touch is left alone, which is what makes open/close two small writes instead of
-/// a full screen. Uses the geometry recorded at draw time (#73) and returns the band it
-/// repainted; falls back to the current room list when there is no record (a dropdown
-/// drawn by an older code path).
-fn ui_restore_dropdown(
-    display: &mut cyd_board::display::Display<'_>,
-    layout: &cyd_ui::Layout,
-) -> core::ops::Range<i32> {
-    use cyd_ui::Screen;
-    let band = DRAWN_DROPDOWN
-        .with(|d| d.take())
-        .map(|drawn| drawn.band)
-        .unwrap_or_else(|| cyd_ui::dropdown_covered_band(rooms().len() + 1, layout));
-    let talks = conversation(layout);
-    if talks.is_empty() {
-        // Nothing to restore message by message: the panel covered only background.
-        Screen::clear_log(display, layout);
-        return band;
-    }
-    // Redraw every message whose pixels the panel touched, in flow order. A message partly
-    // under the panel is redrawn whole; one fully outside is left alone, so the restore
-    // costs only what the panel actually covered.
-    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
-    for talk in &talks {
-        let h = talk.h();
-        if y + h > band.start && y < band.end {
-            let slot = cyd_ui::R::new(
-                layout.log.x,
-                y.max(band.start),
-                layout.log.w,
-                (y + h).min(band.end) - y.max(band.start),
-            );
-            // The slot includes the message's own air below it; the panel covered it, so
-            // it goes back to background before the bubble is drawn.
-            Screen::fill_rect(display, slot, cyd_ui::BG);
-            let lines: alloc::vec::Vec<&str> = talk
-                .lines
-                .iter()
-                .map(alloc::string::String::as_str)
-                .collect();
-            Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
-        }
-        y += h;
-    }
-    // The band's top margin is nobody's message slot: the panel covered it, so it goes
-    // back to background here — only the margin, though; the messages above already
-    // repainted their own slots.
-    let strip = cyd_ui::R::new(
-        layout.log.x,
-        layout.log.y,
-        layout.log.w,
-        cyd_ui::BUBBLE_MARGIN,
-    );
-    if strip.h > 0 {
-        Screen::fill_rect(display, strip, cyd_ui::BG);
-    }
-    band
-}
-
 /// One rendered message: whose it is, its receipt state, its `HH:MM` stamp (empty = none),
 /// and its text pre-wrapped into the lines the bubble will show. One message = one bubble
 /// over as many rows as its lines need — the old row-per-line rendering drew a multi-line
@@ -6505,6 +6445,12 @@ enum TapOutcome {
     /// moved down, but the header did not move — repaint exactly those two, never the
     /// whole frame.
     KeyboardClosed,
+    /// The dropdown closed over the log band without a selection: repaint the whole band
+    /// plus the compose strip (#122). The old per-row repair left every pixel the panel
+    /// touched that no message slot covered — its frame row in the header's edge, its
+    /// bottom padding, the gap under a short conversation — as stale pixels, and the
+    /// full band repaint costs the same as any band paint anyway.
+    DropdownClosed,
 }
 
 fn ui_tap(
@@ -6618,19 +6564,13 @@ fn ui_tap(
             DRAWN_DROPDOWN.with(|d| *d = None);
             return TapOutcome::Full;
         }
-        // Same conversation: erase the panel by repainting the rows it covered, and nothing
-        // else — the header, the input line and every row below were never written over.
-        // Returns false so the caller does *not* order a full repaint.
+        // Same conversation (or no row at all): the panel comes down and the band it
+        // covered is repainted in full by the caller (#122) — the per-row repair left
+        // every pixel the panel touched that no message slot owned as stale pixels.
         *dropdown = false;
         DROPDOWN_OPEN.store(false, Ordering::Relaxed);
-        let t = Instant::now();
-        let band = ui_restore_dropdown(display, layout);
-        p5!(
-            "ui: dropdown closed, {} rows restored in {} ms",
-            band.end - band.start,
-            t.elapsed().as_millis()
-        );
-        return TapOutcome::None;
+        DRAWN_DROPDOWN.with(|d| *d = None);
+        return TapOutcome::DropdownClosed;
     }
 
     match tap(layout, x, y) {
@@ -7053,6 +6993,29 @@ async fn ui_loop(
                         UI_FULL.store(false, Ordering::SeqCst);
                         p5!(
                             "ui: send closed the keyboard in {} ms",
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    TapOutcome::DropdownClosed => {
+                        // The dropdown came down over the log band: repaint the WHOLE band
+                        // (#122 — the per-row repair left the panel's unowned pixels
+                        // stale), honouring the scroll the conversation was in, plus the
+                        // compose strip and the page badge. The header is untouched: the
+                        // panel's frame line IS the header's frame line, and the header
+                        // itself never moved.
+                        let t = Instant::now();
+                        if scroll > 0 {
+                            scroll_cap = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                            scroll = scroll.min(scroll_cap);
+                            shown = (0, 0);
+                        } else {
+                            shown = ui_draw_log(&mut display, &layout);
+                            scroll_cap = scroll_cap_exact(&layout);
+                        }
+                        cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                        draw_page_badge(&mut display, &layout, scroll, scroll_cap);
+                        p5!(
+                            "ui: dropdown closed, band repainted in {} ms",
                             t.elapsed().as_millis()
                         );
                     }
