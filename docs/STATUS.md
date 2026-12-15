@@ -393,9 +393,10 @@ peer, and the only reference implementation we can talk to. Plan of record:
    **Two simultaneous links are now proven on hardware (2026-12-13, §6zc):** the controller
    allows 2 ACLs and `p5` serves two peripheral slots concurrently — c2 held a link to c1 *and*
    a link to the phone at the same time, both with Noise sessions (`links=2 … sessions=2`,
-   `disconnects=0` for minutes). Relay between two links still has no traffic to carry (the
-   flooding policy is §4 decision 5), so "relay works" stays unverified, but nothing in the
-   design requires two links any more.
+   `disconnects=0` for minutes). **Relay is now verified on air (2026-12-15, §6zs):** with c2
+   forced mesh-only (`BITCHAT_DIAL_ONLY`), a phone↔c2 DM relayed phone → c1 → c2 and the
+   delivered receipt returned the same way; the Noise *handshake itself* also established over
+   the relay — nothing in the design requires two links any more.
 1. **Noise implementation — resolved.** Hand-rolled `no_std` XX in `crates/bitchat-noise`
    (RustCrypto primitives, no allocator, ephemerals injected by the caller). The tie-breaker
    was conformance, not taste: it reproduces upstream's `NoiseTestVectors.json` byte for
@@ -498,6 +499,18 @@ peer, and the only reference implementation we can talk to. Plan of record:
    have. Recorded at the top of `frame.rs` and in `inflate.rs`.
 
 ## 5. Immediate next actions
+
+0. **#16's phone-teardown chain is fixed and bench-proven (2026-12-15, `bringup-log.md`
+   §6zs); the one open root cause is an esp-radio 1.0.0-rc.0 resource leak.** Measured:
+   after each phone-initiated teardown ("Remote User Terminated", ~25–30 s) the alloc heap
+   climbs ~37 B/s, the rescan wedges (`scan: no scan session after 30s` repeating), and
+   eventually the internal BLE heap bottoms out —
+   `panicked at esp-radio …/ble/mod.rs:328: BLE: out of memory, cannot allocate a received
+   HCI packet of 31 bytes (2456 bytes of internal heap free)` — the board halts until
+   reflashed. Our mitigations (scan-start timeout + restart, send livelock and queue fixes)
+   are in and verified; the permanent fix is an esp-radio upgrade past rc.0 (known issue
+   family: unbounded HCI receive queues, panic-on-OOM) or a stack reinit on the OOM
+   signature. Next action: check esp-radio releases for the leak fix, then flash and soak.
 
 1. **P3 is measured; the next step is to carry it into the node, not to flash again.**
    `p3` ran once on the board (2026-12-13, `bringup-log.md` §6b): `esp-hal` 1.3.0 →
@@ -614,6 +627,16 @@ peer, and the only reference implementation we can talk to. Plan of record:
   node's own construction (`bringup-log.md` §6c) and 4 KB of signing-preimage scratch reserved
   for *every* frame on the peripheral route (§6l). The verify path now materialises one
   preimage at a time and only for signed frames.
+
+- **Session state outlives the link; the link↔peer map does not.** A Noise session survives
+  link drops (and, on the phone, *reboots* of ours), while any one-peer-per-link slot map is
+  lossy: one link can carry two sessions (a handshake relayed through the peer), and a link's
+  slot can be empty while its handshake re-runs. Send/relay decisions must consult the node's
+  session table, never a per-link slot alone — three bench bugs in one day (2026-12-15,
+  `bringup-log.md` §6zs-a/b) came from trusting the slot.
+- **`BITCHAT_DIAL_ONLY` takes an EFUSE MAC, but boards advertise the static-random form** —
+  the controller forces the top two bits of the last byte (`0x28` → `0xe8`). `parse_mac`
+  derives the bit now; without it the policy silently filtered *everything* (§6zs-d).
 
 - The ESP32-C6 reference firmware is **not** wire-compatible with current apps; its
   `0x01 = message` matches no upstream version. Use upstream vectors (`04` §4.2).

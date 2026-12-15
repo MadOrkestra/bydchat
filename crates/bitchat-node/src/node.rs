@@ -224,6 +224,19 @@ impl Node {
         self.sessions.iter().filter(|slot| slot.is_some()).count()
     }
 
+    /// The peer ids of the live sessions, in slot order (`None` where a slot is empty) —
+    /// a diagnostics read for the firmware log: a refused `0x11` next to this says whether
+    /// the sender's session evaporated, was never adopted, or belongs to the other peer.
+    pub fn session_peer_ids(&self) -> [Option<[u8; PEER_ID_LEN]>; MAX_SESSIONS] {
+        let mut ids = [const { None }; MAX_SESSIONS];
+        for (slot, id) in self.sessions.iter().zip(ids.iter_mut()) {
+            if let Some(session) = slot {
+                *id = Some(session.peer_id());
+            }
+        }
+        ids
+    }
+
     pub fn session(&self, peer: &[u8; PEER_ID_LEN]) -> Option<&Session> {
         self.sessions
             .iter()

@@ -2297,7 +2297,17 @@ const fn parse_mac(text: &[u8]) -> Option<[u8; 6]> {
         out += 1;
         at += 2;
     }
-    if out == 6 { Some(bytes) } else { None }
+    if out == 6 {
+        // The controller advertises the EFUSE MAC as a **static random** address: the two top
+        // bits of the last byte are forced on (`0x28` -> `0xe8`, measured on today's boards;
+        // the older bench MACs — `0xfc`, `0xec` — already had them set, which is why the raw
+        // form used to compare equal). Without this, a `DIAL_ONLY` given the EFUSE MAC never
+        // matches the advertised address and the policy silently filters *everything*.
+        bytes[5] |= 0xC0;
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 const fn hex_nibble(byte: u8) -> Option<u8> {
@@ -2445,6 +2455,15 @@ fn pick_dialable() -> Option<Address> {
         table
             .iter()
             .filter_map(|entry| entry.0)
+            // Same bench policy as the adv handler: a peer this build must never talk to is
+            // never dialled. The table is populated *before* that check (the scan reports each
+            // address once, so refused addresses must still be remembered for the serve side's
+            // refusal log), so the filter has to be repeated here — without it the first relay
+            // test dialled the phone straight out of this table (2026-12-15).
+            .filter(|addr| match DIAL_ONLY {
+                Some(only) => *addr == Address::random(only),
+                None => true,
+            })
             .find(|addr| !is_linked(*addr) && addr_has_session(*addr).is_none())
     })
 }
@@ -2510,36 +2529,62 @@ fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
     })
 }
 
-/// Take the queued frame if it belongs to `link` — and only if that link still holds the session
-/// the frame was sealed for.
+/// Take the queued frame if this link can deliver it — directly, or into the mesh.
 ///
-/// The link alone is not enough: between queueing and the next tick the link can end and a
-/// *different* peer can take it (a peripheral slot is reused by whoever dials next), and sending
-/// one peer's sealed message over another's link looks like a delivered message that never arrives
-/// (observed 2026-12-13: `queued a 113 byte DM` with no `pm:` on the other board). Mismatched
-/// frames are dropped, loudly.
+/// History, because each rule here was paid for on the bench:
+/// * **2026-12-13:** sending one peer's sealed message over another's link looks like a
+///   delivered message that never arrives (`queued a 113 byte DM` with no `pm:` on the other
+///   board) — so the frame only leaves on a link that demonstrably carries its peer.
+/// * **2026-12-15, first attempt:** a link that is up but whose handshake has not re-run yet
+///   has an empty session slot; dropping there ate a queued DM exactly when its link came
+///   back (`queued a 76 byte DM` → link up → `dropped a queued frame … carries None` → the
+///   reply never left). The frame must wait through that window: the seal is tied to the
+///   *session*, which survives link drops.
+/// * **2026-12-15, second attempt:** the one-peer-per-link slot map is itself lossy — one
+///   link can carry two sessions (a handshake relayed through this peer), and the slot names
+///   whichever handshake completed last, so a strict slot match jams the single-frame queue
+///   forever (the c2 reply that never appeared on screen or on the phone). The node's session
+///   table is the authority; see the match arms. Known limit: a *re-handshake* while a frame
+///   waits leaves the seal stale — the phone's decrypt fails and its content is lost.
+///   Re-sealing at send time is the thorough fix.
+///
 /// The peer tag a broadcast frame (a public post) carries: no single recipient, so it is taken
 /// on whatever link it was queued for.
 const BROADCAST_PEER: [u8; 8] = [0; 8];
 
 fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
     let current = SESSION_PEERS.with(|slots| slots[link.index()]);
+    let up = stats(|s| s.up(link));
     OUTBOUND.with(|slot| match slot {
-        Some(outbound) if outbound.link == link => {
-            if outbound.peer == BROADCAST_PEER || current == Some(outbound.peer) {
+        // A broadcast leaves on the link it was queued for, whatever that link carries.
+        Some(outbound) if outbound.peer == BROADCAST_PEER && outbound.link == link => slot.take(),
+        // Direct hit: this link's session slot names the frame's peer.
+        Some(outbound) if current == Some(outbound.peer) => slot.take(),
+        // The slot is not authoritative: it holds ONE peer per link, but one link can carry
+        // TWO sessions (a handshake relayed through this peer establishes the remote peer's
+        // session over it, and the slot ends up naming whichever handshake completed last —
+        // measured 2026-12-15 on the relay test, where the e0ab slot was overwritten by ed13
+        // and the frame for e0ab waited forever, jamming the one-frame queue behind it). The
+        // node's own session table is the authority: a frame whose peer has a session leaves
+        // on any up link — if this link is not the peer's own, the receiving peer relays the
+        // frame (directed frames are relayable; that is the mesh working). A frame whose peer
+        // has NO session anywhere can never be opened again — its seal died with the session —
+        // so it is dropped, loudly, to unblock the queue.
+        Some(outbound) if up => {
+            let has_session = node(|n| n.session(&outbound.peer).is_some()).unwrap_or(false);
+            if has_session {
                 slot.take()
             } else {
-                let stale = slot.take();
+                let dead = slot.take();
                 p5!(
-                    "console: dropped a queued frame for {:02x?} — the {} link now carries {:02x?}",
-                    stale.as_ref().map(|out| out.peer),
-                    link.label(),
-                    current
+                    "console: dropped a queued DM for {:02x?} — no session with that peer exists any more, the seal is undecryptable",
+                    dead.as_ref().map(|out| out.peer),
                 );
                 None
             }
         }
-        _ => None,
+        Some(_) => None,
+        None => None,
     })
 }
 
@@ -2933,6 +2978,20 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     LAST_SESSION.with(|slot| *slot = Some((peer_id, link)));
                     SESSION_PEERS.with(|slots| slots[link.index()] = Some(peer_id));
                 }
+            }
+            // `step == 1` is the responder's reply to a fresh message 1. While unsynced, our
+            // stamp is raw uptime (~1970) and a stock peer drops it silently (±120 s window) —
+            // the handshake then dies at message 3 and the phone's 0x11 frames pile up as
+            // `no session` (#16). Answering at all is worse than not answering: skip the
+            // reply and let the app retry (it mints fresh ephemerals each time, §6i). The
+            // next stamped announce syncs the clock (`clock_observe`) and the retry is then
+            // answered with a wall-stamped msg2. Initiation is gated the same way (#28).
+            if step == 1 && len > 0 && !CLOCK.with(|c| c.synced()) {
+                p5!(
+                    "noise: clock unsynced — not sending XX msg2 to {:02x?}; an uptime-stamped reply is dropped by a stock peer (#16). Waiting for a stamped frame to sync.",
+                    peer
+                );
+                return Action::Nothing;
             }
             if len > 0 {
                 Action::Reply(len)
@@ -3465,7 +3524,37 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     });
                 }
                 let sender = sender_id;
-                if matches!(reason, bitchat_node::Ignored::DecryptFailed)
+                // Which peer's traffic is being refused, against which sessions — the #16
+                // diagnostic that was missing: "NoSession" alone cannot say whether the
+                // sender's session evaporated, was never adopted, or belongs to the other
+                // link's peer. The stash/dial lines below only fire when throttling allows.
+                p5!(
+                    "noise: 0x11 refused ({:?}) from {:02x?} — sessions={} {:?} stash={}",
+                    reason,
+                    sender,
+                    node(|n| n.session_count()).unwrap_or(0),
+                    node(|n| n.session_peer_ids()),
+                    STASH.with(|s| {
+                        s.as_ref()
+                            .map_or(0, |s| s.len.iter().filter(|&&l| l > 0).count())
+                    }),
+                );
+                // A DecryptFailed only proves the session is stale when the frame is *newer*
+                // than the session. A frame replayed from the stash was by construction
+                // encrypted before the current session existed (it was parked while we had
+                // none, or under a dead older one), so its failure says nothing about the
+                // session we just established — dropping it here killed the fresh session,
+                // re-armed the re-handshake, and the drain re-refused the next parked frame:
+                // a livelock that kept c2 refusing every DM the phone sent (#16, measured
+                // 2026-12-15: `DecryptFailed → sessions=2 → drop → NoSession → sessions=1`
+                // in three consecutive lines). Replayed frames drop the frame, not the
+                // session; a genuinely stale session still trips this on a *live* frame.
+                if DRAINING.with(|d| *d) {
+                    p5!(
+                        "noise: refusing a replayed frame ({:?}) — the session is newer than this frame, keeping it (#16)",
+                        reason
+                    );
+                } else if matches!(reason, bitchat_node::Ignored::DecryptFailed)
                     && let Some(peer) = sender
                 {
                     let dropped = node(|n| n.drop_session(&peer)).unwrap_or(false);
@@ -6408,6 +6497,7 @@ async fn central_role(stack: &BtStack<'_>) {
 
     // Continuous scan while advertising: the two together were `p3`'s question, and the answer
     // on this board was yes.
+    const SCAN_START_TIMEOUT_SECS: u64 = 30;
     let scan_config = ScanConfig {
         active: false,
         phys: PhySet::M1,
@@ -6420,11 +6510,28 @@ async fn central_role(stack: &BtStack<'_>) {
 
     loop {
         let mut scanner = Scanner::new(&mut central);
-        let session = match scanner.scan(&scan_config).await {
-            Ok(session) => session,
-            Err(e) => {
+        // The scan start is raced with a timer: after a *remote* disconnect the second
+        // `scan()` was measured to never return (2026-12-15, c2: the phone terminated the
+        // dialed link ~30 s in, the rescan parked forever, `adv_seen` froze and the board
+        // never saw the phone again — #16's "board goes mute until reboot"). The dropped
+        // future releases the scanner borrow; the next iteration builds a fresh one.
+        let scan_start = select(
+            scanner.scan(&scan_config),
+            Timer::after(Duration::from_secs(SCAN_START_TIMEOUT_SECS)),
+        )
+        .await;
+        let session = match scan_start {
+            Either::First(Ok(session)) => session,
+            Either::First(Err(e)) => {
                 p5!("scan: start failed: {:?}; retrying in 1s", e);
                 Timer::after(Duration::from_secs(1)).await;
+                continue;
+            }
+            Either::Second(()) => {
+                p5!(
+                    "scan: no scan session after {}s — the scanner wedged after the last disconnect; restarting it (#16)",
+                    SCAN_START_TIMEOUT_SECS
+                );
                 continue;
             }
         };
