@@ -800,6 +800,21 @@ static SELECTED: NonReentrantMutex<Target> = NonReentrantMutex::new(Target::Publ
 /// slot, and the refresh's clear must start left of the old count's region or its pixels
 /// stay behind (#77).
 static HEADER_COUNT: NonReentrantMutex<Option<(usize, usize)>> = NonReentrantMutex::new(None);
+
+/// The dropdown geometry actually on screen: the row count drawn (capped to the layout's
+/// capacity) and the pixel band it covered, recorded at draw time. Closing restores
+/// exactly this instead of recomputing it from the current room list — the list can shrink
+/// (a peer times out) or the band can move while the dropdown sits open, and a recomputed
+/// panel then covers less than the open drew, leaving its bottom strip behind as stale
+/// pixels (#73: the bench log's "48 rows restored" was a 2-row recomputed panel under a
+/// 9-row drawn one).
+struct DrawnDropdown {
+    items: usize,
+    band: core::ops::Range<i32>,
+}
+
+static DRAWN_DROPDOWN: NonReentrantMutex<Option<DrawnDropdown>> = NonReentrantMutex::new(None);
+
 /// One seen #channel: the tag bytes and its length.
 type ChannelTag = ([u8; 24], usize);
 /// #channel rooms seen in received public posts, so they become selectable too.
@@ -5264,14 +5279,16 @@ fn ui_draw(
     Screen::draw_keyboard(display, layout);
 
     if dropdown {
-        ui_draw_dropdown(display);
+        ui_draw_dropdown(display, layout);
     }
     shown
 }
 
 /// Draw the conversation dropdown over whatever is on screen. Never paints the whole screen:
-/// the panel is opaque, so only its own rect has to be written.
-fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
+/// the panel is opaque, so only its own rect has to be written. Records the geometry drawn
+/// (capped to this layout's capacity) so the restore and the hit test later agree with it
+/// by construction (#73).
+fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::{Item, Screen};
     let selected = SELECTED.with(|s| *s);
     let list = rooms();
@@ -5283,24 +5300,56 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>) {
         .collect();
     // The last row is the way into the settings screen (#21), not a conversation.
     items.push(Item::new("SETTINGS", "ui"));
+    // Only what fits above the input line in this layout (#73): the restore and the hit
+    // test derive their geometry from the same recorded count, so the three cannot
+    // disagree.
+    let drawn = cyd_ui::dropdown_draw_items(items.len(), layout);
+    let band = cyd_ui::dropdown_covered_band(items.len(), layout);
+    // A redraw with fewer rows than the last draw left (the room list shrank while the
+    // dropdown sat open) would leave the dropped rows behind as stale pixels: clear the
+    // strip they covered. The recorded band keeps the larger extent, so closing still
+    // repaints the messages that belong there.
+    let prev_end = DRAWN_DROPDOWN.with(|d| d.as_ref().map_or(0, |prev| prev.band.end));
+    if prev_end > band.end {
+        Screen::fill_rect(
+            display,
+            cyd_ui::R::new(0, band.end, cyd_ui::PANEL_W, prev_end - band.end),
+            cyd_ui::BG,
+        );
+    }
+    items.truncate(drawn);
     let open = list
         .iter()
         .position(|(t, _, _)| *t == selected)
         .unwrap_or(0) as i32;
     Screen::draw_dropdown(display, &items, open);
+    DRAWN_DROPDOWN.with(|d| {
+        *d = Some(DrawnDropdown {
+            items: drawn,
+            band: band.start..band.end.max(prev_end),
+        });
+    });
 }
 
-/// Repaint the log rows the dropdown covered — the whole of closing it. Everything the panel
-/// did not touch is left alone, which is what makes open/close two small writes instead of a
-/// full screen.
-fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
+/// Repaint the rows the dropdown covered — the whole of closing it. Everything the panel
+/// did not touch is left alone, which is what makes open/close two small writes instead of
+/// a full screen. Uses the geometry recorded at draw time (#73) and returns the band it
+/// repainted; falls back to the current room list when there is no record (a dropdown
+/// drawn by an older code path).
+fn ui_restore_dropdown(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+) -> core::ops::Range<i32> {
     use cyd_ui::Screen;
-    let panel = cyd_ui::dropdown_rect(rooms().len() + 1);
+    let band = DRAWN_DROPDOWN
+        .with(|d| d.take())
+        .map(|drawn| drawn.band)
+        .unwrap_or_else(|| cyd_ui::dropdown_covered_band(rooms().len() + 1, layout));
     let talks = conversation(layout);
     if talks.is_empty() {
         // Nothing to restore message by message: the panel covered only background.
         Screen::clear_log(display, layout);
-        return;
+        return band;
     }
     // Redraw every message whose pixels the panel touched, in flow order. A message partly
     // under the panel is redrawn whole; one fully outside is left alone, so the restore
@@ -5308,12 +5357,12 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
     let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
     for talk in &talks {
         let h = talk.h();
-        if y + h > panel.y && y < panel.bottom() {
+        if y + h > band.start && y < band.end {
             let slot = cyd_ui::R::new(
                 layout.log.x,
-                y.max(panel.y),
+                y.max(band.start),
                 layout.log.w,
-                (y + h).min(panel.bottom()) - y.max(panel.y),
+                (y + h).min(band.end) - y.max(band.start),
             );
             // The slot includes the message's own air below it; the panel covered it, so
             // it goes back to background before the bubble is drawn.
@@ -5339,6 +5388,7 @@ fn ui_restore_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &c
     if strip.h > 0 {
         Screen::fill_rect(display, strip, cyd_ui::BG);
     }
+    band
 }
 
 /// One rendered message: whose it is, its receipt state, its `HH:MM` stamp (empty = none),
@@ -5521,7 +5571,13 @@ fn ui_tap(
     // the keys underneath.
     if *dropdown {
         let list = rooms();
-        let rows = list.len() + 1; // + the SETTINGS row
+        // Hit test against the rows actually drawn (#73), not the current room list: a
+        // row the panel never painted must close it, not select a phantom conversation.
+        // When the list outgrew the panel the SETTINGS row was cut off and is unreachable
+        // — `i == list.len()` cannot occur because `i < drawn <= list.len()`.
+        let rows = DRAWN_DROPDOWN
+            .with(|d| d.as_ref().map(|drawn| drawn.items))
+            .unwrap_or(list.len() + 1);
         let before = SELECTED.with(|s| *s);
         if let Some(i) = dropdown_hit(rows, x, y) {
             if i == list.len() {
@@ -5541,18 +5597,18 @@ fn ui_tap(
         if changed {
             // A different conversation: every band says something new, so repaint the frame.
             *dropdown = false;
+            DRAWN_DROPDOWN.with(|d| *d = None);
             return TapOutcome::Full;
         }
         // Same conversation: erase the panel by repainting the rows it covered, and nothing
         // else — the header, the input line and every row below were never written over.
         // Returns false so the caller does *not* order a full repaint.
         *dropdown = false;
-        let rows = cyd_ui::dropdown_covered_band(list.len(), layout);
         let t = Instant::now();
-        ui_restore_dropdown(display, layout);
+        let band = ui_restore_dropdown(display, layout);
         p5!(
             "ui: dropdown closed, {} rows restored in {} ms",
-            rows.end - rows.start,
+            band.end - band.start,
             t.elapsed().as_millis()
         );
         return TapOutcome::None;
@@ -5565,7 +5621,7 @@ fn ui_tap(
             *dropdown = true;
             *typing = false;
             let t = Instant::now();
-            ui_draw_dropdown(display);
+            ui_draw_dropdown(display, layout);
             p5!("ui: dropdown opened in {} ms", t.elapsed().as_millis());
             // No frame repaint from this either: the panel is opaque, and dropping the
             // keyboard is the caller's business (it compares `typing`).
@@ -5820,7 +5876,7 @@ async fn ui_loop(
                 );
                 HEADER_COUNT.with(|h| *h = count);
                 if mode.dropdown {
-                    ui_draw_dropdown(&mut display);
+                    ui_draw_dropdown(&mut display, &layout);
                 }
                 p5!(
                     "ui: mark-only repaint (header{}, no frame flash)",
