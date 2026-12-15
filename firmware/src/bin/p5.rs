@@ -801,28 +801,23 @@ static SELECTED: NonReentrantMutex<Target> = NonReentrantMutex::new(Target::Publ
 /// stay behind (#77).
 static HEADER_COUNT: NonReentrantMutex<Option<(usize, usize)>> = NonReentrantMutex::new(None);
 
-/// Boot time of the last handled touch, plus one; `0` = never touched since boot (#75).
-/// The +1 keeps a genuine touch at boot time distinguishable from the sentinel. Read by
-/// the BLE tasks (`screen_attended`) and written by the UI task on every tap.
-static LAST_TOUCH: AtomicU32 = AtomicU32::new(0);
-
 /// Whether the settings screen is up (#75). The UI task owns the real flag (`UiMode`), but
 /// the BLE arrival path needs it for the read-receipt decision and cannot see a local.
 static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// Every handled touch refreshes the presence latch (#75): any tap — a key, a row, a
-/// dismissed dialog — means someone is at the screen.
-fn record_touch() {
-    LAST_TOUCH.store((boot_ms() as u32).wrapping_add(1), Ordering::Relaxed);
-}
+/// Whether the conversation dropdown is open (#88). Like `SETTINGS_OPEN`, a mirror of the
+/// UI task's `UiMode` for the BLE arrival path: a dropdown over the conversation means the
+/// user is browsing, not reading the chat underneath — an arrival there is not a read.
+static DROPDOWN_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// Whether the screen was touched within `cyd_ui::ATTENDED_MS` (#75). `0` in the latch
-/// means "never touched since boot", so a board that booted unattended does not count as
-/// attended until someone actually touches it. Wrapping arithmetic stays correct across
-/// the 49-day u32 wrap.
-fn screen_attended() -> bool {
-    let last = LAST_TOUCH.load(Ordering::Relaxed);
-    last != 0 && (boot_ms() as u32).wrapping_sub(last.wrapping_sub(1)) <= cyd_ui::ATTENDED_MS
+/// Whether `target`'s conversation is on screen right now, with nothing covering it
+/// (#75, #88): selected, no settings screen, no dropdown. This is the whole presence
+/// condition — no touch-latch, no time window (#88): the #85 latch ("any tap anywhere
+/// within three minutes") still read-receipted arrivals for a chat that was never opened.
+fn screen_viewing(target: Target) -> bool {
+    SELECTED.with(|s| *s) == target
+        && !SETTINGS_OPEN.load(Ordering::Relaxed)
+        && !DROPDOWN_OPEN.load(Ordering::Relaxed)
 }
 
 /// The dropdown geometry actually on screen: the row count drawn (capped to the layout's
@@ -993,10 +988,10 @@ fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Opti
     if SELECTED.with(|s| *s) == target {
         // The open conversation changed: the log has to be repainted, not just the header dot.
         ui_wake_full();
-        // The badge follows the same presence rule as the read receipt (#75): a message
-        // that rendered to a screen nobody is watching must still be flagged, or it is
-        // invisible in both places — on the log only in passing, in the header never.
-        if !screen_attended() {
+        // The badge follows the same viewing rule as the read receipt (#75, #88): a
+        // message that rendered to a screen nobody is watching must still be flagged, or
+        // it is invisible in both places — on the log only in passing, in the header never.
+        if !screen_viewing(target) {
             unread_note(target);
         }
     } else {
@@ -3164,23 +3159,28 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     wall_ms(),
                     Some(id16(&message_id[..id_len])),
                 );
-                // Read receipt: only when the message is actually read (#75) — the
-                // conversation is on screen, the settings screen is closed, the screen was
-                // touched within the last few minutes, and stealth is off. `SELECTED` alone
-                // was set-forever state, so an unattended board read-receipted everything
-                // that arrived; those take the unread path instead (#62, #75).
+                // Read receipt: only when the message actually appeared on the user's
+                // screen (#75, #88) — the conversation is open with nothing over it — or
+                // when the user opens it from the dropdown (the flush there). No
+                // touch-latch: the #85 "any tap within three minutes" heuristic still
+                // read-receipted arrivals for a merely-selected chat. The reason is logged
+                // so a bench log can settle which path fired (#88).
                 let decision = cyd_ui::arrival_decision(
-                    SELECTED.with(|s| *s) == Target::Dm(from),
-                    SETTINGS_OPEN.load(Ordering::Relaxed),
-                    screen_attended(),
+                    screen_viewing(Target::Dm(from)),
                     STEALTH.load(Ordering::Relaxed),
                 );
                 match decision {
                     cyd_ui::Arrival::ReadNow => {
-                        send_receipt(&from, inner::TYPE_READ_RECEIPT, &message_id[..id_len])
+                        p5!("pm: read receipt (message appeared on the open chat screen)");
+                        send_receipt(&from, inner::TYPE_READ_RECEIPT, &message_id[..id_len]);
                     }
-                    cyd_ui::Arrival::NoteUnread => note_unread_dm(from, &message_id[..id_len]),
-                    cyd_ui::Arrival::Ignore => {}
+                    cyd_ui::Arrival::NoteUnread => {
+                        p5!("pm: read receipt deferred (chat not on screen) — noted unread");
+                        note_unread_dm(from, &message_id[..id_len]);
+                    }
+                    cyd_ui::Arrival::Ignore => {
+                        p5!("pm: read receipt suppressed (stealth)");
+                    }
                 }
                 p5!(
                     "pm: from={:02x?} kind=0x{:02x} len={} text=\"{}\"",
@@ -5014,12 +5014,13 @@ type UnreadRow = Option<(Target, u8)>;
 type Unread = ([UnreadRow; ROOM_ROWS], usize);
 static UNREAD: NonReentrantMutex<Unread> = NonReentrantMutex::new(([None; ROOM_ROWS], 0));
 
-/// Note that a message landed in `target`, unless that conversation is on screen **and**
-/// someone is there to see it (#75): a selected-but-unattended conversation still gets its
-/// badge, or the message is invisible in both places.
+/// Note that a message landed in `target`, unless that conversation is on screen right
+/// now, with nothing over it (#75, #88): a conversation that is selected but covered
+/// (dropdown, settings) — or simply stale-selected — still gets its badge, or the message
+/// is invisible in both places.
 fn unread_note(target: Target) {
-    if SELECTED.with(|s| *s) == target && screen_attended() {
-        return; // the user is looking at it right now
+    if screen_viewing(target) {
+        return; // the message just appeared where the user is looking
     }
     UNREAD.with(|(slots, n)| {
         for slot in slots.iter_mut().take(*n) {
@@ -5641,6 +5642,7 @@ fn ui_tap(
         if changed {
             // A different conversation: every band says something new, so repaint the frame.
             *dropdown = false;
+            DROPDOWN_OPEN.store(false, Ordering::Relaxed);
             DRAWN_DROPDOWN.with(|d| *d = None);
             return TapOutcome::Full;
         }
@@ -5648,6 +5650,7 @@ fn ui_tap(
         // else — the header, the input line and every row below were never written over.
         // Returns false so the caller does *not* order a full repaint.
         *dropdown = false;
+        DROPDOWN_OPEN.store(false, Ordering::Relaxed);
         let t = Instant::now();
         let band = ui_restore_dropdown(display, layout);
         p5!(
@@ -5663,6 +5666,7 @@ fn ui_tap(
             // Opening the keyboard's dropdown would cover the keys, so the list always opens
             // with the keyboard down; the layout change is handled by the caller.
             *dropdown = true;
+            DROPDOWN_OPEN.store(true, Ordering::Relaxed);
             *typing = false;
             let t = Instant::now();
             ui_draw_dropdown(display, layout);
@@ -5940,9 +5944,6 @@ async fn ui_loop(
             && let Some((x, y)) = touch.read_panel(&cal)
         {
             p5!("ui: tap at ({},{})", x, y);
-            // Any touch means someone is at the screen: the read-receipt presence
-            // latch (#75) refreshes before the tap is routed anywhere.
-            record_touch();
             let was_typing = mode.typing;
             match ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
                 TapOutcome::KeyboardClosed => {

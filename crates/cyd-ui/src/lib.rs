@@ -439,20 +439,15 @@ pub fn tap(layout: &Layout, x: i32, y: i32) -> Tap {
     }
 }
 
-// ---------------------------------------------------------------- presence (#75)
-
-/// How long after the last touch the chatroom screen still counts as attended: long enough
-/// to read a message that arrives while the finger is between taps, short enough that a
-/// board left on the desk stops claiming "read" (#75).
-pub const ATTENDED_MS: u32 = 3 * 60 * 1000;
+// ---------------------------------------------------------------- presence (#75, #88)
 
 /// What to do with a message that just arrived for a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrival {
-    /// The user is present on that conversation's screen: send the read receipt now.
+    /// The message just appeared on that conversation's screen: send the read receipt now.
     ReadNow,
-    /// Nobody is watching: note it unread; the receipt goes out when the conversation is
-    /// actually opened.
+    /// The message did not appear anywhere the user is looking: note it unread; the
+    /// receipt goes out when the conversation is actually opened.
     NoteUnread,
     /// Stealth: nothing at all — no receipt (stealth never reveals attention on the wire)
     /// and no unread mark either. The mark would linger forever, because opening a
@@ -461,23 +456,20 @@ pub enum Arrival {
     Ignore,
 }
 
-/// The read-vs-unread decision for a message that arrived for a DM (#75).
+/// The read-vs-unread decision for a message that just arrived (#75, #88).
 ///
-/// A read receipt goes out only when the message is *actually read*: the conversation is
-/// the selected one, the settings screen is closed, the screen was touched within
-/// [`ATTENDED_MS`], and stealth is off. Selection alone was the old, too-loose gate — it is
-/// set-forever state, so an unattended board read-receipted everything that arrived. The
-/// delivered receipt is unaffected: it means "reached the device" and is always sent.
-pub fn arrival_decision(
-    selected: bool,
-    settings_open: bool,
-    attended: bool,
-    stealth: bool,
-) -> Arrival {
+/// A read receipt goes out only when the message actually appeared on the user's screen:
+/// `viewing` — the caller's "this conversation is on screen right now" (selected, no
+/// settings screen, no dropdown over it) — and stealth is off. There is no time window and
+/// no "tapped something recently" heuristic (#88): the #85 latch accepted any tap anywhere
+/// within three minutes while the conversation was merely selected, so messages were still
+/// read-receipted on arrival with the chat never opened. Everything else takes the unread
+/// path; the receipt goes out when the conversation is opened. The delivered receipt is
+/// unaffected: it means "reached the device" and is always sent.
+pub fn arrival_decision(viewing: bool, stealth: bool) -> Arrival {
     if stealth {
-        return Arrival::Ignore;
-    }
-    if selected && !settings_open && attended {
+        Arrival::Ignore
+    } else if viewing {
         Arrival::ReadNow
     } else {
         Arrival::NoteUnread
@@ -1436,25 +1428,23 @@ mod tests {
         assert_tiles(&TYPING);
     }
 
-    /// The read-receipt gate (#75): a receipt only when the user is present on that
-    /// conversation's screen — selected, settings closed, recently touched, not stealth.
-    /// Selection alone is set-forever state and read-receipted an unattended board.
+    /// The read-receipt gate (#75, #88): a receipt only when the message actually appeared
+    /// on the user's screen — the conversation is being viewed (selected, no settings, no
+    /// dropdown over it) — or when the user opens it afterwards. No touch-latch heuristic:
+    /// the #85 latch accepted any tap within three minutes while the chat was merely
+    /// selected, so messages were still read on arrival.
     #[test]
-    fn receipt_only_when_actually_present() {
+    fn receipt_only_when_actually_viewed() {
         use Arrival::{Ignore, NoteUnread, ReadNow};
-        // Present: all four conditions hold.
-        assert_eq!(arrival_decision(true, false, true, false), ReadNow);
-        // Each missing condition drops it to the unread path…
-        assert_eq!(arrival_decision(false, false, true, false), NoteUnread);
-        assert_eq!(arrival_decision(true, true, true, false), NoteUnread);
-        assert_eq!(arrival_decision(true, false, false, false), NoteUnread);
-        // …and the stale-selection trap specifically: selected but untouched for ages is
-        // NOT a read, however long the board sat like that.
-        assert_eq!(arrival_decision(true, false, false, false), NoteUnread);
+        // Viewing: the message appears on the open conversation's screen.
+        assert_eq!(arrival_decision(true, false), ReadNow);
+        // Not viewing — dropdown over it, settings screen, another conversation, or the
+        // board sitting untouched — takes the unread path, whichever the reason.
+        assert_eq!(arrival_decision(false, false), NoteUnread);
         // Stealth never touches the wire and never registers either (the unread mark could
         // never be cleared, since opening a conversation in stealth sends no receipts).
-        assert_eq!(arrival_decision(true, false, true, true), Ignore);
-        assert_eq!(arrival_decision(false, false, false, true), Ignore);
+        assert_eq!(arrival_decision(true, true), Ignore);
+        assert_eq!(arrival_decision(false, true), Ignore);
     }
 
     /// Draw and restore must agree on the panel's geometry for every layout and every
