@@ -88,6 +88,12 @@ pub const KEY: Rgb565 = Rgb565::new(4, 9, 7);
 pub const KEY_DOWN: Rgb565 = Rgb565::new(2, 22, 10);
 pub const FG: Rgb565 = Rgb565::new(26, 52, 27);
 pub const DIM: Rgb565 = Rgb565::new(12, 26, 13);
+/// Receipt mark colours (#96): the single check next to the timestamp is dark grey while
+/// the message is only sent, white once the peer's delivered ack arrived, green once it
+/// read — the board's rendering of the phone's grey/blue-check states, one glyph instead
+/// of a pair the 2.8" glass cannot carry.
+pub const RECEIPT_SENT: Rgb565 = Rgb565::new(6, 13, 7);
+pub const RECEIPT_READ: Rgb565 = Rgb565::new(9, 50, 14);
 
 /// Glyph box of the body font: 9 px tall, 7 px from its top down to the baseline. Measured
 /// by the host test, asserted there so a font change cannot silently break the padding.
@@ -100,17 +106,13 @@ pub const BODY_ASCENT: i32 = 7;
 /// bubble (see the bench note in `docs/bringup-log.md` §2).
 pub const BUBBLE_PAD: i32 = 4;
 
-/// Gap between a message's last text line and its receipt mark (#94).
+/// Gap between a message's timestamp and its receipt mark (#96).
 pub const RECEIPT_MARK_GAP: i32 = 3;
 
-/// Width of the receipt mark a message of `status` carries (#62, #94): 5 px per
-/// checkmark plus a 2 px gap between two — 5 for sent (`status` 1), 12 for delivered and
-/// read (2/3). Callers that draw a mark reserve this — plus [`RECEIPT_MARK_GAP`] — out of
-/// the wrap limit, so the mark drawn after the last line never covers the text.
-pub fn receipt_mark_width(status: u8) -> i32 {
-    let n = if status >= 2 { 2 } else { 1 };
-    5 * n + 2 * (n - 1)
-}
+/// Width of the single receipt checkmark (#96): the *colour* carries the state —
+/// [`RECEIPT_SENT`] (dark grey) while only sent, `FG` (white) once delivered,
+/// [`RECEIPT_READ`] (green) once read.
+pub const RECEIPT_CHECK_W: i32 = 5;
 /// Height of a message bubble: the glyph box plus its padding above and below.
 pub const BUBBLE_H: i32 = BODY_H + 2 * BUBBLE_PAD;
 /// Space between a bubble and the panel edge.
@@ -138,26 +140,8 @@ pub const fn bubble_height(lines: usize) -> i32 {
 /// Rect of one message bubble at flow position `top`: as wide as its widest line plus the
 /// padding, never wider than the band allows, hung from the edge `mine` names. `ts` caps
 /// the width at the stamp's budget when the message carries a stamp at the opposite edge.
-pub fn message_rect(
-    layout: &Layout,
-    top: i32,
-    lines: &[&str],
-    mine: bool,
-    ts: bool,
-    mark_w: i32,
-) -> R {
+pub fn message_rect(layout: &Layout, top: i32, lines: &[&str], mine: bool, ts: bool) -> R {
     let text_w = lines.iter().map(|l| measure(l)).max().unwrap_or(0);
-    // A receipt mark drawn after the last line (#94) counts into the bubble's width: the
-    // gap plus the mark must sit inside the bubble, not over its edge. Only the last line
-    // grows — the mark follows the text, not the widest line.
-    let last_w = lines.last().map_or(0, |l| {
-        if mark_w > 0 {
-            measure(l) + RECEIPT_MARK_GAP + mark_w
-        } else {
-            0
-        }
-    });
-    let text_w = text_w.max(last_w);
     let limit = layout.wrap_limit(ts);
     let w = (text_w + 2 * BUBBLE_PAD).min(limit + 2 * BUBBLE_PAD);
     R::new(
@@ -1181,26 +1165,12 @@ impl Screen {
         status: u8,
         ts: &str,
     ) {
-        let mark_w = if mine && status > 0 {
-            receipt_mark_width(status)
-        } else {
-            0
-        };
-        let bubble = message_rect(layout, top, lines, mine, !ts.is_empty(), mark_w);
+        let bubble = message_rect(layout, top, lines, mine, !ts.is_empty());
         Self::bubble(d, bubble, if mine { BUBBLE_ME } else { BUBBLE_THEM });
         let mut baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
         for line in lines {
             text_at(d, bubble.x + BUBBLE_PAD, baseline, line, FG);
             baseline += LINE_IN;
-        }
-        // The mark sits inline after the last line's end, on that line's baseline (#94):
-        // the wrap reserved its width, so it hugs the text instead of covering it.
-        if mark_w > 0
-            && let Some(last) = lines.last()
-        {
-            let mark_x = bubble.x + BUBBLE_PAD + measure(last) + RECEIPT_MARK_GAP;
-            let last_baseline = baseline - LINE_IN;
-            Self::draw_receipt(d, mark_x, last_baseline, status);
         }
         if !ts.is_empty() {
             // The stamp shares the message's first text line's baseline — so its top
@@ -1220,30 +1190,42 @@ impl Screen {
                 );
             }
         }
+        // The receipt mark lives next to the timestamp, outside the bubble (#96): one
+        // checkmark, the colour carrying the state — dark grey sent, white delivered,
+        // green read. It sits where the stamp is, even when the stamp itself is absent
+        // (unsynced clock): same edge, same first-line baseline.
+        if mine && status > 0 {
+            let mark_baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
+            let mark_x = if ts.is_empty() {
+                layout.log.x + BUBBLE_MARGIN
+            } else {
+                layout.log.x + BUBBLE_MARGIN + measure(ts) + RECEIPT_MARK_GAP
+            };
+            Self::draw_receipt(d, mark_x, mark_baseline, status);
+        }
     }
 
     /// One checkmark = sent, two = delivered, two in ACCENT = read (upstream's
     /// DeliveryStatusView distinction, drawn with lines because the 5×7 font has no ✓).
-    /// The receipt mark after a message's last line (#62, #94): `x` is the mark's left
-    /// edge, `baseline` the last text line's baseline — the glyph straddles it like a
-    /// small glyph of the same line. Colour carries the state: grey until the peer's
-    /// read receipt, ACCENT once read (the board's analogue of the app's blue pair).
+    /// The single receipt checkmark beside the timestamp (#62, #96): `x` is its left
+    /// edge, `baseline` the stamp's. The colour is the state — dark grey while only
+    /// sent, white once delivered, green once read (the board's rendering of the
+    /// phone's grey/blue checkmark states, one glyph instead of a pair).
     fn draw_receipt<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, baseline: i32, status: u8) {
-        let colour = if status >= 3 { ACCENT } else { DIM };
-        let n = if status >= 2 { 2 } else { 1 };
-        let y = baseline - 1;
-        for k in 0..n {
-            let px = x + k * (5 + 2);
-            let check = [
-                Point::new(px, y + 2),
-                Point::new(px + 2, y + 4),
-                Point::new(px + 5, y - 1),
-            ];
-            Polyline::new(&check)
-                .into_styled(PrimitiveStyle::with_stroke(colour, 1))
-                .draw(d)
-                .ok();
-        }
+        let colour = match status {
+            3 => RECEIPT_READ,
+            2 => FG,
+            _ => RECEIPT_SENT,
+        };
+        let check = [
+            Point::new(x, baseline + 3),
+            Point::new(x + 2, baseline + 5),
+            Point::new(x + 5, baseline),
+        ];
+        Polyline::new(&check)
+            .into_styled(PrimitiveStyle::with_stroke(colour, 1))
+            .draw(d)
+            .ok();
     }
 
     /// Clear one log line (used when the log scrolls).
@@ -1522,47 +1504,52 @@ mod tests {
         }
     }
 
-    /// Mark widths per status: 5 px for the single sent check, 12 for the delivered/read
-    /// pair (#94).
+    /// The receipt mark lives beside the timestamp, outside the bubble (#96): even a
+    /// full-width own bubble — the widest the band allows, capped by the stamp's budget —
+    /// leaves the stamp+check block at the opposite edge clear.
     #[test]
-    fn receipt_mark_widths() {
-        assert_eq!(receipt_mark_width(1), 5);
-        assert_eq!(receipt_mark_width(2), 12);
-        assert_eq!(receipt_mark_width(3), 12);
+    fn receipt_mark_beside_the_stamp_stays_clear_of_the_bubble() {
+        for status in [1u8, 2, 3] {
+            let stamp_w = measure("00:00");
+            let stamp_x = CHAT.log.x + BUBBLE_MARGIN;
+            let check_x = stamp_x + stamp_w + RECEIPT_MARK_GAP;
+            let check_end = check_x + RECEIPT_CHECK_W;
+            // The widest bubble a stamped own message can take (long text, band-capped).
+            let long = "a rather long message that certainly wraps over several lines in the band";
+            let lines = wrap_text(long, CHAT.wrap_limit(true));
+            let bubble = message_rect(&CHAT, 40, &lines, true, true);
+            assert!(
+                bubble.x >= check_end,
+                "max-width bubble overlaps the stamp+check block (status {status})"
+            );
+            // The check itself stays on the panel and inside the band's rows.
+            assert!(check_end <= CHAT.log.right());
+        }
     }
 
-    /// A marked message wrapped with the mark's room reserved always leaves the mark
-    /// inside the bubble: `last line + gap + mark` never crosses the inner edge — for a
-    /// bubble sized by its text and for one capped by the band (#94).
+    /// The same guarantee for a marked message **without** a stamp (unsynced clock): the
+    /// mark then sits alone at the band edge, and a max-space bubble — the widest a
+    /// stamp-less row can take — would start exactly there. The caller's wrap reserves
+    /// the check's room, so the widest text the wrap can produce still clears the mark.
     #[test]
-    fn receipt_mark_fits_after_the_last_line() {
-        for status in [1u8, 2, 3] {
-            let mark = receipt_mark_width(status);
-            let reserve = mark + RECEIPT_MARK_GAP;
-            let limit = (CHAT.wrap_limit(true) - reserve).max(20);
-            let long = "a rather long message that certainly wraps over several lines in the band";
-            let lines = wrap_text(long, limit);
-            assert!(lines.len() > 1);
-            // Bubble sized by its text: the mark ends inside the inner edge…
-            let bubble = message_rect(&CHAT, 40, &lines, true, true, mark);
-            let last = lines.last().unwrap();
-            let mark_end = bubble.x + BUBBLE_PAD + measure(last) + RECEIPT_MARK_GAP + mark;
-            assert!(
-                mark_end <= bubble.right() - BUBBLE_PAD,
-                "mark crosses the text-sized bubble's inner edge (status {status})"
-            );
-            // …and stays inside the log band even when the bubble is capped.
-            assert!(mark_end <= CHAT.log.right() - BUBBLE_MARGIN);
-            // A one-line message whose text exactly fills the reserved limit: the mark
-            // still fits, and the text is never under it.
-            let one = wrap_text("fills", limit);
-            assert_eq!(one.len(), 1);
-            let b1 = message_rect(&CHAT, 40, &one, true, true, mark);
-            assert!(
-                b1.x + BUBBLE_PAD + measure(one[0]) + RECEIPT_MARK_GAP + mark
-                    <= b1.right() - BUBBLE_PAD
-            );
-        }
+    fn stampless_mark_stays_clear_of_a_max_space_bubble() {
+        let mark_x = CHAT.log.x + BUBBLE_MARGIN;
+        let check_end = mark_x + RECEIPT_CHECK_W;
+        // The widest text the talk builder's rule can produce for a marked, stamp-less
+        // message: the full stamp-less limit minus the check's reserve (#96).
+        let limit = CHAT.wrap_limit(false) - RECEIPT_CHECK_W - RECEIPT_MARK_GAP;
+        let long = "a rather long message that certainly wraps over several lines in the band";
+        let lines = wrap_text(long, limit);
+        let bubble = message_rect(&CHAT, 40, &lines, true, false);
+        assert!(
+            bubble.x >= check_end + RECEIPT_MARK_GAP,
+            "max-space bubble overlaps the stampless checkmark"
+        );
+        // And a one-line message that exactly fills the reserved limit.
+        let one = wrap_text("fills", limit);
+        assert_eq!(one.len(), 1);
+        let b1 = message_rect(&CHAT, 40, &one, true, false);
+        assert!(b1.x >= check_end + RECEIPT_MARK_GAP);
     }
 
     /// The keyboard is a mode: chat has none, typing has one, and the input line sits
@@ -1726,7 +1713,7 @@ mod tests {
                 let lines = wrap_text(text, limit);
                 for mine in [false, true] {
                     let top = layout.log.y + BUBBLE_MARGIN;
-                    let b = message_rect(layout, top, &lines, mine, false, 0);
+                    let b = message_rect(layout, top, &lines, mine, false);
                     assert!(b.x >= layout.log.x, "bubble off the left: {b:?}");
                     assert!(
                         b.right() <= layout.log.right(),
@@ -1742,8 +1729,8 @@ mod tests {
                     let widest = lines.iter().map(|l| measure(l)).max().unwrap_or(0);
                     assert_eq!(b.w, widest + 2 * BUBBLE_PAD, "width: {b:?}");
                     // Mirroring: ours from the right edge, theirs from the left.
-                    let theirs = message_rect(layout, top, &lines, false, false, 0);
-                    let ours = message_rect(layout, top, &lines, true, false, 0);
+                    let theirs = message_rect(layout, top, &lines, false, false);
+                    let ours = message_rect(layout, top, &lines, true, false);
                     assert_eq!(theirs.x, layout.log.x + BUBBLE_MARGIN);
                     assert_eq!(ours.right(), layout.log.right() - BUBBLE_MARGIN);
                 }
@@ -1775,8 +1762,8 @@ mod tests {
         for layout in [&CHAT, &TYPING] {
             for mine in [false, true] {
                 let top = layout.log.y + BUBBLE_MARGIN;
-                let b = message_rect(layout, top, &[text.as_str()], mine, true, 0);
-                let plain = message_rect(layout, top, &[text.as_str()], mine, false, 0);
+                let b = message_rect(layout, top, &[text.as_str()], mine, true);
+                let plain = message_rect(layout, top, &[text.as_str()], mine, false);
                 assert!(
                     b.w < plain.w,
                     "the stamp budget must be narrower: {b:?} vs {plain:?}"
