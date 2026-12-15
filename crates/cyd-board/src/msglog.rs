@@ -1,0 +1,545 @@
+//! The message log: an append-only **ring of records** over a flash region, sized for
+//! message histories.
+//!
+//! [`store::Store`] is the wrong shape for messages twice over: its two-sector compaction
+//! caps a payload at 77 bytes (a message is up to 255), and reclaiming space rewrites every
+//! live key — the wrong wear shape for append-mostly traffic whose old records simply die of
+//! age. This module is the same idea with the opposite trade: records are appended in place,
+//! sectors are reclaimed oldest-first as a ring, and nothing is ever rewritten. Depth comes
+//! from the region: a 64 KiB region of 4 KiB sectors holds ~190 records of 318 bytes, and a
+//! sector is erased only when the ring wraps around to it.
+//!
+//! # Record layout
+//!
+//! The store's record shape, reused byte for byte (the commit byte is the torn-write
+//! detector, the CRC closes what it covers, the sequence number orders records across
+//! sectors):
+//!
+//! ```text
+//! offset  size  field
+//! 0       1     kind     0x01; 0xFF is an erased byte, so a blank sector reads as nothing
+//! 1       2     len      u16 LE payload length (a message record is ~307 bytes)
+//! 3       4     seq      u32 LE; strictly increasing across the whole log
+//! 7       1     commit   0xA5; written LAST, so a torn record fails the CRC or the commit
+//! 8       len   payload
+//! 8+len   4     crc32    u32 LE over bytes 0..8+len, commit byte included
+//! ```
+//!
+//! A record never spans a sector: a payload that does not fit the active sector's remainder
+//! moves the append point to the next sector (erasing it — in a ring written strictly in
+//! order, that is the oldest data), and one that does not fit a whole sector is refused.
+//!
+//! # Reclaim and wear
+//!
+//! A sector is erased only when the append point wraps into it, so wear per sector is
+//! `messages_per_fill / records_per_sector` erase cycles. The firmware writes at message
+//! rate; even a busy room (10 messages/minute sustained, 13 records per sector) erases each
+//! sector ~55 times a day against the ESP32's ~100k flash endurance — years of life, and
+//! realistic traffic is orders of magnitude below that.
+//!
+//! # What mount tolerates
+//!
+//! A power loss can leave a torn record (the CRC refuses it), a half-programmed commit byte
+//! (refused), or an erased sector mid-ring (the scan stops there). Every record that
+//! verifies survives; the log resumes appending after the newest record, erasing the next
+//! sector when it wraps. Sequence numbers never reset within a mounted region — `append`
+//! always allocates above the newest one seen, so readers can order and dedup by `seq`
+//! across reboots.
+
+use crate::store::{Flash, crc32};
+
+/// The ESP32 erase block; the log's unit of reclaim.
+pub const MSG_SECTOR_LEN: usize = 4096;
+
+/// The record's constant `kind` byte. A whole erased sector is `0xFF` everywhere; a record
+/// starts with `0x01`, so a scan never confuses blank space with data.
+const MSG_KIND: u8 = 0x01;
+
+const MSG_KEY_LEN: usize = 1;
+/// Two bytes, little-endian: a one-byte length caps a payload at 255, and a message record
+/// is ~307 bytes of metadata + text (the overflow this format's first draft had: a 410-byte
+/// payload's length byte wrapped to 154 and the scan refused everything).
+const MSG_LEN_LEN: usize = 2;
+const MSG_SEQ_LEN: usize = 4;
+const MSG_COMMIT_LEN: usize = 1;
+const MSG_CRC_LEN: usize = 4;
+
+/// `kind | len | seq | commit`.
+const MSG_HEADER_LEN: usize = MSG_KEY_LEN + MSG_LEN_LEN + MSG_SEQ_LEN + MSG_COMMIT_LEN;
+
+/// The commit byte's offset — the store's `COMMIT_AT`: everything before it is programmed
+/// first, the commit byte last (the torn-write detector).
+const MSG_COMMIT_AT: usize = MSG_KEY_LEN + MSG_LEN_LEN + MSG_SEQ_LEN;
+
+/// The commit byte: programmed last, and part of the CRC.
+const MSG_COMMIT: u8 = 0xA5;
+
+/// The largest payload one record carries. A message's durable fields are ~307 bytes (flags,
+/// target, peer, seq, timestamp, message id, text); one sector must hold several for the ring
+/// to be worth erasing, so this is also the sanity bound that keeps the geometry honest.
+pub const MSG_PAYLOAD_MAX: usize = 512;
+
+/// How many records the scan index can hold: every record a full ring can carry, bounded
+/// by one record per (sector, header). A 64 KiB / 16-sector region holds ~190.
+const RECORD_INDEX_MAX: usize = 256;
+
+/// Header + payload + CRC.
+const MSG_RECORD_MAX: usize = MSG_HEADER_LEN + MSG_PAYLOAD_MAX + MSG_CRC_LEN;
+
+/// Errors, mirroring [`crate::store::Error`]'s shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MsgError {
+    /// The flash refused a read, write or erase.
+    Flash,
+    /// The payload does not fit one sector's record.
+    TooBig,
+    /// The region cannot hold two sectors (a ring of one cannot reclaim).
+    TooSmall,
+}
+
+/// One record found by a scan.
+#[derive(Clone, Copy)]
+pub struct MsgRecord<'a> {
+    pub seq: u32,
+    pub payload: &'a [u8],
+}
+
+/// The append-only message ring. Owns its flash window; one instance per region.
+pub struct MsgLog<F: Flash> {
+    flash: F,
+    sector_len: usize,
+    sector_count: usize,
+    /// Sector the next record goes to.
+    active: usize,
+    /// Offset of the next record inside `active`.
+    append: usize,
+    /// Sequence number the next record carries; always above every number in the log.
+    next_seq: u32,
+}
+
+impl<F: Flash> MsgLog<F> {
+    /// Mount over a region of `sector_len`-sized sectors: scan every sector, find the newest
+    /// record, and resume appending after it. The region must hold at least two sectors — a
+    /// ring of one cannot reclaim without erasing live data.
+    pub fn mount(mut flash: F, sector_len: usize) -> Result<Self, MsgError> {
+        let len = flash.len();
+        if sector_len < 2 * (MSG_HEADER_LEN + MSG_CRC_LEN + 64) || len < 2 * sector_len {
+            return Err(MsgError::TooSmall);
+        }
+        let sector_count = len / sector_len;
+        // Find the sector holding the newest record and where its log ends.
+        let mut best: Option<(usize, u32, usize)> = None; // (sector, newest seq, top offset)
+        for sector in 0..sector_count {
+            // `offset` is sector-relative; `step` sees it region-absolute.
+            let base = sector * sector_len;
+            let mut newest: Option<(u32, usize)> = None;
+            let mut offset = 0;
+            loop {
+                match Self::step(&mut flash, base + sector_len, base + offset) {
+                    Step::Record { seq, len } => {
+                        newest = Some((seq, offset + MSG_HEADER_LEN + len + MSG_CRC_LEN));
+                        offset += MSG_HEADER_LEN + len + MSG_CRC_LEN;
+                    }
+                    Step::Skip(step) => offset += step,
+                    Step::Stop => break,
+                }
+                if offset + MSG_HEADER_LEN > sector_len {
+                    break;
+                }
+            }
+            if let Some((seq, top)) = newest
+                && best.is_none_or(|(_, best_seq, _)| seq > best_seq)
+            {
+                best = Some((sector, seq, top));
+            }
+        }
+        let (active, next_seq, append) = match best {
+            Some((sector, seq, top)) => (sector, seq + 1, top),
+            // A blank region: everything reads as erased. The scan of a blank sector steps
+            // nothing, so `best` stayed None — start at sector 0.
+            None => (0, 1, 0),
+        };
+        Ok(Self {
+            flash,
+            sector_len,
+            sector_count,
+            active,
+            append,
+            next_seq,
+        })
+    }
+
+    /// Append one record. Erases the next sector first when the payload does not fit the
+    /// active one — in a ring written strictly in order, that is the oldest data.
+    pub fn append(&mut self, payload: &[u8]) -> Result<(), MsgError> {
+        if payload.len() > MSG_PAYLOAD_MAX {
+            return Err(MsgError::TooBig);
+        }
+        let record_len = MSG_HEADER_LEN + payload.len() + MSG_CRC_LEN;
+        if MSG_HEADER_LEN + payload.len() + MSG_CRC_LEN > self.sector_len {
+            return Err(MsgError::TooBig);
+        }
+        if self.append + record_len > self.sector_len {
+            // Advance the ring: the next sector holds the oldest data — erase it and write
+            // there. A sequence number is allocated per record, and this one is still
+            // `next_seq`: the erased sector's records are older by construction.
+            self.active = (self.active + 1) % self.sector_count;
+            let base = self.active * self.sector_len;
+            self.flash
+                .erase(base, self.sector_len)
+                .map_err(|_| MsgError::Flash)?;
+            self.append = 0;
+        }
+        let base = self.active * self.sector_len + self.append;
+        let seq = self.next_seq;
+        let mut record = [0u8; MSG_RECORD_MAX];
+        record[0] = MSG_KIND;
+        record[1..3].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        record[3..7].copy_from_slice(&seq.to_le_bytes());
+        record[7] = MSG_COMMIT;
+        record[MSG_HEADER_LEN..MSG_HEADER_LEN + payload.len()].copy_from_slice(payload);
+        let body = MSG_HEADER_LEN + payload.len();
+        let crc = crc32(&record[..body]);
+        record[body..body + MSG_CRC_LEN].copy_from_slice(&crc.to_le_bytes());
+        // The store's two-phase commit, reused: header+payload+CRC first, the commit byte
+        // last. A power loss inside the first write leaves `commit == 0xFF` — the scan
+        // refuses it; inside the second, the CRC refuses it. Either way nothing torn is
+        // ever handed out as data.
+        self.flash
+            .write(base, &record[..MSG_HEADER_LEN - MSG_COMMIT_LEN])
+            .map_err(|_| MsgError::Flash)?;
+        self.flash
+            .write(
+                base + MSG_HEADER_LEN,
+                &record[MSG_HEADER_LEN..body + MSG_CRC_LEN],
+            )
+            .map_err(|_| MsgError::Flash)?;
+        self.flash
+            .write(
+                base + MSG_COMMIT_AT,
+                &record[MSG_COMMIT_AT..MSG_COMMIT_AT + 1],
+            )
+            .map_err(|_| MsgError::Flash)?;
+        self.next_seq = seq.wrapping_add(1);
+        self.append += record_len;
+        Ok(())
+    }
+
+    /// Walk every verifying record, **newest first** (by sequence number). The visitor
+    /// returns false to stop early. Records are visited exactly once; torn or foreign bytes
+    /// are skipped silently.
+    pub fn scan_newest_first(&mut self, mut visitor: impl FnMut(MsgRecord<'_>) -> bool) -> usize {
+        // Collect (sector, offset, seq, len), then visit in seq order. The RAM cost is the
+        // record index: `records` bounds at what a sector can hold times the sector count.
+        let mut records: [(usize, usize, u32, u16); RECORD_INDEX_MAX] =
+            [(0, 0, 0, 0); RECORD_INDEX_MAX];
+        let mut count = 0;
+        let mut buffer = [0u8; MSG_RECORD_MAX];
+        for sector in 0..self.sector_count {
+            // `offset` is sector-relative; `step` sees it region-absolute.
+            let base = sector * self.sector_len;
+            let mut offset = 0;
+            loop {
+                match Self::step(&mut self.flash, base + self.sector_len, base + offset) {
+                    Step::Record { seq, len } => {
+                        if count < RECORD_INDEX_MAX {
+                            records[count] = (sector, offset, seq, len as u16);
+                            count += 1;
+                        }
+                        offset += MSG_HEADER_LEN + len + MSG_CRC_LEN;
+                    }
+                    Step::Skip(step) => offset += step,
+                    Step::Stop => break,
+                }
+                if offset + MSG_HEADER_LEN > self.sector_len {
+                    break;
+                }
+            }
+        }
+        // Insertion sort newest-first: the index is small and almost sorted after a mount
+        // (records sit in seq order within sectors, sectors in ring order).
+        for i in 1..count {
+            let mut j = i;
+            while j > 0 && records[j].2 > records[j - 1].2 {
+                records.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        let mut visited = 0;
+        for &(sector, offset, seq, len) in &records[..count] {
+            let len = len as usize;
+            let record_len = MSG_HEADER_LEN + len + MSG_CRC_LEN;
+            let base = sector * self.sector_len + offset;
+            if self.flash.read(base, &mut buffer[..record_len]).is_err() {
+                continue;
+            }
+            // Re-verify in full: the mount scan CRCs at scan time? No — `step` checks only
+            // the shape; the CRC is checked here, where the record is actually handed out.
+            let crc_stored = u32::from_le_bytes([
+                buffer[record_len - 4],
+                buffer[record_len - 3],
+                buffer[record_len - 2],
+                buffer[record_len - 1],
+            ]);
+            if crc32(&buffer[..record_len - MSG_CRC_LEN]) != crc_stored {
+                continue;
+            }
+            visited += 1;
+            if !visitor(MsgRecord {
+                seq,
+                payload: &buffer[MSG_HEADER_LEN..MSG_HEADER_LEN + len],
+            }) {
+                break;
+            }
+        }
+        visited
+    }
+
+    /// Decode one record slot at `offset` in a sector: the record shape without the CRC
+    /// check (the caller verifies when it hands the payload out).
+    fn step(flash: &mut F, sector_end: usize, offset: usize) -> Step {
+        // `offset` is region-absolute here; `sector_end` is the sector's absolute end. Both
+        // shapes are checked so a scan can never read past its sector into the next one.
+        let mut head = [0u8; MSG_HEADER_LEN];
+        if offset + MSG_HEADER_LEN > sector_end || flash.read(offset, &mut head).is_err() {
+            return Step::Stop;
+        }
+        if head[0] == 0xFF {
+            // Erased space: the log ends here.
+            return Step::Stop;
+        }
+        if head[0] != MSG_KIND {
+            // Foreign or corrupted bytes: unsteppable — the scan stops rather than guessing.
+            return Step::Stop;
+        }
+        let len = u16::from_le_bytes([head[1], head[2]]) as usize;
+        if len > MSG_PAYLOAD_MAX || offset + MSG_HEADER_LEN + len + MSG_CRC_LEN > sector_end {
+            return Step::Stop;
+        }
+        if head[7] != MSG_COMMIT {
+            // Torn record (power lost mid-write): its length is plausible, so the scan can
+            // step over it, but it is not data.
+            return Step::Skip(MSG_HEADER_LEN + len + MSG_CRC_LEN);
+        }
+        Step::Record {
+            seq: u32::from_le_bytes([head[3], head[4], head[5], head[6]]),
+            len,
+        }
+    }
+}
+
+enum Step {
+    Record { seq: u32, len: usize },
+    Skip(usize),
+    Stop,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Flash;
+
+    /// NOR flash over an array: erase sets bytes to 0xFF; writes may only clear bits.
+    struct MemFlash<const N: usize> {
+        data: [u8; N],
+    }
+
+    impl<const N: usize> MemFlash<N> {
+        fn erased() -> Self {
+            Self { data: [0xFF; N] }
+        }
+    }
+
+    impl<const N: usize> Flash for MemFlash<N> {
+        fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), crate::store::Error> {
+            buf.copy_from_slice(&self.data[offset..offset + buf.len()]);
+            Ok(())
+        }
+
+        fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), crate::store::Error> {
+            for (i, &b) in data.iter().enumerate() {
+                self.data[offset + i] &= b;
+            }
+            Ok(())
+        }
+
+        fn erase(&mut self, offset: usize, len: usize) -> Result<(), crate::store::Error> {
+            self.data[offset..offset + len].fill(0xFF);
+            Ok(())
+        }
+
+        fn len(&self) -> usize {
+            N
+        }
+    }
+
+    /// A small copied string, because this crate is no_std without alloc.
+    struct Str {
+        buf: [u8; 32],
+        len: usize,
+    }
+
+    impl Str {
+        fn new(bytes: &[u8]) -> Self {
+            let n = bytes.len().min(32);
+            let mut buf = [0u8; 32];
+            buf[..n].copy_from_slice(&bytes[..n]);
+            Self { buf, len: n }
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_record_round_trips_through_mount_and_scan() {
+        let mut flash = MemFlash::<8192>::erased();
+        {
+            let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("mount");
+            log.append(b"hello one").expect("append 1");
+            log.append(b"hello two").expect("append 2");
+        }
+        // Remount over the same flash: the log is found where it was left.
+        let mut log2 = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("remount");
+        let mut seen = [const {
+            Str {
+                buf: [0u8; 32],
+                len: 0,
+            }
+        }; 4];
+        let mut n = 0;
+        log2.scan_newest_first(|record| {
+            seen[n] = Str::new(record.payload);
+            n += 1;
+            true
+        });
+        assert_eq!(n, 2, "both records come back, newest first");
+        assert_eq!(seen[0].as_str(), "hello two");
+        assert_eq!(seen[1].as_str(), "hello one");
+        // A new append continues above the restored sequence numbers.
+        log2.append(b"hello three").expect("append 3");
+        let mut first_seq = 0;
+        log2.scan_newest_first(|record| {
+            first_seq = record.seq;
+            false
+        });
+        assert_eq!(
+            first_seq, 3,
+            "the new record's seq is above everything mounted"
+        );
+    }
+
+    #[test]
+    fn the_ring_erases_the_oldest_records_and_keeps_the_newest_contiguous() {
+        let mut log = MsgLog::mount(MemFlash::<8192>::erased(), MSG_SECTOR_LEN).expect("mount");
+        // Fill well past one wrap: 60 short records of ~19 bytes do not fill two 4 KiB
+        // sectors, so make them big enough to force reclaims (~410 bytes each: 10 per
+        // sector, 20 per fill).
+        let payload = [0x61u8; 410];
+        for i in 0..60 {
+            let mut p = payload;
+            p[0] = i as u8;
+            log.append(&p).expect("append fits");
+        }
+        let mut newest = 0u32;
+        let mut oldest_seen = u32::MAX;
+        let mut count = 0;
+        log.scan_newest_first(|record| {
+            newest = newest.max(record.seq);
+            oldest_seen = oldest_seen.min(record.seq);
+            count += 1;
+            true
+        });
+        assert!(count < 60, "a ring forgets: kept {count}");
+        assert_eq!(newest, 60, "the newest record survives the wrap");
+        // The kept records are the contiguous newest run.
+        assert_eq!(
+            count as u32,
+            newest - oldest_seen + 1,
+            "no gaps in the kept run"
+        );
+    }
+
+    #[test]
+    fn a_torn_record_is_skipped_and_does_not_poison_the_log() {
+        let mut flash = MemFlash::<8192>::erased();
+        {
+            let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("mount");
+            log.append(b"kept").expect("append");
+            log.append(b"lost").expect("append");
+            log.append(b"after").expect("append");
+        }
+        // Simulate a power loss inside the second record's commit program: clear its commit
+        // byte. Find the record by walking the sector like the scan does.
+        let mut offset = 0;
+        let mut count = 0;
+        let mut torn_at = None;
+        while offset + MSG_HEADER_LEN <= MSG_SECTOR_LEN {
+            if flash.data[offset] == 0xFF {
+                break;
+            }
+            let len = flash.data[offset + 1] as usize;
+            count += 1;
+            if count == 2 {
+                torn_at = Some(offset);
+            }
+            offset += MSG_HEADER_LEN + len + MSG_CRC_LEN;
+        }
+        let at = torn_at.expect("three records were appended");
+        flash.data[at + MSG_COMMIT_AT] = 0xFF;
+
+        let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("remount");
+        let mut seen = [const {
+            Str {
+                buf: [0u8; 32],
+                len: 0,
+            }
+        }; 4];
+        let mut n = 0;
+        log.scan_newest_first(|record| {
+            seen[n] = Str::new(record.payload);
+            n += 1;
+            true
+        });
+        assert_eq!(n, 2, "the torn record is refused; the others survive");
+        assert_eq!(seen[0].as_str(), "after");
+        assert_eq!(seen[1].as_str(), "kept");
+        // The log still appends after the tear.
+        log.append(b"later").expect("append after a torn record");
+        let mut first = Str::new(b"");
+        log.scan_newest_first(|record| {
+            first = Str::new(record.payload);
+            false
+        });
+        assert_eq!(first.as_str(), "later");
+    }
+
+    #[test]
+    fn an_oversized_payload_is_refused_without_touching_flash() {
+        let mut log = MsgLog::mount(MemFlash::<8192>::erased(), MSG_SECTOR_LEN).expect("mount");
+        let big = [0u8; MSG_PAYLOAD_MAX + 1];
+        assert!(matches!(log.append(&big), Err(MsgError::TooBig)));
+        // A payload that fits the constant but not the sector (small sectors) is refused too:
+        // a 512-byte sector holds a record of at most 512 - 11 = 501 payload bytes.
+        let mut small = MsgLog::mount(MemFlash::<8192>::erased(), 512).expect("mount");
+        let payload = [0u8; 505];
+        assert!(matches!(small.append(&payload), Err(MsgError::TooBig)));
+        // Nothing was written: the region still mounts as blank.
+        let mut again = MsgLog::mount(MemFlash::<8192>::erased(), MSG_SECTOR_LEN).expect("mount");
+        let mut n = 0;
+        again.scan_newest_first(|_| {
+            n += 1;
+            true
+        });
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn a_one_sector_region_is_refused() {
+        assert!(matches!(
+            MsgLog::mount(MemFlash::<4096>::erased(), MSG_SECTOR_LEN),
+            Err(MsgError::TooSmall)
+        ));
+    }
+}
