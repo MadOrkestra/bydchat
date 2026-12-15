@@ -161,6 +161,11 @@ from a stale target directory. Do not repeat either.
 - **A change gets its own branch off `main`**, named for the change (`fix/…`, `feat/…`,
   `docs/…`). Before committing, check `git branch --show-current`: if the checkout is on a
   branch that belongs to other work, `git switch` to the right branch (or cut one) first.
+- **Never merge a PR before its CI has finished — green.** A merge that outruns CI spends
+  the run's whole point: the local §8.3 gate is the working check, CI is the backstop, and
+  a red or unfinished backstop must be seen before the change lands on `main`. Only
+  exception: documentation-only changes. (`gh pr checks <nr>` is the way to wait; if the
+  token cannot read the check rollup, poll `gh run list --branch <branch>` instead.)
 - **One change set per pull request.** Never push a commit into an open PR that the PR was not
   opened for; that hides the commit from the PR the reviewer expects and mixes change sets.
   If the checkout sits on an open PR's branch and new unrelated work starts, cut a fresh
