@@ -1020,6 +1020,32 @@ impl Screen {
         Self::draw_mark_at(d, mark, unread);
     }
 
+    /// Refresh the header for a different conversation without touching its frame
+    /// (#121): the blue inside is filled — which also erases the previous conversation's
+    /// name, whatever its length — and name, count and mark redraw; the 1 px green
+    /// border stays untouched. Repainting the whole band (a green full-rect fill under
+    /// the blue inset, then the text) is what made every selection flash the whole
+    /// header; this is the same discipline as [`Self::draw_header_status`], which already
+    /// does it for the status tick.
+    pub fn draw_header_inner<D: DrawTarget<Color = Rgb565>>(
+        d: &mut D,
+        layout: &Layout,
+        room: &str,
+        count: Option<(usize, usize)>,
+        unread: bool,
+    ) {
+        Self::fill(d, layout.header.inset(1), HEADER);
+        let baseline = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
+        let count_str = count_text(count);
+        let (mark, count_x) = header_right_block(layout, &count_str);
+        let avail = header_name_avail(mark.x);
+        Self::draw_elided(d, &title(), DROPDOWN_PAD + 6, baseline, room, avail, FG);
+        if !count_str.is_empty() {
+            text_at(d, count_x, baseline, &count_str, FG);
+        }
+        Self::draw_mark_at(d, mark, unread);
+    }
+
     /// Refresh only what changes between status ticks: the `(active/total)` count and the
     /// unread mark. The frame and the room name are left untouched — repainting the whole
     /// band (a green full-rect fill, then the blue inset over it, then the text) is what
