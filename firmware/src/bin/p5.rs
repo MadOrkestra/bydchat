@@ -2708,10 +2708,40 @@ fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
         // (directed frames are relayable — that is the mesh working). A frame whose peer
         // has NO session anywhere can never be opened — its seal died with the session —
         // so it is dropped loudly, which also unblocks the queue.
+        //
+        // #113: the session-exists clause is the RELAY path, not a licence to race the
+        // peer's own link. Both link loops tick against the one outbound entry, and the
+        // clause as written let whichever tick ran first consume a DM that the peer's own
+        // (up!) link was about to send — with the mesh-only c2 the "relay" is a dead end,
+        // so the DM burned (bench 2026-12-15: queued on peripheral0, left on peripheral1).
+        // The clause now fires only when no other up link is the peer's own: its session
+        // slot names it, or it holds the frame's pending bit — those links' ticks take it.
+        let own_link_up = (0..ROLE_SLOTS).any(|index| {
+            index != link.index()
+                && (outbound.pending[index]
+                    || SESSION_PEERS.with(|slots| slots[index]) == Some(peer))
+                && stats(|s| s.up(LinkId::from_index(index)))
+        });
         let deliverable = peer == BROADCAST_PEER
             || outbound.pending[link.index()]
-            || node(|n| n.session(&peer).is_some()).unwrap_or(false);
+            || (node(|n| n.session(&peer).is_some()).unwrap_or(false) && !own_link_up);
         if !deliverable {
+            // #113: "I cannot deliver it" is not "nobody can". The drop is for a seal that is
+            // undecryptable EVERYWHERE — no pending bit, no slot naming the peer, no session.
+            // The bench round-trip that proved it: the phone's session lived on central0 while
+            // the slot named c2 (one link, two sessions, #81), the DM was queued on
+            // peripheral1 (the phone's last-heard link), and central0's tick — non-deliverable
+            // for itself after the own-link check above — dropped the entry peripheral1 was
+            // still owed.
+            let owed_elsewhere = (0..ROLE_SLOTS).any(|index| {
+                index != link.index()
+                    && stats(|s| s.up(LinkId::from_index(index)))
+                    && (outbound.pending[index]
+                        || SESSION_PEERS.with(|slots| slots[index]) == Some(peer))
+            });
+            if owed_elsewhere {
+                return None;
+            }
             let dead = slot.take();
             p5!(
                 "console: dropped a queued DM for {:02x?} — no session with that peer exists any more, the seal is undecryptable",
@@ -3404,10 +3434,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
         Event::Peer { peer, new, relay } => {
             let sessions = node(|n| n.session_count()).unwrap_or(0);
             p5!(
-                "peer: {:02x?} new={} (announce checked and tabled; sessions={})",
+                "peer: {:02x?} new={} (announce checked and tabled; sessions={}) link={}",
                 peer,
                 yes_no(new),
-                sessions
+                sessions,
+                link.label()
             );
             // Our own announce, relayed back by a peer: tabling it would start a handshake with
             // ourselves, which is what c2 did on the bench (2026-12-14 — `noise: starting XX with
@@ -5016,21 +5047,219 @@ fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
     ui_push_full(target, ours, body.as_bytes(), wall_ms(), id);
 }
 
+// ---------------------------------------------------------------------------
+// The unsent outbox (#80 step 1). Upstream queues a DM whose peer has no session
+// pre-handshake and retries on reconnect (`MessageOutboxStore`, persisted); we lost the
+// message the moment no link carried the peer. The outbox parks the PLAINTEXT — the seal
+// needs a session, which may not exist yet, so every retry re-seals fresh (upstream's
+// re-seal does the same; #99/#100's refused frames are exactly why a stale seal must not be
+// kept) — and sends it on two triggers: the link loops' session-just-up fast path, and a
+// sweep beside the status line. RAM only, ~1.1 KB of .bss: a reboot drops it, which is #80
+// step 2's (persistence) scope.
+// ---------------------------------------------------------------------------
+
+/// How long a parked DM keeps trying before it is dropped. Upstream retries until its outbox
+/// expiry; an hour bounds how long a checkmark says "sent" without any user-visible
+/// expired state. Monotonic (`boot_ms`), like every other lifetime here.
+const OUTBOX_TTL_MS: u64 = 60 * 60 * 1000;
+
+const OUTBOX_SLOTS: usize = 4;
+
+struct OutboxEntry {
+    queued_ms: u64,
+    peer: [u8; 8],
+    len: usize,
+    text: [u8; private_message::MAX_CONTENT],
+}
+
+// Heap, not .bss, on purpose: the outbox's ~1.1 KB as a static is .bss "straight off the
+// stack" (the memory note at the top of this file), and the first build with it tripped the
+// boot chain's stack guard again. Allocated on the first park instead — boot never touches
+// it, and the heap only pays while someone has actually parked a DM (the same lazy pattern
+// as OUTBOUND).
+static OUTBOX_PARK: NonReentrantMutex<
+    Option<alloc::boxed::Box<[Option<OutboxEntry>; OUTBOX_SLOTS]>>,
+> = NonReentrantMutex::new(None);
+
+/// Run `f` on the outbox slots, allocating them on the first use.
+fn outbox_with<R>(f: impl FnOnce(&mut [Option<OutboxEntry>; OUTBOX_SLOTS]) -> R) -> R {
+    OUTBOX_PARK.with(|slot| {
+        let slots =
+            slot.get_or_insert_with(|| alloc::boxed::Box::new([const { None }; OUTBOX_SLOTS]));
+        f(slots)
+    })
+}
+
+fn outbox_len() -> usize {
+    outbox_with(|slots| slots.iter().filter(|e| e.is_some()).count())
+}
+
+/// Park a composed DM whose peer has no link or no session right now. The peer's own entry
+/// is replaced (the newest text wins); a full outbox drops its OLDEST entry — a full outbox
+/// says the peer is unreachable, not that the user stopped typing.
+fn outbox_park(peer: [u8; 8], text: &[u8]) {
+    let len = text.len();
+    outbox_with(|slots| {
+        let at = match slots
+            .iter()
+            .position(|e| matches!(e, Some(entry) if entry.peer == peer))
+        {
+            Some(at) => at,
+            None => match slots.iter().position(|e| e.is_none()) {
+                Some(at) => at,
+                None => slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.is_some())
+                    .min_by_key(|(_, e)| e.as_ref().unwrap().queued_ms)
+                    .map(|(at, _)| at)
+                    .unwrap_or(0),
+            },
+        };
+        let mut stored = [0u8; private_message::MAX_CONTENT];
+        stored[..len].copy_from_slice(text);
+        slots[at] = Some(OutboxEntry {
+            queued_ms: boot_ms(),
+            peer,
+            len,
+            text: stored,
+        });
+    });
+    p5!(
+        "outbox: parked a {} byte DM to {:02x?} ({} pending) — it leaves when a link and session carry the peer (#80)",
+        len,
+        peer,
+        outbox_len()
+    );
+}
+
+/// Try to send one parked DM on `link`, which `link_carrying` has just proven carries the
+/// peer. True when it left: sealed (which also `note_sent`s it for receipt tracking) and
+/// queued; a busy outbound slot or a dead session keeps the entry for the next retry.
+fn outbox_try_one(peer: [u8; 8], text: &[u8], link: LinkId) -> bool {
+    let mut frame = [0u8; OUT_BUF];
+    match seal_text(&peer, text, &mut frame) {
+        Ok((len, _)) => {
+            if queue_outbound(link, peer, &frame[..len]) {
+                p5!(
+                    "outbox: sent a parked {} byte DM to {:02x?} on the {} link (#80)",
+                    len,
+                    peer,
+                    link.label()
+                );
+                true
+            } else {
+                p5!("outbox: the outbound slot is busy — the parked DM waits");
+                false
+            }
+        }
+        Err(e) => {
+            p5!(
+                "outbox: could not seal the parked DM to {:02x?}: {:?} — kept for retry",
+                peer,
+                e
+            );
+            false
+        }
+    }
+}
+
+/// Flush every parked DM for `peer` on the link that carries it (the session-just-up fast
+/// path; the sweep is the backstop).
+fn outbox_flush_peer(peer: [u8; 8]) {
+    loop {
+        let next = outbox_with(|slots| {
+            slots.iter().find_map(|e| {
+                e.as_ref().filter(|entry| entry.peer == peer).map(|entry| {
+                    let mut text = [0u8; private_message::MAX_CONTENT];
+                    text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
+                    (text, entry.len)
+                })
+            })
+        });
+        let Some((text, len)) = next else {
+            return;
+        };
+        let Some(link) = link_carrying(peer) else {
+            return; // the link died between the trigger and here; the sweep retries
+        };
+        if !outbox_try_one(peer, &text[..len], link) {
+            return; // busy outbound slot or dead session: the sweep retries
+        }
+        outbox_with(|slots| {
+            if let Some(at) = slots.iter().position(|e| {
+                matches!(e, Some(entry) if entry.peer == peer && entry.text[..entry.len] == text[..len])
+            }) {
+                slots[at] = None;
+            }
+        });
+    }
+}
+
+/// Drop expired entries, then try every survivor whose peer a link now carries. Called from
+/// the status tick (10 s) — the backstop behind the session-up flush.
+fn outbox_sweep() {
+    let now = boot_ms();
+    outbox_with(|slots| {
+        for slot in slots.iter_mut() {
+            if let Some(entry) = slot
+                && now.saturating_sub(entry.queued_ms) > OUTBOX_TTL_MS
+            {
+                p5!(
+                    "outbox: a DM to {:02x?} expired after an hour of retries — dropped (#80)",
+                    entry.peer
+                );
+                *slot = None;
+            }
+        }
+    });
+    // Copy the survivors out first: sending takes the node and OUTBOUND locks, which must not
+    // nest inside OUTBOX_PARK.
+    let mut pending = [None; OUTBOX_SLOTS];
+    outbox_with(|slots| {
+        for (at, entry) in slots.iter().enumerate() {
+            if let Some(entry) = entry {
+                let mut text = [0u8; private_message::MAX_CONTENT];
+                text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
+                pending[at] = Some((entry.peer, text, entry.len));
+            }
+        }
+    });
+    for (peer, text, len) in pending.into_iter().flatten() {
+        let Some(link) = link_carrying(peer) else {
+            continue;
+        };
+        if outbox_try_one(peer, &text[..len], link) {
+            outbox_with(|slots| {
+                if let Some(at) = slots.iter().position(|e| {
+                    matches!(e, Some(entry) if entry.peer == peer && entry.text[..entry.len] == text[..len])
+                }) {
+                    slots[at] = None;
+                }
+            });
+        }
+    }
+}
+
 fn console_dm_to(peer: [u8; 8], body: &str) {
-    let link = link_carrying(peer);
-    let Some(link) = link else {
-        p5!(
-            "console: no link carries {:02x?} — the DM is not sent (a session without a link cannot be delivered; #110)",
-            peer
-        );
-        return;
-    };
+    // Bound to what one content TLV carries, on a character boundary so the text stays UTF-8.
+    // Done before the link check: a parked DM needs the bounded text too (#80).
     let mut end = core::cmp::min(body.len(), private_message::MAX_CONTENT);
     while end > 0 && !body.is_char_boundary(end) {
         end -= 1;
     }
+    let text = &body.as_bytes()[..end];
+    let Some(link) = link_carrying(peer) else {
+        // #80 step 1: park instead of losing. The echo still happens (upstream shows such a
+        // message as NotSentYet); the sweep or the session-up flush re-seals and sends it.
+        // The echoed line carries no message id, so its checkmark stays dark grey — the
+        // receipt only attaches to a sealed id, and the re-seal mints a fresh one.
+        outbox_park(peer, text);
+        console_echo_id(Target::Dm(peer), &body[..end], None);
+        return;
+    };
     let mut frame = [0u8; OUT_BUF];
-    match seal_text(&peer, &body.as_bytes()[..end], &mut frame) {
+    match seal_text(&peer, text, &mut frame) {
         Ok((len, msg_id)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
@@ -5041,14 +5270,25 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
                 );
                 console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
-                p5!("console: a frame is already queued — wait for it to leave");
+                // The outbound slot is busy — parking beats refusing: the sweep sends this
+                // once the slot frees (#80). The already-sealed id is burned (its re-seal
+                // mints a fresh one), so the echoed line has no receipt tracking.
+                outbox_park(peer, text);
+                p5!("console: the outbound slot is busy — the DM is parked in the outbox (#80)");
+                console_echo_id(Target::Dm(peer), &body[..end], None);
             }
         }
-        Err(e) => p5!(
-            "console: could not seal the DM to {:02x?}: {:?} (no session with that peer yet)",
-            peer,
-            e
-        ),
+        Err(e) => {
+            // A link without a session: park (#80) — the session-up flush or the sweep
+            // re-seals and sends once the session exists.
+            outbox_park(peer, text);
+            p5!(
+                "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox (#80)",
+                peer,
+                e
+            );
+            console_echo_id(Target::Dm(peer), &body[..end], None);
+        }
     }
 }
 
@@ -6712,6 +6952,11 @@ async fn serve_peripheral_link(
                                 link,
                                 reply = send_peripheral(&conn, server, mtu, reply)
                             );
+                            // #80: a session just came up on this link — its peer may have
+                            // DMs parked in the outbox.
+                            if let Some(peer_id) = SESSION_PEERS.with(|slots| slots[link.index()]) {
+                                outbox_flush_peer(peer_id);
+                            }
                         }
                     }
                 } else if handle == cccd_handle {
@@ -7314,6 +7559,11 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                                 link,
                                 reply = send_central(&client, handle, mtu, reply)
                             );
+                            // #80: a session just came up on this link — its peer may have
+                            // DMs parked in the outbox.
+                            if let Some(peer_id) = SESSION_PEERS.with(|slots| slots[link.index()]) {
+                                outbox_flush_peer(peer_id);
+                            }
                         }
                     }
                 }
@@ -7543,6 +7793,11 @@ async fn status_loop() {
         if GROUP_STORE_DIRTY.swap(false, Ordering::SeqCst) {
             group_store_save();
         }
+        // #80 step 1: the outbox sweep — expired entries drop, survivors whose peer a link
+        // now carries get their re-sealed send. The session-up flush in the role loops is the
+        // fast path; this is the backstop (and the only path for a link that never
+        // re-handshook but still carries the peer's session slot).
+        outbox_sweep();
         // Same debounce for the favourites (console `fav`/`unfav`).
         if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
             favourite_save();
