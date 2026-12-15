@@ -5019,7 +5019,10 @@ fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
 fn console_dm_to(peer: [u8; 8], body: &str) {
     let link = link_carrying(peer);
     let Some(link) = link else {
-        p5!("console: no link is up — dmto has nowhere to leave from");
+        p5!(
+            "console: no link carries {:02x?} — the DM is not sent (a session without a link cannot be delivered; #110)",
+            peer
+        );
         return;
     };
     let mut end = core::cmp::min(body.len(), private_message::MAX_CONTENT);
