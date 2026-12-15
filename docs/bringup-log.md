@@ -1662,6 +1662,150 @@ NVS identities preserved (c1 `ed13dfd8ce30ca6c`, c2 `cb521c9d98e1dd6c`):
 
 The NVS erase earlier that evening was a red herring for the handshake failure.
 
+## 6zs. The phone-teardown session: a send livelock, a wedged scanner, an OOM panic — and mesh relay proven end to end (2026-12-15, #16)
+
+One bench session with the phone in the room surfaced four stacked defects behind the
+"phone terminates the board's link every ~25–30 s" behaviour (#16), fixed four of them,
+and proved mesh relay (two-hop, both directions) with a software-forced topology. All
+measurements are from the session logs: `logs/p5-test-c*.log` (initial), `logs/p5-fix*`,
+`logs/p5-relaytest*.log` (the relay run).
+
+### 6zs-a. The send livelock: the stash replay killed every fresh session
+
+**Symptom.** Every DM the phone sent to c2 was refused (`failed: not delivered` on the
+phone, nothing on c2), while phone↔c1 worked. c2's `sessions` counter oscillated 2→1→2.
+
+**Mechanism, measured.** The phone keeps a Noise session per peer **across our reboots**
+(same dev-seed identity keys, so its peer id never changes) and sprays its backlog the
+moment a link comes up — *before* any handshake. Those frames are encrypted under the
+session from a previous run, which a freshly booted board cannot open:
+
+```
+0x11 refused (NoSession) from e0ab — sessions=0 stash=1     ← backlog arrives, stashed
+starting XX with e0ab                                        ← board re-handshakes
+SESSION UP: e0ab … handshake completed on BOTH sides         ← fresh session, sessions=2
+stash: retrying a 90 byte frame now that a session is up
+0x11 refused (DecryptFailed) from e0ab — sessions=2 stash=1  ← replay fails: the frame
+                                                               predates the session
+0x11 refused (NoSession) from e0ab — sessions=1 stash=0      ← the handler DROPPED the
+                                                               session it just built
+```
+
+The `DecryptFailed` recovery (`drop_session` + re-dial, §6y) could not tell "our session
+is stale" from "this *frame* is older than the session". A stashed frame is by
+construction older than the session it is replayed against, so its failure says nothing
+about the session — but the handler dropped it, re-armed the handshake, whose drain
+re-refused the next parked frame: a livelock that also burned the phone's handshake
+budget (10/min per peer).
+
+**Fix.** During a stash drain (`DRAINING`), a refused frame is dropped and the session is
+kept. A genuinely stale session still trips the recovery on a *live* frame. The
+instrumentation that exposed it — `Node::session_peer_ids()` plus a refusal log line
+carrying sender, session table and stash depth — is part of the fix commit.
+
+### 6zs-b. The queued-DM drops and jams
+
+Two independent defects in the one-frame outbound queue (`OUTBOUND`):
+
+1. **Dropped on link return.** A DM typed on c1 was sealed under the peer's session and
+   queued for the central link; the phone tore the link down and it came back;
+   `take_outbound` — finding the link's session slot still `None` (the handshake had not
+   re-run yet) — dropped the frame it had just been waiting for:
+   `queued a 76 byte DM → link up → dropped a queued frame … carries None`. The reply
+   never left.
+2. **Jammed by the relay case.** One link can carry *two* sessions — a handshake relayed
+   through the peer establishes the remote peer's session over that link — but
+   `SESSION_PEERS` holds **one peer per link**, named by whichever handshake completed
+   last. The frame for the phone then waited forever on a strict slot match, jamming the
+   single-frame queue: the next reply was refused with `a frame is already queued`
+   *before it was sealed* — no bubble on the board's own screen, nothing on the phone.
+
+**Fix.** The node's session table is the authority, not the per-link slot map: a queued
+frame leaves on any up link when the node holds a session with its peer. If the link is
+not the peer's own, the receiving peer **relays** the frame (directed frames are
+relayable — that is the mesh working). A frame whose peer has no session anywhere is
+undecryptable (its seal died with the session) and is dropped loudly, which unblocks the
+queue. Known limit, documented in `take_outbound`: a re-handshake while a frame waits
+leaves the seal stale; re-sealing at send time is the thorough fix.
+
+### 6zs-c. The wedged scanner and the OOM panic (esp-radio 1.0.0-rc.0 — OPEN)
+
+**Symptom.** After the phone terminated a board-dialed link (`Remote User Terminated
+Connection`, the ~25–30 s teardown), the board went mute: no rescan, `adv_seen` frozen,
+the phone (still advertising) never re-linked, the peer table expired to 0/0, and on one
+cycle the board **panicked and halted**:
+
+```
+panicked at esp-radio-1.0.0-rc.0/src/ble/mod.rs:328:
+BLE: out of memory, cannot allocate a received HCI packet of 31 bytes
+     (2456 bytes of internal heap free)
+```
+
+**Measured.** The alloc heap climbs ~37 B/s across teardown cycles; the second
+`scanner.scan()` call never returns after a remote teardown (`logs/p5-relaytest-c2`:
+five consecutive `scan: no scan session after 30s` timeouts). This is an esp-radio
+resource leak — public issue reports describe the same family (unbounded HCI receive
+queues; panic-on-allocation-failure added in rc.0), **UNVERIFIED** against a specific
+upstream issue number.
+
+**Mitigation (this repo).** The scan start is raced with a 30 s timer; on timeout the
+scanner future is dropped and the next iteration builds a fresh one, with a log line
+naming the wedge. This *detects* the wedge every time but cannot always *clear* it — the
+recovery succeeded in one run and stayed wedged in the next, so the leak keeps running
+until the internal heap is gone and the panic fires. A permanent fix needs either an
+esp-radio upgrade past rc.0 or a stack reinit on the OOM signature. Until then, a board
+that goes silent (0/0, no log progress) is recovered by reflashing or power-cycling.
+
+### 6zs-d. Bench recipe: forcing a mesh-only board (relay testing without moving hardware)
+
+`BITCHAT_DIAL_ONLY=<efuse-mac>` makes a board treat one peer as its whole world:
+
+- the dial side ignores every advertisement but that address;
+- the **serve side hangs up** on every other peer's connection attempt
+  (`adv: refusing … this build dials only …` — the phone cannot take a peripheral slot).
+
+To make **c2 mesh-only** (all phone↔c2 traffic must relay through c1), build and flash it
+with **c1's EFUSE MAC** (USB0 board, `espflash board-info`):
+
+```sh
+BITCHAT_DIAL_ONLY=ec:64:c9:90:f9:28 cargo +esp build --release --bin p5
+espflash flash --monitor --port /dev/ttyUSB1 target/xtensa-esp32-none-elf/release/p5
+```
+
+Two gotchas, both fixed in the same session (see the `ble: DIAL_ONLY` commit):
+
+- **The advertised address is not the EFUSE MAC.** The controller forces the two top bits
+  of the last byte (static random): c1 answers as `ec:64:c9:90:f9:e8`, not `…:28`. The
+  old bench MACs (`…:fc`, `…:ec`) already had those bits set, which is why the raw form
+  used to work. `parse_mac` now derives the bit.
+- **The discovery table bypassed the policy.** `pick_dialable()` read addresses recorded
+  *before* the `DIAL_ONLY` check and dialled the phone straight out of the table. The
+  filter now applies at table read as well.
+
+With c2 mesh-only, the app shows it as **"reachable on mesh"** permanently, and a
+phone↔c2 DM relays `phone → c1 → c2` (the relay cannot read it — the frame is sealed for
+c2's session with the phone; c1 only forwards ciphertext).
+
+### 6zs-e. What the session proved on air
+
+With the fixes flashed (c1 normal build, c2 mesh-only build):
+
+- **Relayed handshake:** c2's Noise session with the phone **established over the relay**
+  (`handshake link=peripheral0 … peer=e0ab … established=yes` — the XX frames themselves
+  travelled phone → c1 → c2). PR #43's "directed frames are relayable" was host-tested
+  only; it is now hardware-proven.
+- **Relayed DM, inbound:** `phone → c1 → relay → c2`, decrypted and displayed on c2
+  (`pm: from=e0ab… text="test from phone via mesh"`).
+- **Relayed DM and receipt, outbound:** the delivered receipt travelled
+  `c2 → c1 → relay → phone` and the app showed the message delivered.
+- **Announce relay:** c2 stayed "reachable on mesh" in the app continuously.
+- **Teardown recovery:** after each phone-initiated teardown the boards re-dialled and
+  re-established on their own (the scanner guard active).
+- Relay **counters observed moving on real traffic** throughout (`relay(parked=N
+  forwarded=M dropped=K)`), c1 forwarding between its phone and board links.
+
+Still unverified: three-hop relay (two relays) — no third board exists on the bench.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
