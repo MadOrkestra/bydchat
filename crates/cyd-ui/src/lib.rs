@@ -1217,10 +1217,14 @@ impl Screen {
             2 => FG,
             _ => RECEIPT_SENT,
         };
+        // The glyph straddles the stamp's baseline like a piece of text: its ink spans
+        // `baseline−4..baseline+1`, inside the text's glyph box (`baseline−7..baseline+2`)
+        // — the first version hung in the descender zone and read as misaligned (bench,
+        // #102).
         let check = [
-            Point::new(x, baseline + 3),
-            Point::new(x + 2, baseline + 5),
-            Point::new(x + 5, baseline),
+            Point::new(x, baseline - 1),
+            Point::new(x + 2, baseline + 1),
+            Point::new(x + 5, baseline - 4),
         ];
         Polyline::new(&check)
             .into_styled(PrimitiveStyle::with_stroke(colour, 1))

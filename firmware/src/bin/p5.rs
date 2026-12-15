@@ -2110,11 +2110,18 @@ fn note_receipt(peer: [u8; 8], kind: u8, id: &[u8]) {
                 if let Some((_, _, st)) = s.as_mut() {
                     *st = (*st).max(status);
                 }
+                // A full wake, not a header-only one (#102): the mark's colour lives in
+                // the log's bubbles — dark grey → white → green (#96) — and a plain
+                // wake only repainted the header, so the checkmark sat dark grey on
+                // screen however far the ring had advanced. No message was appended,
+                // so the UI_FULL branch's append fast-path falls through to a log
+                // repaint, which is exactly what the new colour needs.
+                ui_wake_full();
                 return;
             }
         }
     });
-    ui_wake();
+    ui_wake_full();
 }
 
 /// The current receipt status of our own DM `id` to `peer` (0 = unknown).
@@ -2162,7 +2169,11 @@ fn send_receipt(peer: &[u8; 8], kind: u8, id: &[u8]) {
     let mut out = [0u8; OUT_BUF];
     match node(|n| n.send_private(peer, kind, id, out_ttl(), wall_ms(), &mut out)) {
         Some(Ok(len)) => {
-            let link = LAST_SESSION.with(|s| *s).map(|(_, l)| l);
+            // The link that carries THIS peer (#102): LAST_SESSION is whichever session
+            // event fired last — a handshake with the *other* peer — and a receipt queued
+            // there dies on a relay that has no route onward. The phone never saw the
+            // read receipt it was owed when c2's handshake had been the last event.
+            let link = link_carrying(*peer);
             if let Some(link) = link {
                 let mut frame = [0u8; OUT_BUF];
                 frame[..len].copy_from_slice(&out[..len]);
@@ -4914,23 +4925,14 @@ fn console_pub(rest: &str) {
 /// Seal a DM to an explicit peer id and queue it on any live link — the frame's recipient field
 /// is what routes it, so with two links up the mesh relays it to the peer that is not on the
 /// link it leaves on.
-/// Local echo for a console send: the on-screen log then reads as both halves of the
-/// conversation. What is *typed* is drawn on our own screen only — what leaves the board is
-/// unchanged (a digest for anything public), same rule as `ui_send`'s echo.
-fn console_echo(target: Target, body: &str) {
-    console_echo_id(target, body, None);
-}
-
-fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
-    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
-    ui_push_full(target, ours, body.as_bytes(), wall_ms(), id);
-}
-
-fn console_dm_to(peer: [u8; 8], body: &str) {
-    // Prefer the link that actually carries that peer: a DM sealed for the phone must leave
-    // on the phone's link, not on the board-to-board link (where it would only be relayed —
-    // and a relay cannot decrypt or re-seal, so it dies if the relay has no route onward).
-    let link = stats(|s| {
+/// The link that actually carries `peer`: a frame sealed for a peer must leave on its own
+/// link, not on whichever link's session event fired last — a relay cannot decrypt or
+/// re-seal, so a frame queued on a neighbour's link dies there when the neighbour has no
+/// route onward (#102: the phone's read receipt left on the c2 link and was never seen).
+/// Prefers the live link whose session peer is `peer`; falls back to any live link (the
+/// mesh relays); `None` when nothing is up.
+fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
+    stats(|s| {
         let mut index = 0;
         while index < ROLE_SLOTS {
             let link = LinkId::from_index(index);
@@ -4948,7 +4950,23 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
             index += 1;
         }
         None
-    });
+    })
+}
+
+/// Local echo for a console send: the on-screen log then reads as both halves of the
+/// conversation. What is *typed* is drawn on our own screen only — what leaves the board is
+/// unchanged (a digest for anything public), same rule as `ui_send`'s echo.
+fn console_echo(target: Target, body: &str) {
+    console_echo_id(target, body, None);
+}
+
+fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
+    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+    ui_push_full(target, ours, body.as_bytes(), wall_ms(), id);
+}
+
+fn console_dm_to(peer: [u8; 8], body: &str) {
+    let link = link_carrying(peer);
     let Some(link) = link else {
         p5!("console: no link is up — dmto has nowhere to leave from");
         return;
