@@ -6054,7 +6054,10 @@ fn ui_draw_log_scrolled(
         }
         n
     });
-    while rank < ram_matching + hist_n && y < band_bottom {
+    // The flash part only runs when the RAM ranks are exhausted: the RAM part above can
+    // stop early (the band filled), leaving `rank < ram_matching`, and `rank -
+    // ram_matching` would underflow usize into an out-of-bounds index — the panic in #119.
+    while rank >= ram_matching && rank < ram_matching + hist_n && y < band_bottom {
         let (_seq, at) = entries[rank - ram_matching];
         let Some(read) = MSG_LOG.with(|slot| {
             slot.as_mut()
