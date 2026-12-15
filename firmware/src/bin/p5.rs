@@ -1677,6 +1677,156 @@ fn is_favourite(id: [u8; 8]) -> bool {
     FAVOURITES.with(|f| f.0[..f.1].contains(&id))
 }
 
+/// One remembered peer: the id and the nickname it announced (#120). The live peer table
+/// is presence-scoped — a peer is forgotten 30 s after its last word — but the
+/// conversation list still needs a name for it: an offline favourite's row and a "recent"
+/// row both label from this cache, falling back to the peer id when even it is empty.
+struct KnownPeer {
+    id: [u8; 8],
+    nick: [u8; cyd_board::store::MAX_NICKNAME],
+    nick_len: usize,
+}
+
+/// The name cache, mirrored one slot per key into the NVS log (`Key::PeerName0..`), so it
+/// survives a reboot — the exact case #120 grew out of (a board rebooted mid-session and
+/// its row vanished from the peer's dropdown within 30 s, chat unreachable).
+static KNOWN_PEERS: NonReentrantMutex<[Option<KnownPeer>; cyd_board::store::PEER_NAME_SLOTS]> =
+    NonReentrantMutex::new([const { None }; cyd_board::store::PEER_NAME_SLOTS]);
+/// Set when the name cache changed since the last flash write; the status loop flushes it.
+static PEER_NAMES_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Round-robin eviction cursor: the cache names the conversation list, it is not a trust
+/// store, so the slot a new peer takes when all are full is simply the next one.
+static PEER_NAME_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Remember a peer's announced name (#120). A changed nickname updates in place; a new
+/// peer takes a free slot, else evicts the cursor's.
+fn peer_name_note(id: [u8; 8], nick: &[u8]) {
+    if nick.is_empty() {
+        return;
+    }
+    let n = core::cmp::min(nick.len(), cyd_board::store::MAX_NICKNAME);
+    KNOWN_PEERS.with(|slots| {
+        if let Some(slot) = slots.iter_mut().flatten().find(|p| p.id == id) {
+            if slot.nick[..slot.nick_len] != nick[..n] {
+                slot.nick[..n].copy_from_slice(&nick[..n]);
+                slot.nick_len = n;
+                PEER_NAMES_DIRTY.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        let slot = match slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => slot,
+            None => {
+                let i = PEER_NAME_CURSOR.fetch_add(1, Ordering::SeqCst) % slots.len();
+                &mut slots[i]
+            }
+        };
+        let mut kp = KnownPeer {
+            id,
+            nick: [0u8; cyd_board::store::MAX_NICKNAME],
+            nick_len: n,
+        };
+        kp.nick[..n].copy_from_slice(&nick[..n]);
+        *slot = Some(kp);
+        PEER_NAMES_DIRTY.store(true, Ordering::SeqCst);
+    });
+}
+
+/// Persist the name cache, one record per occupied slot (#120). A slot evicted in RAM
+/// keeps its stale flash record, which a reboot reloads as a name for a peer the list may
+/// not show — harmless by construction: the cache only ever supplies display labels.
+fn peer_name_save() {
+    use cyd_board::store::{Key, peer_name_entry_encode};
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        KNOWN_PEERS.with(|slots| {
+            for (i, key) in Key::PEER_NAMES.iter().enumerate() {
+                let Some(peer) = slots[i].as_ref() else {
+                    continue;
+                };
+                let rec = peer_name_entry_encode(&peer.id, &peer.nick);
+                if store.write(*key, &rec).is_err() {
+                    p5!(
+                        "peer names: could not persist slot {} — lives until the next reboot",
+                        i
+                    );
+                }
+            }
+        });
+    });
+}
+
+/// Load the name cache from the log at boot (#120).
+fn peer_name_load() {
+    use cyd_board::store::{Key, peer_name_entry_decode};
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::PEER_NAME_ENTRY_LEN];
+        let mut loaded = 0usize;
+        for (i, key) in Key::PEER_NAMES.iter().enumerate() {
+            if store.read_into(*key, &mut rec) != Ok(cyd_board::store::PEER_NAME_ENTRY_LEN) {
+                continue;
+            }
+            let Some((id, nick, nick_len)) = peer_name_entry_decode(&rec) else {
+                continue;
+            };
+            KNOWN_PEERS.with(|slots| {
+                if slots[i].is_none() {
+                    slots[i] = Some(KnownPeer { id, nick, nick_len });
+                    loaded += 1;
+                }
+            });
+        }
+        if loaded > 0 {
+            p5!("peer names: loaded {} from the NVS log", loaded);
+        }
+    });
+}
+
+/// The row label for a peer that may not be in the live table any more (#120): the name
+/// cache, then the live table, then the id rendered the way an unknown peer renders.
+fn peer_display_label(id: [u8; 8]) -> alloc::string::String {
+    let cached = KNOWN_PEERS.with(|slots| {
+        slots.iter().flatten().find(|p| p.id == id).and_then(|p| {
+            (p.nick_len > 0)
+                .then(|| alloc::string::String::from_utf8_lossy(&p.nick[..p.nick_len]).into_owned())
+        })
+    });
+    let nick = cached.or_else(|| {
+        node(|n| {
+            n.peers().find(|(pid, _)| *pid == id).and_then(|(_, nick)| {
+                (!nick.is_empty())
+                    .then(|| alloc::string::String::from_utf8_lossy(nick).into_owned())
+            })
+        })
+        .flatten()
+    });
+    match nick {
+        Some(nick) => alloc::format!("@{}", nick),
+        None => alloc::format!("@{:02X?}", id),
+    }
+}
+
+/// Is this DM already a row of the conversation list? (Live peers and offline favourites
+/// are listed before the recents walk, which must not repeat them.)
+fn dm_listed(out: &[(Target, alloc::string::String, alloc::string::String)], id: &[u8; 8]) -> bool {
+    out.iter()
+        .any(|(t, _, _)| matches!(t, Target::Dm(p) if p == id))
+}
+
+/// Remember a DM target's newest arrival for the recents list (#120).
+fn recents_upsert(recents: &mut alloc::vec::Vec<([u8; 8], u32)>, id: [u8; 8], seq: u32) {
+    match recents.iter_mut().find(|(i, _)| *i == id) {
+        Some(entry) if entry.1 < seq => entry.1 = seq,
+        Some(_) => {}
+        None => recents.push((id, seq)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // NVS identity store: the Noise static key, the Ed25519 seed and the nickname,
 // in two sectors of the otherwise-unused `nvs` partition, via the host-tested
@@ -4694,6 +4844,7 @@ async fn main(_spawner: Spawner) {
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
     group_store_load();
     favourite_load();
+    peer_name_load();
     clock_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
@@ -5880,6 +6031,56 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
             String::from("no key")
         };
         out.push((Target::Group(id), label, detail));
+    }
+    // #120: a peer we pinned or chatted with stays openable after it goes offline — the
+    // live table forgets it within 30 s, but the favourite pin and the message log do
+    // not. Offline favourites first (pinned order), then the DMs the message log
+    // remembers (recents), so opening one shows the restored history and a send parks in
+    // the outbox for the peer's return.
+    let fav_ids: alloc::vec::Vec<[u8; 8]> = FAVOURITES.with(|f| f.0[..f.1].to_vec());
+    for id in fav_ids {
+        if !dm_listed(&out, &id) {
+            out.push((
+                Target::Dm(id),
+                peer_display_label(id),
+                String::from("offline"),
+            ));
+        }
+    }
+    let mut recents: alloc::vec::Vec<([u8; 8], u32)> = alloc::vec::Vec::new();
+    UI_LOG.with(|log| {
+        for slot in log.lines.iter().flatten() {
+            if let Target::Dm(id) = slot.target {
+                recents_upsert(&mut recents, id, slot.seq);
+            }
+        }
+    });
+    let mut buffer = [0u8; MSGREC_LEN];
+    MSG_INDEX.with(|ix| {
+        for loc in ix.0[..ix.1].iter() {
+            let Some(read) = MSG_LOG.with(|slot| {
+                slot.as_mut()
+                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
+            }) else {
+                continue;
+            };
+            let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
+                continue;
+            };
+            if let Target::Dm(id) = line.target {
+                recents_upsert(&mut recents, id, line.seq);
+            }
+        }
+    });
+    recents.sort_by_key(|&(_, seq)| core::cmp::Reverse(seq));
+    for (id, _) in recents {
+        if !dm_listed(&out, &id) {
+            out.push((
+                Target::Dm(id),
+                peer_display_label(id),
+                String::from("recent"),
+            ));
+        }
     }
     out.truncate(ROOM_ROWS);
     // Newest first: #PUBLIC stays pinned on top, everything else sorts by last activity,
@@ -8530,6 +8731,17 @@ async fn status_loop() {
         // Same debounce for the favourites (console `fav`/`unfav`).
         if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
             favourite_save();
+        }
+        // #120: the live peer table forgets a peer 30 s after its last word; cache the
+        // names it announced so the conversation list can still show them. Same debounce
+        // as the favourites: merge on every tick, flash only when something changed.
+        node(|n| {
+            for (id, nick) in n.peers() {
+                peer_name_note(id, nick);
+            }
+        });
+        if PEER_NAMES_DIRTY.swap(false, Ordering::SeqCst) {
+            peer_name_save();
         }
         // Persist the wall clock every tick while synced, so a reboot resumes the real-time
         // line (#28).

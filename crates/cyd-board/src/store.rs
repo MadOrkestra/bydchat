@@ -141,6 +141,48 @@ pub const FAVOURITE_RECORD_LEN: usize = 1 + FAVOURITE_SLOTS * 8;
 /// the real-time line after a reboot (#28).
 pub const CLOCK_RECORD_LEN: usize = 16;
 
+/// How many peer names the log carries — one slot per peer the board has seen announced,
+/// so a peer that went offline (or a board that rebooted) still has a name to show in the
+/// conversation list (#120). The live peer table is presence-scoped and forgets in 30 s;
+/// this cache is what outlives it. One key per slot (like the groups), so a record stays
+/// at [`PEER_NAME_ENTRY_LEN`] and neither the write path's record buffer nor the
+/// compaction's staged-array frame — both sized off [`MAX_PAYLOAD`] and living on a stack
+/// that has tripped its guard twice (bringup-log §6zv) — grows with the cache.
+pub const PEER_NAME_SLOTS: usize = 6;
+
+/// One stored peer-name slot: peer id (8) + nickname ([`MAX_NICKNAME`], zero-padded).
+pub const PEER_NAME_ENTRY_LEN: usize = 8 + MAX_NICKNAME;
+
+/// Encode one peer-name slot: id(8) + nickname(24, zero-padded).
+pub fn peer_name_entry_encode(
+    id: &[u8; 8],
+    nick: &[u8; MAX_NICKNAME],
+) -> [u8; PEER_NAME_ENTRY_LEN] {
+    let mut rec = [0u8; PEER_NAME_ENTRY_LEN];
+    rec[..8].copy_from_slice(id);
+    rec[8..].copy_from_slice(nick);
+    rec
+}
+
+/// Decode one peer-name slot into `(id, nick, nick_len)` — the nickname's bytes live in
+/// the fixed buffer, its length in `nick_len`. Allocation-free (this crate has no
+/// allocator). Returns `None` for a payload of any other length — every byte is
+/// untrusted flash, and a wrong-length slot is corruption, not an empty name.
+pub fn peer_name_entry_decode(rec: &[u8]) -> Option<([u8; 8], [u8; MAX_NICKNAME], usize)> {
+    if rec.len() != PEER_NAME_ENTRY_LEN {
+        return None;
+    }
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&rec[..8]);
+    let nick_len = rec[8..]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(MAX_NICKNAME);
+    let mut nick = [0u8; MAX_NICKNAME];
+    nick[..nick_len].copy_from_slice(&rec[8..8 + nick_len]);
+    Some((id, nick, nick_len))
+}
+
 /// Largest payload any key stores: the longest of the identity keys and a group record.
 const MAX_PAYLOAD: usize = GROUP_RECORD_LEN;
 
@@ -216,11 +258,19 @@ pub enum Key {
     Favourites = 8,
     /// Clock: wall_ms(8 LE) + boot_ms at save(8 LE).
     Clock = 9,
+    /// Peer-name cache slots (#120): id(8) + nickname(24, zero-padded) each — the name a
+    /// peer announced, kept after it goes offline or the board reboots.
+    PeerName0 = 10,
+    PeerName1 = 11,
+    PeerName2 = 12,
+    PeerName3 = 13,
+    PeerName4 = 14,
+    PeerName5 = 15,
 }
 
 impl Key {
     /// Every key, in a fixed order so a scan or a compaction is deterministic.
-    pub const ALL: [Key; 9] = [
+    pub const ALL: [Key; 15] = [
         Key::NoiseStatic,
         Key::SigningSeed,
         Key::Nickname,
@@ -230,13 +280,29 @@ impl Key {
         Key::Group3,
         Key::Favourites,
         Key::Clock,
+        Key::PeerName0,
+        Key::PeerName1,
+        Key::PeerName2,
+        Key::PeerName3,
+        Key::PeerName4,
+        Key::PeerName5,
     ];
 
     /// How many keys there are; the size of the in-RAM index.
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 15;
 
     /// The group slots, in order — what a group-store migration iterates.
     pub const GROUPS: [Key; GROUP_SLOTS] = [Key::Group0, Key::Group1, Key::Group2, Key::Group3];
+
+    /// The peer-name slots, in order — what the name cache loads and flushes iterate.
+    pub const PEER_NAMES: [Key; PEER_NAME_SLOTS] = [
+        Key::PeerName0,
+        Key::PeerName1,
+        Key::PeerName2,
+        Key::PeerName3,
+        Key::PeerName4,
+        Key::PeerName5,
+    ];
 
     /// The byte this key is stored as. Never `0xFF`, which is how a blank slot reads.
     pub const fn as_u8(self) -> u8 {
@@ -256,6 +322,12 @@ impl Key {
             7 => Some(Key::Group3),
             8 => Some(Key::Favourites),
             9 => Some(Key::Clock),
+            10 => Some(Key::PeerName0),
+            11 => Some(Key::PeerName1),
+            12 => Some(Key::PeerName2),
+            13 => Some(Key::PeerName3),
+            14 => Some(Key::PeerName4),
+            15 => Some(Key::PeerName5),
             _ => None,
         }
     }
@@ -277,6 +349,12 @@ impl Key {
             Key::Group3 => "group3",
             Key::Favourites => "favourites",
             Key::Clock => "clock",
+            Key::PeerName0 => "peer_name0",
+            Key::PeerName1 => "peer_name1",
+            Key::PeerName2 => "peer_name2",
+            Key::PeerName3 => "peer_name3",
+            Key::PeerName4 => "peer_name4",
+            Key::PeerName5 => "peer_name5",
         }
     }
 
@@ -299,6 +377,12 @@ impl Key {
             Key::Group0 | Key::Group1 | Key::Group2 | Key::Group3 => len == GROUP_RECORD_LEN,
             Key::Favourites => len == FAVOURITE_RECORD_LEN,
             Key::Clock => len == CLOCK_RECORD_LEN,
+            Key::PeerName0
+            | Key::PeerName1
+            | Key::PeerName2
+            | Key::PeerName3
+            | Key::PeerName4
+            | Key::PeerName5 => len == PEER_NAME_ENTRY_LEN,
         }
     }
 }
@@ -1550,5 +1634,94 @@ mod tests {
         assert_eq!(&buf, &NOISE_A);
         let mut store = Store::mount(store.into_inner()).expect("remount");
         assert_eq!(read32(&mut store, Key::NoiseStatic), Ok(NOISE_A));
+    }
+
+    /// The peer-name cache round-trips through flash and survives a remount (#120): the
+    /// name a peer announced must still be there after a reboot, or the conversation list
+    /// falls back to an id label for a peer whose nickname it knew.
+    #[test]
+    fn peer_name_slots_round_trip_and_survive_a_remount() {
+        let mut nick_a = [0u8; MAX_NICKNAME];
+        nick_a[..2].copy_from_slice(b"c1");
+        let mut nick_b = [0u8; MAX_NICKNAME];
+        nick_b[..7].copy_from_slice(b"0123456");
+        let rec_a = peer_name_entry_encode(&[0xaa; 8], &nick_a);
+        let rec_b = peer_name_entry_encode(&[0xbb; 8], &nick_b);
+
+        let mut store = Store::mount(MemFlash::<8192>::erased()).expect("mount");
+        store.write(Key::PeerName0, &rec_a).expect("write slot 0");
+        store.write(Key::PeerName3, &rec_b).expect("write slot 3");
+
+        let mut back = [0u8; PEER_NAME_ENTRY_LEN];
+        assert_eq!(
+            store.read_into(Key::PeerName0, &mut back),
+            Ok(PEER_NAME_ENTRY_LEN)
+        );
+        let (id, nick, len) = peer_name_entry_decode(&back).expect("decode slot 0");
+        assert_eq!(id, [0xaa; 8]);
+        assert_eq!(&nick[..len], b"c1");
+        assert_eq!(
+            store.read_into(Key::PeerName3, &mut back),
+            Ok(PEER_NAME_ENTRY_LEN)
+        );
+        let (id, nick, len) = peer_name_entry_decode(&back).expect("decode slot 3");
+        assert_eq!(id, [0xbb; 8]);
+        assert_eq!(&nick[..len], b"0123456");
+
+        // A remount is the reboot: the same names come back.
+        let mut store = Store::mount(store.into_inner()).expect("remount");
+        assert_eq!(
+            store.read_into(Key::PeerName0, &mut back),
+            Ok(PEER_NAME_ENTRY_LEN)
+        );
+        let (id, nick, len) = peer_name_entry_decode(&back).expect("decode");
+        assert_eq!(id, [0xaa; 8]);
+        assert_eq!(&nick[..len], b"c1");
+    }
+
+    /// The decoder refuses what flash should never hold: a wrong-length slot is
+    /// corruption, not an empty name — and padding after a short nickname does not leak
+    /// into it: the first NUL ends it.
+    #[test]
+    fn peer_name_decoder_refuses_wrong_shapes() {
+        assert!(peer_name_entry_decode(&[0u8; 3]).is_none());
+        assert!(peer_name_entry_decode(&[0u8; 40]).is_none());
+        let mut rec = peer_name_entry_encode(&[0xcc; 8], &[0x61; MAX_NICKNAME]);
+        rec[8 + 3] = 0;
+        let (_, nick, len) = peer_name_entry_decode(&rec).expect("decode");
+        assert_eq!(&nick[..len], b"aaa");
+    }
+
+    /// The six peer-name keys are ordinary fixed-length keys: storable, and every one of
+    /// them survives a compaction, like the group slots do.
+    #[test]
+    fn peer_name_keys_survive_a_compaction() {
+        // The whole live record set (15 keys, ~730 bytes) must fit ONE sector for a
+        // compaction to be possible, so the sectors are 1 KiB; 26 records then cannot fit
+        // the two sectors' append space without a compaction running.
+        let mut store = Store::mount_with(MemFlash::<2048>::erased(), 1024).expect("mount");
+        let mut nick = [0u8; MAX_NICKNAME];
+        nick[..4].copy_from_slice(b"bbbb");
+        let rec = peer_name_entry_encode(&[0xdd; 8], &nick);
+        for key in Key::PEER_NAMES {
+            store.write(key, &rec).expect("write");
+        }
+        store.write(Key::Nickname, b"cyd").expect("write nickname");
+        // Fill the log so a compaction has to move every live record over: 40 nickname
+        // rewrites (~1200 bytes) exceed the one 1024-byte sector the appends live in.
+        for i in 0..40u8 {
+            let text = [b'a' + i; MAX_NICKNAME];
+            store.write(Key::Nickname, &text).expect("nickname");
+        }
+        let flash = store.into_inner();
+        assert!(flash.erases >= 1, "compaction must have run");
+
+        let mut store = Store::mount_with(flash, 1024).expect("remount");
+        let mut back = [0u8; PEER_NAME_ENTRY_LEN];
+        for key in Key::PEER_NAMES {
+            assert_eq!(store.read_into(key, &mut back), Ok(PEER_NAME_ENTRY_LEN));
+            let (_, nick, len) = peer_name_entry_decode(&back).expect("decode");
+            assert_eq!(&nick[..len], b"bbbb");
+        }
     }
 }
