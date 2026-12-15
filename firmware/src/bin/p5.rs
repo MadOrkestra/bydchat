@@ -5102,6 +5102,43 @@ fn console_command(text: &str) {
             "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | fav <peer-id-hex> | unfav <peer-id-hex> | favs | status | announce | help"
         ),
         "status" => console_status(),
+        "seqs" => {
+            // Diagnostic (#120's bench round): the order the screen's conversation actually
+            // has — each RAM line's seq, target and first text bytes in the order
+            // `conversation()` would walk it (arrival seq order), plus the flash index's
+            // seq range. A message displaying out of order means its seq is wrong; this
+            // says which one and by how much.
+            p5!("seqs: RAM ring in arrival order:");
+            UI_LOG.with(|log| {
+                let n = log.lines.len();
+                let mut lines: alloc::vec::Vec<&UiLine> = (0..n)
+                    .filter_map(|i| log.lines[(log.next + i) % n].as_ref())
+                    .collect();
+                lines.sort_by_key(|slot| slot.seq);
+                for slot in lines {
+                    let tag = match &slot.target {
+                        Target::Public => alloc::string::String::from("pub"),
+                        Target::Channel(t, l) => {
+                            alloc::format!("ch:{}", ascii(&t[..*l]))
+                        }
+                        Target::Dm(id) => alloc::format!("dm:{:02x}{:02x}", id[0], id[1]),
+                        Target::Group(g) => alloc::format!("gp:{:02x}{:02x}", g[0], g[1]),
+                    };
+                    p5!(
+                        "seqs: seq={} {} id={:016x} ts={} text={:?}",
+                        slot.seq,
+                        tag,
+                        slot.id,
+                        slot.ts,
+                        ascii(&slot.text[..slot.len.min(16)])
+                    );
+                }
+            });
+            MSG_INDEX.with(|ix| {
+                let seqs: alloc::vec::Vec<u32> = ix.0[..ix.1].iter().map(|l| l.seq).collect();
+                p5!("seqs: flash index ({}): {:?}", seqs.len(), seqs);
+            });
+        }
         "announce" => {
             ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
             p5!("console: announce requested — it goes out on the next tick of a live link");
