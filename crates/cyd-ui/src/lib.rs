@@ -777,42 +777,92 @@ fn text_at<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, text: &str,
     render_with(d, &body(), x, y, text, colour);
 }
 
-/// How many messages sit above the visible window — the scrollback hint (#79). Drawn at
-/// the log band's top-right on a cleared patch: a max-width bubble reaches under it, so
-/// the hint must retire whatever pixels were there, not overlay them.
-pub const SCROLL_HINT_W: i32 = 34;
-pub const SCROLL_HINT_H: i32 = 13;
+/// Probe only (the glyph-probe test): render one string at a fixed spot so the test can
+/// count pixels and tell a present glyph from a silent fallback.
+#[doc(hidden)]
+pub fn draw_probe_text<D: DrawTarget<Color = Rgb565>>(d: &mut D, text: &str) {
+    text_at(d, 10, 20, text, FG);
+}
 
-pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, n: usize) {
-    let right = layout.log.x + layout.log.w;
-    let top = layout.log.y;
-    Screen::fill_rect(
-        d,
-        R::new(right - SCROLL_HINT_W, top, SCROLL_HINT_W, SCROLL_HINT_H),
-        BG,
-    );
-    // An upward chevron, four bars narrowing upward, then the count beside it. ASCII only
-    // — the Boutique face's arrow glyphs are not something to bet a bench round on.
-    let cx = right - SCROLL_HINT_W + 2;
-    let cy = top + 7;
-    for (i, dx, w) in [(0i32, 0i32, 7i32), (1, 1, 5), (2, 2, 3), (3, 3, 1)] {
-        Screen::fill_rect(d, R::new(cx + dx, cy - i, w, 1), DIM);
+/// The scrollback page badge's numbers (#123) from the scroll position and the scroll
+/// cap. The page counts POSITIONS: the live tail (scroll 0) is page `pages`, the deepest
+/// scroll (`scroll == scroll_cap`, the oldest message at the band's top) is page 1, and
+/// every step between shows the next number — none skipped. The first version derived
+/// the page from the scrolled window's hidden-above count, which moves with the window's
+/// CONTENT: a shorter old message let one step absorb two and the bench saw 3/4 then
+/// 1/4 with no 2/4. `pages` saturates, so even a caller that passes an unmeasured
+/// sentinel gets a displayable pair.
+pub fn scroll_pages(scroll: usize, scroll_cap: usize) -> (usize, usize) {
+    let pages = scroll_cap.saturating_add(1);
+    (pages - scroll.min(scroll_cap), pages)
+}
+
+/// The page indicator (#79): the window's page as `x/y`, where page `y` is the live tail
+/// and page 1 the conversation's oldest message at the band's top — a chat that opens on
+/// the live tail shows `y/y` immediately, so scrollability is visible before the first
+/// scroll. A badge on the input strip's right side, inset so 1 px of strip background
+/// shows between it and the strip's frame on every side (owner's bench round,
+/// 2026-12-17 — the first draw sat flush on the frame and, both being green, read as one
+/// slab); green (`ACCENT`) background, white (`FG`) marks. Callers gate it on the
+/// keyboard being DOWN (it yields the strip to typing) and draw it after the strip's own
+/// paint, which erases it.
+pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    layout: &Layout,
+    page: usize,
+    pages: usize,
+) {
+    if pages <= 1 {
+        return;
     }
-    // Digits only, so from_utf8 cannot fail; no alloc for a counter.
-    let mut num = [0u8; 10];
+    // Digits, '/', digits — from_utf8 cannot fail on that; no alloc for a counter.
+    let mut text = [0u8; 21];
     let mut len = 0;
-    let mut v = n;
-    loop {
-        num[len] = b'0' + (v % 10) as u8;
-        len += 1;
-        v /= 10;
-        if v == 0 {
-            break;
+    for value in [page, pages] {
+        let mut digits = [0u8; 10];
+        let mut dl = 0;
+        let mut v = value;
+        loop {
+            digits[dl] = b'0' + (v % 10) as u8;
+            dl += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
         }
+        digits[..dl].reverse();
+        if len > 0 {
+            text[len] = b'/';
+            len += 1;
+        }
+        text[len..len + dl].copy_from_slice(&digits[..dl]);
+        len += dl;
     }
-    num[..len].reverse();
-    if let Ok(digits) = core::str::from_utf8(&num[..len]) {
-        text_at(d, cx + 11, cy + 2, digits, DIM);
+    let text = &text[..len];
+    // "x/y" is len characters wide (~6 px each in the body face) + triangle + padding.
+    let w = 13 + len as i32 * 6;
+    let x = layout.compose.x + layout.compose.w - 2 - w;
+    let y = layout.compose.y + 2;
+    let h = layout.compose.h - 4;
+    Screen::fill_rect(d, R::new(x, y, w, h), ACCENT);
+    // One centre line for both marks: the text sits on the header's centring formula, the
+    // triangle's four rows straddle the same glyph-box middle. The Boutique face carries
+    // NO arrow glyphs — measured in the glyph-probe test (↑ ⌃ ˄ ▲ ‹ ˆ all render zero
+    // pixels; ASCII only) — so the mark is drawn: a solid 7×4 pyramid, which the bench
+    // prefers over a stepped chevron.
+    let box_top = y + (h - BODY_H) / 2;
+    let baseline = box_top + BODY_ASCENT;
+    let centre = box_top + BODY_H / 2;
+    let tx = x + 2;
+    for (i, width) in [1i32, 3, 5, 7].into_iter().enumerate() {
+        Screen::fill_rect(
+            d,
+            R::new(tx + (7 - width) / 2, centre - 2 + i as i32, width, 1),
+            FG,
+        );
+    }
+    if let Ok(label) = core::str::from_utf8(text) {
+        text_at(d, x + 11, baseline, label, FG);
     }
 }
 

@@ -1,5 +1,19 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-17 (bench session: the scrollback hardening arc is done and
+verified on hardware — PR #118, `fix/117-drag-oom`, twelve commits). The arc, in order:
+#117 (drag OOM → window-only drawing), #119 (rank underflow guard), the scroll window
+re-anchored to its BOTTOM, the scroll-chasing fix, #123 round 1 (the page badge
+vanishing after the first drag step: the scroll cap's `usize::MAX` "no cap yet" sentinel
+survived every `max()` update and `cap + 1` wrapped to zero pages in release) and #123
+round 2 (the page count now measured from the FIRST page — the oldest messages that fill
+one band — and the page numbering counts positions, `pages - scroll`, so no page is
+skipped and the scroll stops exactly at the oldest message). Verified on c1: the badge
+walks every page and the drag clamps at the oldest-at-top view. Both boards flashed with
+`51b3947` + `BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1` (`logs/flash-123-fix2-c*.log`,
+`logs/monitor-123b-c*.log`); the page math is host-tested in
+`crates/cyd-ui/tests/scroll_pages.rs`. See `bringup-log.md` §6zw.
+
 **Last updated:** 2026-12-17 (host + bench session: #80 step 2 — message persistence — AND
 #79 scrollback implemented, hardware-verified on c1, PRs #115/#116 open). `main` now carries
 the outbox (#114/#80 step 1), the advertise-stall fix (#111/#109) and the last-heard link fix
