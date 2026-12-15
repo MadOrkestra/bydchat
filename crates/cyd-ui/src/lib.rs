@@ -777,6 +777,45 @@ fn text_at<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, text: &str,
     render_with(d, &body(), x, y, text, colour);
 }
 
+/// How many messages sit above the visible window — the scrollback hint (#79). Drawn at
+/// the log band's top-right on a cleared patch: a max-width bubble reaches under it, so
+/// the hint must retire whatever pixels were there, not overlay them.
+pub const SCROLL_HINT_W: i32 = 34;
+pub const SCROLL_HINT_H: i32 = 13;
+
+pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, n: usize) {
+    let right = layout.log.x + layout.log.w;
+    let top = layout.log.y;
+    Screen::fill_rect(
+        d,
+        R::new(right - SCROLL_HINT_W, top, SCROLL_HINT_W, SCROLL_HINT_H),
+        BG,
+    );
+    // An upward chevron, four bars narrowing upward, then the count beside it. ASCII only
+    // — the Boutique face's arrow glyphs are not something to bet a bench round on.
+    let cx = right - SCROLL_HINT_W + 2;
+    let cy = top + 7;
+    for (i, dx, w) in [(0i32, 0i32, 7i32), (1, 1, 5), (2, 2, 3), (3, 3, 1)] {
+        Screen::fill_rect(d, R::new(cx + dx, cy - i, w, 1), DIM);
+    }
+    // Digits only, so from_utf8 cannot fail; no alloc for a counter.
+    let mut num = [0u8; 10];
+    let mut len = 0;
+    let mut v = n;
+    loop {
+        num[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    num[..len].reverse();
+    if let Ok(digits) = core::str::from_utf8(&num[..len]) {
+        text_at(d, cx + 11, cy + 2, digits, DIM);
+    }
+}
+
 /// Draw `text` in a chosen face.
 fn render_with<D: DrawTarget<Color = Rgb565>>(
     d: &mut D,

@@ -1861,6 +1861,42 @@ and holds advertising while linked. The both-slots regression (phone on one slot
 drop the phone, expect `adv: advertising for peripheral slot 0` while c2 is still up) needs the
 phone on the bench.
 
+## 6zv. Messages survive a reboot: the flash message log (#80 step 2 + #79, 2026-12-17)
+
+**Verified on hardware (c1, 2026-12-17):** with messages shown, a reset comes back with
+`msglog: mounted, 6 indexed / 6 verified, restored 6 lines` — the conversation and the
+receipt states survive. The road there caught three bugs, all fixed in the same round:
+
+- **The mounted log was dropped.** `msglog_init` mounted into a local, scanned it, and let
+  it go: `MSG_LOG` stayed `None` and every append failed (`msglog: append failed (1)`,
+  three strikes → persistence off for the session). The mount now lands in the static the
+  appends use.
+- **The boot restore tripped the stack guard**, twice. Everything shares one stack: the
+  first draft held a ~5.6 KB scan frame, the second a 2.3 KB index copy on top of the scan
+  plus 1.5 KB of new `.bss` — both tripped the guard at `node_init` ("write to the stack
+  guard value on ProCpu"). Final shape: `MsgLog::index` sorts in place in the caller's
+  buffer (a few dozen bytes of frame), `msglog_init` indexes straight into the resident
+  static, the restore buffer is one record (307 B), and `HEAP_BYTES` went 28 → 26 KiB to
+  give the stack 2 KiB back (runtime heap peaked at 17.4 KiB of 26.6, watch `heap_used=`).
+- **Junk sectors.** The region was never erased; an append over old-image remnants through
+  NOR's clear-only programming corrupts its own record. `mount` now erases record-free
+  non-blank sectors once, at mount — a record-free sector is by definition not part of the
+  valid ring.
+
+Every line the screen shows (`ui_push_full`) is appended to `cyd-board::msglog` — a CRC'd,
+two-phase-commit ring in the flash's last 64 KiB (`0x3F0000`, 16 sectors; the release app
+image ends at `0xCE010`, checked with `espflash save-image`, so the tail is free). At boot,
+`msglog_init` runs in `main` while the frame is shallow and restores the newest twelve lines
+into `UI_LOG`, rebuilds our own DMs' receipt states into `SENT_STATUS` (keyed by the remote
+peer from the `Target::Dm` field — #90's lesson), and resumes `ARRIVAL_SEQ` above everything
+restored (#3's ordering across reboots). Receipt-state changes re-append the line's record;
+the newest record per line wins. #79's scrollback reads history through a resident RAM index
+(`MsgLog::index`/`read_at`, one ~520 B read per paint step) instead of rescanning.
+
+Region decision recorded in `05` §2.1 with the owner's step-2 budget (2026-12-16): 64 KB
+flash, ~100+ messages, coalesced through the ring — no per-message erase, the wrap erases
+the oldest sector only.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

@@ -1,6 +1,22 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-17 (host + bench session: #80 step 2 — message persistence — AND
+#79 scrollback implemented, hardware-verified on c1, PRs #115/#116 open). `main` now carries
+the outbox (#114/#80 step 1), the advertise-stall fix (#111/#109) and the last-heard link fix
+(#112/#110). **In flight:** `feat/80-msglog` (PR #115) appends every shown line to a CRC'd
+two-phase-commit ring in the flash's last 64 KiB (`0x3F0000`) and restores the newest twelve
+lines + receipt states at boot; `feat/79-scrollback` (PR #116, stacked, contains #115 plus
+the hardware fixes — **merge #116 first**) adds drag scrollback over the flash log with a
+chevron+count hint. 53 host tests green; on hardware: c1 reset round-trip `6 indexed / 6
+verified, restored 6 lines`, no guard trip after the heap 28→26 KiB stack refill, heap peak
+17.3K/26.6K, mesh roles as configured (c1 relay with phone+c2, c2 dial-only to c1). On-glass
+scroll-drag still needs the owner's hands. Open after merge: #108 (0x21 sync variants), #113
+(residual: session dying between queue and send), #76, #16, #78, #83, #24; #109 stays open
+until the phone both-slots regression round (today's session re-ran the shape: phone on slot
+0 while c1↔c2 linked — held).
+
 **Last updated:** 2026-12-16 (receipt arc done end to end on hardware; PRs #90–#104 merged into
+
 `main`, boards flashed with it). The checkmark system is final: ONE checkmark beside the HH:MM
 stamp, colour = state — dark grey sent, white delivered, green read; `screen_viewing()` decides
 receipts/arrival per #88's owner rule. **The phone → board read receipt works** once the phone's

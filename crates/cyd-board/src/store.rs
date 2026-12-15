@@ -827,7 +827,7 @@ fn decode(chunk: &[u8]) -> Step {
 /// few hundred shift-and-xor steps, and the alternative is a 1 KiB table in flash that someone
 /// can mistype. `the_crc_matches_the_catalogue_check_value` pins it against the published
 /// value, which is what makes "no table" the safer choice rather than the lazier one.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= byte as u32;

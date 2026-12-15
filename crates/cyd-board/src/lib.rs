@@ -11,6 +11,7 @@
 
 pub mod font;
 pub mod geom;
+pub mod msglog;
 pub mod pins;
 pub mod store;
 pub mod touch;
