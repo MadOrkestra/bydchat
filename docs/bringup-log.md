@@ -2012,6 +2012,26 @@ exclusively, commands go to its stdin, and — unlike `console.py`, whose RTS to
 the board on every call — driving the console no longer reboots it, which is what made a
 live-links race test possible at all).
 
+## 6zz. #109 verified on the bench: the advertiser survives a slot-0 loss (2026-12-15)
+
+Issue #109's fix landed in `83b883b` (`supervise_slot1` + `readvertise_slot0`); the issue's
+own regression test — *phone on slot 0 + c2 on slot 1, drop the phone, an `adv:` line for
+slot 0 must appear while c2 is still up* — ran today on c1, and the log holds the proof
+several times over (the phone drops its link regularly and reconnects; each cycle repeats
+it):
+
+```
+P5 link up:  role=peripheral slot=0 peer=…(the phone) links=1
+P5 link up:  role=peripheral slot=1 peer=…(c2)        links=2
+P5 link down: role=peripheral slot=0 … reason=Remote User Terminated Connection links=1
+P5 adv: advertising for peripheral slot 0 (links=1 of 2, peripheral slots free=1)
+```
+
+The `links=1` on the advertising line is c2's link still being served — pre-`83b883b` the
+advertiser stayed buried under slot 1's serve until that link died too, which on the
+mesh-only build is effectively never. The phone then reconnects into the offered slot 0 and
+the cycle repeats without manual recovery. Logged in `logs/monitor-113a-c1.log`.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

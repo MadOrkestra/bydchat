@@ -1,15 +1,18 @@
 # STATUS — read this first
 
-**Last updated:** 2026-12-15 (bench session #2: #126 merged — #120 closed; #113 verified
-on hardware and closed by `docs/113-verify-relay-race`). #113's relay-link race was
-already fixed in `96a04bd`; the bench round ran the bug's exact geometry (phone direct on
-peripheral0 **and** c2 up on the same board): the DM queued and left on the phone's link,
-the delivered receipt retired the outbox copy (`logs/monitor-113a-c1.log`,
-`bringup-log.md` §6zy). New bench tool: `/tmp/monitor-in.py` (not in the repo) is a
-stdin-forwarding serial monitor — one process holds the port, commands go to its stdin,
-and no RTS toggle means driving the console no longer reboots the board. Next in the
-queue: #109 (advertising not restarted after a slot-0 loss), #108 (0x21 sync variants),
-#74 (USERS row, the peer-name cache from #120 is its foundation).
+**Last updated:** 2026-12-15 (bench session #2: #126 merged — #120 closed; #113 and #109
+verified on hardware and closed by `docs/113-109-bench-proofs`). #113: with the phone
+direct on peripheral0 **and** c2 up, a DM queued and left on the phone's link, delivered
+receipt retired the outbox copy (fix was `96a04bd`). #109: the issue's own regression test
+ran green repeatedly — phone on slot 0 + c2 on slot 1, the phone's link drops, and
+`adv: advertising for peripheral slot 0 (links=1 …)` fires while c2 is still served; the
+phone reconnects into the offered slot (fix was `83b883b`). Logs: `logs/monitor-113a-c1.log`,
+`bringup-log.md` §6zy/§6zz. New bench tool: `/tmp/monitor-in.py` (not in the repo) is a
+stdin-forwarding serial monitor — one process holds the port, commands go to its stdin, and
+no RTS toggle means driving the console no longer reboots the board. Next in the queue:
+#108 (0x21 sync variants), #74 (USERS row, the peer-name cache from #120 is its foundation),
+#16 (phone kills links — today's logs again show it terminating the peripheral link every
+few minutes on its own), #24 (group keys in plaintext flash), #76/#78/#83.
 
 **Last updated:** 2026-12-15 (bench session: #120's feature is done and its three bench
 bugs are fixed and hardware-verified — `feat/120-offline-rooms`, PR #126). The feature:
