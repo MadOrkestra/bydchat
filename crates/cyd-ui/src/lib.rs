@@ -460,12 +460,21 @@ pub fn dropdown_capacity(layout: &Layout) -> usize {
     (((band - 2 * DROPDOWN_PAD) / DROPDOWN_ROW).max(1)) as usize
 }
 
+/// The rows a dropdown for `items` entries actually draws under `layout`: the list capped
+/// to what fits above the input line (`dropdown_capacity`). This is the one authoritative
+/// count — draw, hit test and restore must all derive their geometry from it, or a panel
+/// drawn over a short band is restored against a long one and leaves stale pixels
+/// behind (#73).
+pub fn dropdown_draw_items(items: usize, layout: &Layout) -> usize {
+    items.min(dropdown_capacity(layout))
+}
+
 /// The log band's pixel range the dropdown covers, capped to the band — restoring the
 /// screen after closing it means repainting exactly the messages in this band, not the
 /// panel. The panel is anchored at the header's bottom edge for this reason: a one-pixel
 /// offset would drag the header into every restore.
 pub fn dropdown_covered_band(items: usize, layout: &Layout) -> core::ops::Range<i32> {
-    let panel = dropdown_rect(items.min(dropdown_capacity(layout)));
+    let panel = dropdown_rect(dropdown_draw_items(items, layout));
     panel.y..panel.bottom().min(layout.log.bottom())
 }
 
@@ -1284,6 +1293,9 @@ mod tests {
 
     const CHAT: Layout = Layout::chat();
     const TYPING: Layout = Layout::typing();
+    /// Panel sizes probed by the dropdown geometry test: past every real capacity, so
+    /// the clamping path is exercised in both layouts.
+    const ROOMS_CAP_PROBE: usize = 20;
 
     /// Baseline of body text inside a bubble of height `h`: the glyph box centred.
     fn bubble_baseline(h: i32) -> i32 {
@@ -1339,6 +1351,38 @@ mod tests {
     fn both_modes_tile_the_panel() {
         assert_tiles(&CHAT);
         assert_tiles(&TYPING);
+    }
+
+    /// Draw and restore must agree on the panel's geometry for every layout and every
+    /// panel size (#73): the drawn rows are capped to the layout's capacity, the covered
+    /// band is exactly the capped panel clipped to the log band, and every drawn row sits
+    /// inside that band. A restore that covered less than the draw left the panel's bottom
+    /// strip on screen as stale pixels.
+    #[test]
+    fn dropdown_draw_and_restore_agree_under_capacity_clamping() {
+        for layout in [&CHAT, &TYPING] {
+            let cap = dropdown_capacity(layout);
+            assert!(cap >= 1, "capacity must never be zero: {layout:?}");
+            for items in 0..=ROOMS_CAP_PROBE {
+                let drawn = dropdown_draw_items(items, layout);
+                assert_eq!(drawn, items.min(cap), "drawn rows: {items} in {layout:?}");
+                let panel = dropdown_rect(drawn);
+                assert!(
+                    panel.bottom() <= layout.log.bottom(),
+                    "panel hangs past the log band: {items} rows in {layout:?}"
+                );
+                let band = dropdown_covered_band(items, layout);
+                assert_eq!(band.start, panel.y);
+                assert_eq!(band.end, panel.bottom());
+                for i in 0..drawn {
+                    let row = dropdown_row(drawn, i);
+                    assert!(
+                        band.start <= row.y && row.bottom() <= band.end,
+                        "row {i} outside the covered band: {items} rows in {layout:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// The keyboard is a mode: chat has none, typing has one, and the input line sits
