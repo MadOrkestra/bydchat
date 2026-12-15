@@ -6029,10 +6029,16 @@ fn ui_draw_log_scrolled(
     // walk decodes every record's target (stack-only); the step's band repaint dwarfs it.
     let mut buffer = [0u8; MSGREC_LEN];
     let mut entries = [(0u32, 0u32); MSG_INDEX_SLOTS];
+    // Dedupe by seq — receipt bumps re-append a message's record (same seq, newer state),
+    // so the raw index holds up to four records per message; without this the scrollback
+    // drew the same bubble twice and the badge counted phantom pages (bench, 2026-12-17:
+    // 6 pages' worth of messages reported as 11). Newest-first walk, first wins — the same
+    // rule the boot restore applies.
+    let mut seen = [0u32; MSG_INDEX_SLOTS];
     let hist_n = MSG_INDEX.with(|ix| {
         let mut n = 0usize;
         for loc in ix.0[..ix.1].iter().rev() {
-            if loc.seq >= oldest_overall {
+            if loc.seq >= oldest_overall || seen[..n].contains(&loc.seq) {
                 continue;
             }
             if n >= entries.len() {
@@ -6048,6 +6054,7 @@ fn ui_draw_log_scrolled(
                 continue;
             };
             if line.target == selected {
+                seen[n] = read.seq;
                 entries[n] = (read.seq, read.at);
                 n += 1;
             }

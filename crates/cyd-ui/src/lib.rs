@@ -778,10 +778,11 @@ fn text_at<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, text: &str,
 }
 
 /// The page indicator (#79): how many messages the window sits above the live tail, with
-/// an upward chevron. Drawn as a badge centred ON the compose strip — the owner moved it
-/// here off the log band's corner (2026-12-17 bench), where max-width bubbles kept
-/// reaching under it. Green (`ACCENT`) background, white (`FG`) text; drawn only while
-/// scrolled, and any compose-strip repaint erases it.
+/// an upward chevron. A badge floating OVER the input bar's top edge — bottom edge at the
+/// strip's top, extending up into the log band (owner's move, 2026-12-17 bench): green
+/// (`ACCENT`) background, white (`FG`) text. Drawn only while scrolled, after the band and
+/// strip paints (a band repaint would take its top, a strip repaint its bottom); erased
+/// when the view returns to live by the strip repaint.
 pub const SCROLL_HINT_H: i32 = 12;
 
 pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, n: usize) {
@@ -803,7 +804,7 @@ pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layou
     num[..len].reverse();
     let w = 14 + len as i32 * 6;
     let x = (PANEL_W - w) / 2;
-    let y = layout.compose.y + (layout.compose.h - SCROLL_HINT_H) / 2;
+    let y = layout.compose.y - SCROLL_HINT_H;
     Screen::fill_rect(d, R::new(x, y, w, SCROLL_HINT_H), ACCENT);
     // An upward chevron, four bars narrowing upward, beside the count. ASCII only — the
     // Boutique face's arrow glyphs are not something to bet a bench round on.
