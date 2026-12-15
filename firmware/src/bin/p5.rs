@@ -1272,16 +1272,23 @@ fn msglog_init() {
     // STRAIGHT INTO the static (the scan allocates nothing, and a stack copy here tripped
     // the boot stack guard on hardware) — the newest-12 restore walks it backwards (newest
     // first), and the same index stays resident for the scrollback's reads (#79). Kept
-    // lines dedupe by seq: a receipt bump re-appends a record with the same seq, and the
-    // newest record per seq is the one to show. Receipt states rebuild first-wins the
+    // lines dedupe by the line's own (payload) seq below: a receipt bump re-appends a
+    // record whose header seq is fresh but whose payload seq is the original one, and the
+    // newest record per line is the one to show. Receipt states rebuild first-wins the
     // same way (newest record per (peer, id)).
     let indexed = MSG_INDEX.with(|ix| {
-        MSG_LOG.with(|slot| {
+        let n = MSG_LOG.with(|slot| {
             let Some(log) = slot.as_mut() else {
                 return 0;
             };
             log.index(&mut ix.0[..])
-        })
+        });
+        // Publish the count: the scrollback and the recents read `ix.0[..ix.1]`, and `ix.1`
+        // stayed 0 after every boot — restored history was invisible to them until the
+        // first live append extended the index (bench: "flash index (0)" right after a
+        // boot that had just logged "37 indexed", 2026-12-17).
+        ix.1 = n;
+        n
     });
     let mut kept: [Option<UiLine>; 12] = [const { None }; 12];
     let mut seen: [u32; 12] = [0; 12];
@@ -1317,8 +1324,14 @@ fn msglog_init() {
                     });
                 }
             }
-            if kept_n < seen.len() && !seen[..kept_n].contains(&loc.seq) {
-                seen[kept_n] = loc.seq;
+            // Dedupe by the LINE's seq (the payload's arrival stamp), not the record
+            // header's: a receipt bump re-appends a record whose *payload* keeps the
+            // original seq while the header gets a fresh one — deduping by header seq
+            // let every copy restore, and one sent DM appeared three times on the screen
+            // (sent + delivered + read bumps; bench 2026-12-17). Walking newest first,
+            // the first record per line seq is the newest state of that line.
+            if kept_n < seen.len() && !seen[..kept_n].contains(&line.seq) {
+                seen[kept_n] = line.seq;
                 kept[kept_n] = Some(line);
                 kept_n += 1;
             }
@@ -1675,6 +1688,156 @@ fn clock_save() {
 /// Is this peer pinned as a favourite?
 fn is_favourite(id: [u8; 8]) -> bool {
     FAVOURITES.with(|f| f.0[..f.1].contains(&id))
+}
+
+/// One remembered peer: the id and the nickname it announced (#120). The live peer table
+/// is presence-scoped — a peer is forgotten 30 s after its last word — but the
+/// conversation list still needs a name for it: an offline favourite's row and a "recent"
+/// row both label from this cache, falling back to the peer id when even it is empty.
+struct KnownPeer {
+    id: [u8; 8],
+    nick: [u8; cyd_board::store::MAX_NICKNAME],
+    nick_len: usize,
+}
+
+/// The name cache, mirrored one slot per key into the NVS log (`Key::PeerName0..`), so it
+/// survives a reboot — the exact case #120 grew out of (a board rebooted mid-session and
+/// its row vanished from the peer's dropdown within 30 s, chat unreachable).
+static KNOWN_PEERS: NonReentrantMutex<[Option<KnownPeer>; cyd_board::store::PEER_NAME_SLOTS]> =
+    NonReentrantMutex::new([const { None }; cyd_board::store::PEER_NAME_SLOTS]);
+/// Set when the name cache changed since the last flash write; the status loop flushes it.
+static PEER_NAMES_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Round-robin eviction cursor: the cache names the conversation list, it is not a trust
+/// store, so the slot a new peer takes when all are full is simply the next one.
+static PEER_NAME_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Remember a peer's announced name (#120). A changed nickname updates in place; a new
+/// peer takes a free slot, else evicts the cursor's.
+fn peer_name_note(id: [u8; 8], nick: &[u8]) {
+    if nick.is_empty() {
+        return;
+    }
+    let n = core::cmp::min(nick.len(), cyd_board::store::MAX_NICKNAME);
+    KNOWN_PEERS.with(|slots| {
+        if let Some(slot) = slots.iter_mut().flatten().find(|p| p.id == id) {
+            if slot.nick[..slot.nick_len] != nick[..n] {
+                slot.nick[..n].copy_from_slice(&nick[..n]);
+                slot.nick_len = n;
+                PEER_NAMES_DIRTY.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        let slot = match slots.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => slot,
+            None => {
+                let i = PEER_NAME_CURSOR.fetch_add(1, Ordering::SeqCst) % slots.len();
+                &mut slots[i]
+            }
+        };
+        let mut kp = KnownPeer {
+            id,
+            nick: [0u8; cyd_board::store::MAX_NICKNAME],
+            nick_len: n,
+        };
+        kp.nick[..n].copy_from_slice(&nick[..n]);
+        *slot = Some(kp);
+        PEER_NAMES_DIRTY.store(true, Ordering::SeqCst);
+    });
+}
+
+/// Persist the name cache, one record per occupied slot (#120). A slot evicted in RAM
+/// keeps its stale flash record, which a reboot reloads as a name for a peer the list may
+/// not show — harmless by construction: the cache only ever supplies display labels.
+fn peer_name_save() {
+    use cyd_board::store::{Key, peer_name_entry_encode};
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        KNOWN_PEERS.with(|slots| {
+            for (i, key) in Key::PEER_NAMES.iter().enumerate() {
+                let Some(peer) = slots[i].as_ref() else {
+                    continue;
+                };
+                let rec = peer_name_entry_encode(&peer.id, &peer.nick);
+                if store.write(*key, &rec).is_err() {
+                    p5!(
+                        "peer names: could not persist slot {} — lives until the next reboot",
+                        i
+                    );
+                }
+            }
+        });
+    });
+}
+
+/// Load the name cache from the log at boot (#120).
+fn peer_name_load() {
+    use cyd_board::store::{Key, peer_name_entry_decode};
+    IDENTITY_STORE.with(|slot| {
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let mut rec = [0u8; cyd_board::store::PEER_NAME_ENTRY_LEN];
+        let mut loaded = 0usize;
+        for (i, key) in Key::PEER_NAMES.iter().enumerate() {
+            if store.read_into(*key, &mut rec) != Ok(cyd_board::store::PEER_NAME_ENTRY_LEN) {
+                continue;
+            }
+            let Some((id, nick, nick_len)) = peer_name_entry_decode(&rec) else {
+                continue;
+            };
+            KNOWN_PEERS.with(|slots| {
+                if slots[i].is_none() {
+                    slots[i] = Some(KnownPeer { id, nick, nick_len });
+                    loaded += 1;
+                }
+            });
+        }
+        if loaded > 0 {
+            p5!("peer names: loaded {} from the NVS log", loaded);
+        }
+    });
+}
+
+/// The row label for a peer that may not be in the live table any more (#120): the name
+/// cache, then the live table, then the id rendered the way an unknown peer renders.
+fn peer_display_label(id: [u8; 8]) -> alloc::string::String {
+    let cached = KNOWN_PEERS.with(|slots| {
+        slots.iter().flatten().find(|p| p.id == id).and_then(|p| {
+            (p.nick_len > 0)
+                .then(|| alloc::string::String::from_utf8_lossy(&p.nick[..p.nick_len]).into_owned())
+        })
+    });
+    let nick = cached.or_else(|| {
+        node(|n| {
+            n.peers().find(|(pid, _)| *pid == id).and_then(|(_, nick)| {
+                (!nick.is_empty())
+                    .then(|| alloc::string::String::from_utf8_lossy(nick).into_owned())
+            })
+        })
+        .flatten()
+    });
+    match nick {
+        Some(nick) => alloc::format!("@{}", nick),
+        None => alloc::format!("@{:02X?}", id),
+    }
+}
+
+/// Is this DM already a row of the conversation list? (Live peers and offline favourites
+/// are listed before the recents walk, which must not repeat them.)
+fn dm_listed(out: &[(Target, alloc::string::String, alloc::string::String)], id: &[u8; 8]) -> bool {
+    out.iter()
+        .any(|(t, _, _)| matches!(t, Target::Dm(p) if p == id))
+}
+
+/// Remember a DM target's newest arrival for the recents list (#120).
+fn recents_upsert(recents: &mut alloc::vec::Vec<([u8; 8], u32)>, id: [u8; 8], seq: u32) {
+    match recents.iter_mut().find(|(i, _)| *i == id) {
+        Some(entry) if entry.1 < seq => entry.1 = seq,
+        Some(_) => {}
+        None => recents.push((id, seq)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3340,20 +3503,17 @@ fn next_message_id() -> [u8; 16] {
     msg_id
 }
 
-/// Seal `text` as a text private message to `peer`, into `out`.
-///
-/// One implementation for both directions we send in: the echo of a received message and the
-/// [`TEST_DM`] the bench uses to originate one. The frame it produces is a whole `0x11`; whether
-/// it fits one ATT write or needs fragments is the transport's business (`plan_outbound`), not
-/// this function's.
-fn seal_text(
+/// Seal `text` as a text private message to `peer`, into `out`, under the message id
+/// `msg_id` — a re-send passes the id it was first sealed with, so the receiver's
+/// seen-id dedupe treats the retransmission as the same message (#120's bench round).
+fn seal_text_id(
     peer: &[u8; 8],
     text: &[u8],
+    msg_id: &[u8; 16],
     out: &mut [u8],
 ) -> Result<(usize, [u8; 16]), bitchat_node::Error> {
-    let msg_id = next_message_id();
     let reply = private_message::PrivateMessage {
-        message_id: &msg_id,
+        message_id: msg_id,
         content: text,
         extended: false,
     };
@@ -3375,12 +3535,22 @@ fn seal_text(
         )
     }) {
         Some(Ok(len)) => {
-            note_sent(*peer, &msg_id);
-            Ok((len, msg_id))
+            note_sent(*peer, msg_id);
+            Ok((len, *msg_id))
         }
         Some(Err(e)) => Err(e),
         None => Err(bitchat_node::Error::BufferTooSmall),
     }
+}
+
+/// [`seal_text_id`] with a freshly minted id.
+fn seal_text(
+    peer: &[u8; 8],
+    text: &[u8],
+    out: &mut [u8],
+) -> Result<(usize, [u8; 16]), bitchat_node::Error> {
+    let msg_id = next_message_id();
+    seal_text_id(peer, text, &msg_id, out)
 }
 
 fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId) -> Action {
@@ -3436,6 +3606,15 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
         id[..n].copy_from_slice(&header.sender[..n]);
         id
     });
+    // The sender's send stamp, from the header captured before the node touches the
+    // buffer (fragments keep the original frame's timestamp, so a reassembled set
+    // reports the true send time too). A received DM is shown at when it was WRITTEN,
+    // not when it drained out of the stash or landed on a late link — the same stamp the
+    // public path already shows (bench 2026-12-17: "yolo" ordered after "what").
+    let frame_ts = frame::decode(&frame[..received])
+        .ok()
+        .map(|header| header.timestamp)
+        .unwrap_or(0);
     if let Ok(header) = frame::decode(&frame[..received])
         && header.sender != node(|n| n.peer_id()).unwrap_or([0u8; 8])
     {
@@ -3601,7 +3780,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     Target::Dm(from),
                     from,
                     &text[..n],
-                    wall_ms(),
+                    if frame_ts != 0 { frame_ts } else { wall_ms() },
                     Some(id16(&message_id[..id_len])),
                 );
                 // Read receipt: only when the message actually appeared on the user's
@@ -4694,6 +4873,7 @@ async fn main(_spawner: Spawner) {
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.
     group_store_load();
     favourite_load();
+    peer_name_load();
     clock_load();
     p5!(
         "node: {} bytes of static RAM for the node (stack temporary included in that figure)",
@@ -4944,6 +5124,43 @@ fn console_command(text: &str) {
             "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | fav <peer-id-hex> | unfav <peer-id-hex> | favs | status | announce | help"
         ),
         "status" => console_status(),
+        "seqs" => {
+            // Diagnostic (#120's bench round): the order the screen's conversation actually
+            // has — each RAM line's seq, target and first text bytes in the order
+            // `conversation()` would walk it (arrival seq order), plus the flash index's
+            // seq range. A message displaying out of order means its seq is wrong; this
+            // says which one and by how much.
+            p5!("seqs: RAM ring in arrival order:");
+            UI_LOG.with(|log| {
+                let n = log.lines.len();
+                let mut lines: alloc::vec::Vec<&UiLine> = (0..n)
+                    .filter_map(|i| log.lines[(log.next + i) % n].as_ref())
+                    .collect();
+                lines.sort_by_key(|slot| slot.seq);
+                for slot in lines {
+                    let tag = match &slot.target {
+                        Target::Public => alloc::string::String::from("pub"),
+                        Target::Channel(t, l) => {
+                            alloc::format!("ch:{}", ascii(&t[..*l]))
+                        }
+                        Target::Dm(id) => alloc::format!("dm:{:02x}{:02x}", id[0], id[1]),
+                        Target::Group(g) => alloc::format!("gp:{:02x}{:02x}", g[0], g[1]),
+                    };
+                    p5!(
+                        "seqs: seq={} {} id={:016x} ts={} text={:?}",
+                        slot.seq,
+                        tag,
+                        slot.id,
+                        slot.ts,
+                        ascii(&slot.text[..slot.len.min(16)])
+                    );
+                }
+            });
+            MSG_INDEX.with(|ix| {
+                let seqs: alloc::vec::Vec<u32> = ix.0[..ix.1].iter().map(|l| l.seq).collect();
+                p5!("seqs: flash index ({}): {:?}", seqs.len(), seqs);
+            });
+        }
         "announce" => {
             ANNOUNCE_AFTER_SYNC.with(|f| *f = true);
             p5!("console: announce requested — it goes out on the next tick of a live link");
@@ -5374,8 +5591,24 @@ fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
         // undecryptable there, the relay floods it into dedup, and the outbound slot burns.
         // The last-heard link is proven by the peer's own traffic ([`PEER_LINK`]); without
         // fresh traffic, there is no path and the caller learns so.
+        //
+        // #120's bench round adds the second half of that test: "last heard" includes
+        // traffic that arrived RELAYED through the link, and a relayed arrival is not a
+        // path — the bench sent a DM to c1 the moment c1's direct link had died, the
+        // last-heard entry pointed at the phone's link (c1's frames had been arriving
+        // relayed through it), the c1-sealed frame went to the phone and died quietly,
+        // and because the queue accepted it the outbox never parked a copy: nothing
+        // re-sent when c1 came back. The fallback now answers only while the peer is
+        // still FRESH on the mesh (`peer_active`, the same 30 s window the peer table
+        // expires on) — a peer heard only through relays is tabled by its relayed
+        // announces, so multi-hop routing keeps working; a peer gone past the timeout
+        // has no path, and the caller parks.
         match peer_last_link(peer) {
-            Some(link) if s.up(link) => Some(link),
+            Some(link)
+                if s.up(link) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false) =>
+            {
+                Some(link)
+            }
             _ => None,
         }
     })
@@ -5409,6 +5642,11 @@ fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
 /// expired state. Monotonic (`boot_ms`), like every other lifetime here.
 const OUTBOX_TTL_MS: u64 = 60 * 60 * 1000;
 
+/// How long a sent-but-unacknowledged DM waits before the sweep re-sends it. The wait is
+/// what keeps a flapping link from flooding the receiver: within it the first copy is
+/// either on its way or its delivered receipt is about to retire the entry.
+const OUTBOX_RESEND_WAIT_MS: u64 = 60 * 1000;
+
 const OUTBOX_SLOTS: usize = 4;
 
 struct OutboxEntry {
@@ -5416,6 +5654,13 @@ struct OutboxEntry {
     peer: [u8; 8],
     len: usize,
     text: [u8; private_message::MAX_CONTENT],
+    /// The message id the last sealed send carried — all-zero when nothing has left yet.
+    /// A re-send REUSES it: the receiver keys its seen-id dedupe on the id, so a
+    /// retransmission is the same message, never a second bubble (#120's bench round,
+    /// where re-sealed retries showed one parked DM as four).
+    sent_id: [u8; 16],
+    /// When the last send left (`boot_ms`); the re-send throttle's other half.
+    sent_ms: u64,
 }
 
 // Heap, not .bss, on purpose: the outbox's ~1.1 KB as a static is .bss "straight off the
@@ -5440,28 +5685,30 @@ fn outbox_len() -> usize {
     outbox_with(|slots| slots.iter().filter(|e| e.is_some()).count())
 }
 
-/// Park a composed DM whose peer has no link or no session right now. The peer's own entry
-/// is replaced (the newest text wins); a full outbox drops its OLDEST entry — a full outbox
-/// says the peer is unreachable, not that the user stopped typing.
-fn outbox_park(peer: [u8; 8], text: &[u8]) {
+/// Park a DM as the at-least-once safety net every outgoing DM gets (#120's bench round):
+/// the entry lives until the DELIVERED receipt for its id retires it, or the TTL drops
+/// it. `sent_id` non-zero means the frame already left once (the direct send's seal — a
+/// session the peer has since rebooted away from seals a frame it can never open, and
+/// without this copy the message was lost while reading as sent); zero means nothing has
+/// left yet and the session-up flush sends it fresh. Entries APPEND — the old
+/// replace-the-peer's-entry rule silently lost every DM but the newest when two were
+/// parked in a row; a full table drops its oldest.
+fn outbox_park(peer: [u8; 8], text: &[u8], sent_id: [u8; 16], sent_ms: u64) {
     let len = text.len();
     outbox_with(|slots| {
-        let at = match slots
-            .iter()
-            .position(|e| matches!(e, Some(entry) if entry.peer == peer))
-        {
+        let at = match slots.iter().position(|e| e.is_none()) {
             Some(at) => at,
-            None => match slots.iter().position(|e| e.is_none()) {
-                Some(at) => at,
-                None => slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.is_some())
-                    .min_by_key(|(_, e)| e.as_ref().unwrap().queued_ms)
-                    .map(|(at, _)| at)
-                    .unwrap_or(0),
-            },
+            None => slots
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_some())
+                .min_by_key(|(_, e)| e.as_ref().unwrap().queued_ms)
+                .map(|(at, _)| at)
+                .unwrap_or(0),
         };
+        if slots[at].is_some() {
+            p5!("outbox: full — the oldest parked DM is dropped to make room");
+        }
         let mut stored = [0u8; private_message::MAX_CONTENT];
         stored[..len].copy_from_slice(text);
         slots[at] = Some(OutboxEntry {
@@ -5469,26 +5716,28 @@ fn outbox_park(peer: [u8; 8], text: &[u8]) {
             peer,
             len,
             text: stored,
+            sent_id,
+            sent_ms,
         });
     });
     p5!(
-        "outbox: parked a {} byte DM to {:02x?} ({} pending) — it leaves when a link and session carry the peer (#80)",
+        "outbox: parked a {} byte DM to {:02x?} ({} pending) — it retires on the delivered receipt (#80, #120)",
         len,
         peer,
         outbox_len()
     );
 }
 
-/// Try to send one parked DM on `link`, which `link_carrying` has just proven carries the
-/// peer. True when it left: sealed (which also `note_sent`s it for receipt tracking) and
-/// queued; a busy outbound slot or a dead session keeps the entry for the next retry.
-fn outbox_try_one(peer: [u8; 8], text: &[u8], link: LinkId) -> bool {
+/// Seal `text` to `peer` under message id `msg_id` and queue it on `link`. True when it
+/// left: sealed (which also `note_sent`s it for receipt tracking) and queued; a busy
+/// outbound slot or a dead session keeps the entry for the next retry.
+fn outbox_try_one(peer: [u8; 8], text: &[u8], msg_id: &[u8; 16], link: LinkId) -> bool {
     let mut frame = [0u8; OUT_BUF];
-    match seal_text(&peer, text, &mut frame) {
+    match seal_text_id(&peer, text, msg_id, &mut frame) {
         Ok((len, _)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
-                    "outbox: sent a parked {} byte DM to {:02x?} on the {} link (#80)",
+                    "outbox: sent a {} byte DM to {:02x?} on the {} link (#80)",
                     len,
                     peer,
                     link.label()
@@ -5510,49 +5759,68 @@ fn outbox_try_one(peer: [u8; 8], text: &[u8], link: LinkId) -> bool {
     }
 }
 
-/// Flush every parked DM for `peer` on the link that carries it (the session-just-up fast
-/// path; the sweep is the backstop).
+/// Send every parked DM for `peer` on the link that carries it (the session-just-up fast
+/// path; the sweep is the backstop). At-least-once (#120): a send does NOT remove its
+/// entry — the delivered receipt does — and a re-send reuses the entry's message id, so
+/// a receiver that already showed the first copy swallows the retransmission. A session
+/// that just (re)established is exactly why a previous send may have died unread: the
+/// flush re-sends regardless of the throttle, under the same id.
 fn outbox_flush_peer(peer: [u8; 8]) {
-    loop {
-        let next = outbox_with(|slots| {
-            slots.iter().find_map(|e| {
-                e.as_ref().filter(|entry| entry.peer == peer).map(|entry| {
-                    let mut text = [0u8; private_message::MAX_CONTENT];
-                    text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
-                    (text, entry.len)
-                })
-            })
-        });
-        let Some((text, len)) = next else {
-            return;
-        };
-        let Some(link) = link_carrying(peer) else {
-            return; // the link died between the trigger and here; the sweep retries
-        };
-        if !outbox_try_one(peer, &text[..len], link) {
-            return; // busy outbound slot or dead session: the sweep retries
-        }
-        outbox_with(|slots| {
-            if let Some(at) = slots.iter().position(|e| {
-                matches!(e, Some(entry) if entry.peer == peer && entry.text[..entry.len] == text[..len])
-            }) {
-                slots[at] = None;
+    let Some(link) = link_carrying(peer) else {
+        return; // no path right now; the sweep retries
+    };
+    let mut pending = [const { None }; OUTBOX_SLOTS];
+    outbox_with(|slots| {
+        for (at, entry) in slots.iter().enumerate() {
+            if let Some(entry) = entry
+                && entry.peer == peer
+            {
+                let mut text = [0u8; private_message::MAX_CONTENT];
+                text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
+                pending[at] = Some((text, entry.len, entry.sent_id));
             }
-        });
+        }
+    });
+    for (at, slot) in pending.into_iter().enumerate() {
+        let Some((text, len, sent_id)) = slot else {
+            continue;
+        };
+        let fresh = sent_id == [0u8; 16];
+        let id = if fresh { next_message_id() } else { sent_id };
+        if outbox_try_one(peer, &text[..len], &id, link) {
+            outbox_with(|slots| {
+                if let Some(entry) = slots[at].as_mut().filter(|e| e.peer == peer) {
+                    entry.sent_id = id;
+                    entry.sent_ms = boot_ms();
+                }
+            });
+        }
     }
 }
 
-/// Drop expired entries, then try every survivor whose peer a link now carries. Called from
-/// the status tick (10 s) — the backstop behind the session-up flush.
+/// Retire delivered entries, drop expired ones, then re-send survivors whose wait has
+/// elapsed and whose peer a link now carries. Called from the status tick (10 s) — the
+/// backstop behind the session-up flush. At-least-once (#120): an entry leaves the table
+/// only on its delivered receipt (the receiver opened the message) or the TTL; a send
+/// that died unread — a stale seal against a peer that rebooted, a link that dropped
+/// mid-flight — re-sends after [`OUTBOX_RESEND_WAIT_MS`], under the SAME message id, so
+/// the receiver's seen-id dedupe never shows it twice.
 fn outbox_sweep() {
     let now = boot_ms();
     outbox_with(|slots| {
         for slot in slots.iter_mut() {
-            if let Some(entry) = slot
-                && now.saturating_sub(entry.queued_ms) > OUTBOX_TTL_MS
-            {
+            let Some(entry) = slot else { continue };
+            if now.saturating_sub(entry.queued_ms) > OUTBOX_TTL_MS {
                 p5!(
                     "outbox: a DM to {:02x?} expired after an hour of retries — dropped (#80)",
+                    entry.peer
+                );
+                *slot = None;
+            } else if entry.sent_id != [0u8; 16]
+                && status_of(entry.peer, &id_hash(&entry.sent_id)) >= 2
+            {
+                p5!(
+                    "outbox: a DM to {:02x?} was delivered — the entry retires (#120)",
                     entry.peer
                 );
                 *slot = None;
@@ -5561,26 +5829,33 @@ fn outbox_sweep() {
     });
     // Copy the survivors out first: sending takes the node and OUTBOUND locks, which must not
     // nest inside OUTBOX_PARK.
-    let mut pending = [None; OUTBOX_SLOTS];
+    let mut pending = [const { None }; OUTBOX_SLOTS];
     outbox_with(|slots| {
         for (at, entry) in slots.iter().enumerate() {
             if let Some(entry) = entry {
                 let mut text = [0u8; private_message::MAX_CONTENT];
                 text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
-                pending[at] = Some((entry.peer, text, entry.len));
+                pending[at] = Some((text, entry.len, entry.sent_id, entry.sent_ms, entry.peer));
             }
         }
     });
-    for (peer, text, len) in pending.into_iter().flatten() {
+    for (at, slot) in pending.into_iter().enumerate() {
+        let Some((text, len, sent_id, sent_ms, peer)) = slot else {
+            continue;
+        };
+        if sent_id != [0u8; 16] && now.saturating_sub(sent_ms) < OUTBOX_RESEND_WAIT_MS {
+            continue; // in flight: the receipt has time to come back
+        }
         let Some(link) = link_carrying(peer) else {
             continue;
         };
-        if outbox_try_one(peer, &text[..len], link) {
+        let fresh = sent_id == [0u8; 16];
+        let id = if fresh { next_message_id() } else { sent_id };
+        if outbox_try_one(peer, &text[..len], &id, link) {
             outbox_with(|slots| {
-                if let Some(at) = slots.iter().position(|e| {
-                    matches!(e, Some(entry) if entry.peer == peer && entry.text[..entry.len] == text[..len])
-                }) {
-                    slots[at] = None;
+                if let Some(entry) = slots[at].as_mut().filter(|e| e.peer == peer) {
+                    entry.sent_id = id;
+                    entry.sent_ms = boot_ms();
                 }
             });
         }
@@ -5597,10 +5872,10 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
     let text = &body.as_bytes()[..end];
     let Some(link) = link_carrying(peer) else {
         // #80 step 1: park instead of losing. The echo still happens (upstream shows such a
-        // message as NotSentYet); the sweep or the session-up flush re-seals and sends it.
-        // The echoed line carries no message id, so its checkmark stays dark grey — the
-        // receipt only attaches to a sealed id, and the re-seal mints a fresh one.
-        outbox_park(peer, text);
+        // message as NotSentYet); the sweep or the session-up flush sends it. The echoed
+        // line carries no message id, so its checkmark stays dark grey — the receipt only
+        // attaches to a sealed id, and the flush mints one when it sends.
+        outbox_park(peer, text, [0u8; 16], 0);
         console_echo_id(Target::Dm(peer), &body[..end], None);
         return;
     };
@@ -5614,12 +5889,18 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
                     peer,
                     link.label()
                 );
+                // At-least-once (#120): the outbox keeps a copy under this id until the
+                // delivered receipt retires it — a frame sealed on a session the peer has
+                // since rebooted away from is undecryptable there and would otherwise be
+                // lost while reading as sent. A re-send reuses the id, so a receiver that
+                // already showed the first copy never shows it twice.
+                outbox_park(peer, text, msg_id, boot_ms());
                 console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 // The outbound slot is busy — parking beats refusing: the sweep sends this
                 // once the slot frees (#80). The already-sealed id is burned (its re-seal
                 // mints a fresh one), so the echoed line has no receipt tracking.
-                outbox_park(peer, text);
+                outbox_park(peer, text, [0u8; 16], 0);
                 p5!("console: the outbound slot is busy — the DM is parked in the outbox (#80)");
                 console_echo_id(Target::Dm(peer), &body[..end], None);
             }
@@ -5627,7 +5908,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
         Err(e) => {
             // A link without a session: park (#80) — the session-up flush or the sweep
             // re-seals and sends once the session exists.
-            outbox_park(peer, text);
+            outbox_park(peer, text, [0u8; 16], 0);
             p5!(
                 "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox (#80)",
                 peer,
@@ -5677,12 +5958,18 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
                     peer,
                     link.label()
                 );
+                // At-least-once (#120), same as the UI's send path.
+                outbox_park(peer, &body.as_bytes()[..end], msg_id, boot_ms());
                 console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
+                outbox_park(peer, &body.as_bytes()[..end], [0u8; 16], 0);
             }
         }
-        Err(e) => p5!("console: could not seal the DM: {:?}", e),
+        Err(e) => {
+            p5!("console: could not seal the DM: {:?}", e);
+            outbox_park(peer, &body.as_bytes()[..end], [0u8; 16], 0);
+        }
     }
 }
 
@@ -5881,6 +6168,56 @@ fn rooms() -> alloc::vec::Vec<(Target, alloc::string::String, alloc::string::Str
         };
         out.push((Target::Group(id), label, detail));
     }
+    // #120: a peer we pinned or chatted with stays openable after it goes offline — the
+    // live table forgets it within 30 s, but the favourite pin and the message log do
+    // not. Offline favourites first (pinned order), then the DMs the message log
+    // remembers (recents), so opening one shows the restored history and a send parks in
+    // the outbox for the peer's return.
+    let fav_ids: alloc::vec::Vec<[u8; 8]> = FAVOURITES.with(|f| f.0[..f.1].to_vec());
+    for id in fav_ids {
+        if !dm_listed(&out, &id) {
+            out.push((
+                Target::Dm(id),
+                peer_display_label(id),
+                String::from("offline"),
+            ));
+        }
+    }
+    let mut recents: alloc::vec::Vec<([u8; 8], u32)> = alloc::vec::Vec::new();
+    UI_LOG.with(|log| {
+        for slot in log.lines.iter().flatten() {
+            if let Target::Dm(id) = slot.target {
+                recents_upsert(&mut recents, id, slot.seq);
+            }
+        }
+    });
+    let mut buffer = [0u8; MSGREC_LEN];
+    MSG_INDEX.with(|ix| {
+        for loc in ix.0[..ix.1].iter() {
+            let Some(read) = MSG_LOG.with(|slot| {
+                slot.as_mut()
+                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
+            }) else {
+                continue;
+            };
+            let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
+                continue;
+            };
+            if let Target::Dm(id) = line.target {
+                recents_upsert(&mut recents, id, line.seq);
+            }
+        }
+    });
+    recents.sort_by_key(|&(_, seq)| core::cmp::Reverse(seq));
+    for (id, _) in recents {
+        if !dm_listed(&out, &id) {
+            out.push((
+                Target::Dm(id),
+                peer_display_label(id),
+                String::from("recent"),
+            ));
+        }
+    }
     out.truncate(ROOM_ROWS);
     // Newest first: #PUBLIC stays pinned on top, everything else sorts by last activity,
     // newest at the top; never-active rooms keep their relative order at the bottom (the sort
@@ -5968,33 +6305,38 @@ fn ui_draw_log(
 /// newest-first and returned in ASCENDING order so a rank maps to chronological
 /// position: ranks `0..hist_n` are flash, ranks `hist_n..total` are the RAM ring's
 /// matching lines. Returns the rank table, the flash count, and the conversation's total.
-fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
+fn conversation_ranks() -> ([(u32, u32, u32); MSG_INDEX_SLOTS], usize, usize) {
     let selected = SELECTED.with(|s| *s);
-    let (ram_matching, oldest_overall) = UI_LOG.with(|log| {
-        let m = log
-            .lines
-            .iter()
-            .flatten()
-            .filter(|slot| slot.target == selected)
-            .count();
-        let oldest = log
-            .lines
-            .iter()
-            .flatten()
-            .map(|slot| slot.seq)
-            .min()
-            .unwrap_or(u32::MAX);
-        (m, oldest)
+    // The ring's payload seqs, so history records that are already live in the ring are
+    // matched exactly — the old header-seq-vs-payload-seq comparison (`loc.seq >=
+    // oldest`) skipped repersisted records whose header seq had grown past the ring's
+    // oldest line while their line was nowhere in it (history lost), and kept records
+    // whose line WAS in the ring when the header/payload seqs drifted apart.
+    let mut ram_seqs = [0u32; 12];
+    let mut ram_n = 0usize;
+    let ram_matching = UI_LOG.with(|log| {
+        let mut m = 0usize;
+        for slot in log.lines.iter().flatten() {
+            if slot.target == selected {
+                m += 1;
+            }
+            if ram_n < ram_seqs.len() {
+                ram_seqs[ram_n] = slot.seq;
+                ram_n += 1;
+            }
+        }
+        m
     });
     let mut buffer = [0u8; MSGREC_LEN];
-    let mut entries = [(0u32, 0u32); MSG_INDEX_SLOTS];
+    // (payload ts, payload seq, flash offset): the conversation orders by the message's
+    // send time, so the history ranks must too — a header-seq order put a receipt-bumped
+    // old line after newer ones and a late-arriving (parked, then drained) message stayed
+    // at its arrival position instead of where it was written.
+    let mut entries = [(0u32, 0u32, 0u32); MSG_INDEX_SLOTS];
     let hist_n = {
         let mut n = 0usize;
         MSG_INDEX.with(|ix| {
             for loc in ix.0[..ix.1].iter().rev() {
-                if loc.seq >= oldest_overall || entries[..n].iter().any(|(s, _)| *s == loc.seq) {
-                    continue;
-                }
                 let Some(read) = MSG_LOG.with(|slot| {
                     slot.as_mut()
                         .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
@@ -6004,13 +6346,24 @@ fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
                 let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
                     continue;
                 };
-                if line.target == selected {
-                    entries[n] = (read.seq, read.at);
+                if line.target != selected {
+                    continue;
+                }
+                // Newest record first: the first entry per line seq carries that line's
+                // newest receipt state, and every later copy is a repersist bump.
+                if ram_seqs[..ram_n].contains(&line.seq)
+                    || entries[..n].iter().any(|(_, s, _)| *s == line.seq)
+                {
+                    continue;
+                }
+                if n < entries.len() {
+                    entries[n] = (line.ts, line.seq, read.at);
                     n += 1;
                 }
             }
         });
-        entries[..n].reverse();
+        // Oldest first for the rank walk, by send time (seq only breaks same-second ties).
+        entries[..n].sort_by_key(|&(ts, seq, _)| (ts, seq));
         n
     };
     (entries, hist_n, ram_matching + hist_n)
@@ -6024,7 +6377,7 @@ fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
 fn rank_talk(
     rank: usize,
     hist_n: usize,
-    entries: &[(u32, u32); MSG_INDEX_SLOTS],
+    entries: &[(u32, u32, u32); MSG_INDEX_SLOTS],
     buffer: &mut [u8; MSGREC_LEN],
     ram_talks: &mut Option<alloc::vec::Vec<Talk>>,
     layout: &cyd_ui::Layout,
@@ -6032,7 +6385,7 @@ fn rank_talk(
     let selected = SELECTED.with(|s| *s);
     let ours = OUR_PEER.with(|p| *p);
     if rank < hist_n {
-        let (_seq, at) = entries[rank];
+        let (_ts, _seq, at) = entries[rank];
         let read =
             MSG_LOG.with(|slot| slot.as_mut().and_then(|log| log.read_at(at, buffer).ok()))?;
         let (line, _, _) = msgrec_decode(&buffer[..read.len as usize])?;
@@ -6059,7 +6412,7 @@ fn rank_talk(
 /// the old estimate (`total - visible`) overshoot the deepest scroll, and a shorter old
 /// message let one scroll step absorb two — the bench's missing 2/4 page (#123).
 fn first_page_len(
-    entries: &[(u32, u32); MSG_INDEX_SLOTS],
+    entries: &[(u32, u32, u32); MSG_INDEX_SLOTS],
     hist_n: usize,
     total: usize,
     layout: &cyd_ui::Layout,
@@ -6414,7 +6767,11 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
             .filter_map(|i| log.lines[(log.next + i) % n].as_ref())
             .filter(|slot| slot.target == selected)
             .collect();
-        matching.sort_by_key(|slot| slot.seq);
+        // Send order (the message's own timestamp), not arrival order: a DM that sat
+        // parked through a session gap and drained late must sort where it was WRITTEN,
+        // not where it finally arrived (bench 2026-12-17: "yolo" above "what" although it
+        // was sent before it). The seq only breaks same-second ties.
+        matching.sort_by_key(|slot| (slot.ts, slot.seq));
         for slot in matching {
             v.push(line_to_talk(slot, layout, selected, ours));
         }
@@ -8530,6 +8887,17 @@ async fn status_loop() {
         // Same debounce for the favourites (console `fav`/`unfav`).
         if FAVOURITES_DIRTY.swap(false, Ordering::SeqCst) {
             favourite_save();
+        }
+        // #120: the live peer table forgets a peer 30 s after its last word; cache the
+        // names it announced so the conversation list can still show them. Same debounce
+        // as the favourites: merge on every tick, flash only when something changed.
+        node(|n| {
+            for (id, nick) in n.peers() {
+                peer_name_note(id, nick);
+            }
+        });
+        if PEER_NAMES_DIRTY.swap(false, Ordering::SeqCst) {
+            peer_name_save();
         }
         // Persist the wall clock every tick while synced, so a reboot resumes the real-time
         // line (#28).
