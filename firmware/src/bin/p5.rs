@@ -3467,7 +3467,37 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     });
                 }
                 let sender = sender_id;
-                if matches!(reason, bitchat_node::Ignored::DecryptFailed)
+                // Which peer's traffic is being refused, against which sessions — the #16
+                // diagnostic that was missing: "NoSession" alone cannot say whether the
+                // sender's session evaporated, was never adopted, or belongs to the other
+                // link's peer. The stash/dial lines below only fire when throttling allows.
+                p5!(
+                    "noise: 0x11 refused ({:?}) from {:02x?} — sessions={} {:?} stash={}",
+                    reason,
+                    sender,
+                    node(|n| n.session_count()).unwrap_or(0),
+                    node(|n| n.session_peer_ids()),
+                    STASH.with(|s| {
+                        s.as_ref()
+                            .map_or(0, |s| s.len.iter().filter(|&&l| l > 0).count())
+                    }),
+                );
+                // A DecryptFailed only proves the session is stale when the frame is *newer*
+                // than the session. A frame replayed from the stash was by construction
+                // encrypted before the current session existed (it was parked while we had
+                // none, or under a dead older one), so its failure says nothing about the
+                // session we just established — dropping it here killed the fresh session,
+                // re-armed the re-handshake, and the drain re-refused the next parked frame:
+                // a livelock that kept c2 refusing every DM the phone sent (#16, measured
+                // 2026-12-15: `DecryptFailed → sessions=2 → drop → NoSession → sessions=1`
+                // in three consecutive lines). Replayed frames drop the frame, not the
+                // session; a genuinely stale session still trips this on a *live* frame.
+                if DRAINING.with(|d| *d) {
+                    p5!(
+                        "noise: refusing a replayed frame ({:?}) — the session is newer than this frame, keeping it (#16)",
+                        reason
+                    );
+                } else if matches!(reason, bitchat_node::Ignored::DecryptFailed)
                     && let Some(peer) = sender
                 {
                     let dropped = node(|n| n.drop_session(&peer)).unwrap_or(false);
