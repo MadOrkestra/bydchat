@@ -3490,20 +3490,17 @@ fn next_message_id() -> [u8; 16] {
     msg_id
 }
 
-/// Seal `text` as a text private message to `peer`, into `out`.
-///
-/// One implementation for both directions we send in: the echo of a received message and the
-/// [`TEST_DM`] the bench uses to originate one. The frame it produces is a whole `0x11`; whether
-/// it fits one ATT write or needs fragments is the transport's business (`plan_outbound`), not
-/// this function's.
-fn seal_text(
+/// Seal `text` as a text private message to `peer`, into `out`, under the message id
+/// `msg_id` — a re-send passes the id it was first sealed with, so the receiver's
+/// seen-id dedupe treats the retransmission as the same message (#120's bench round).
+fn seal_text_id(
     peer: &[u8; 8],
     text: &[u8],
+    msg_id: &[u8; 16],
     out: &mut [u8],
 ) -> Result<(usize, [u8; 16]), bitchat_node::Error> {
-    let msg_id = next_message_id();
     let reply = private_message::PrivateMessage {
-        message_id: &msg_id,
+        message_id: msg_id,
         content: text,
         extended: false,
     };
@@ -3525,12 +3522,22 @@ fn seal_text(
         )
     }) {
         Some(Ok(len)) => {
-            note_sent(*peer, &msg_id);
-            Ok((len, msg_id))
+            note_sent(*peer, msg_id);
+            Ok((len, *msg_id))
         }
         Some(Err(e)) => Err(e),
         None => Err(bitchat_node::Error::BufferTooSmall),
     }
+}
+
+/// [`seal_text_id`] with a freshly minted id.
+fn seal_text(
+    peer: &[u8; 8],
+    text: &[u8],
+    out: &mut [u8],
+) -> Result<(usize, [u8; 16]), bitchat_node::Error> {
+    let msg_id = next_message_id();
+    seal_text_id(peer, text, &msg_id, out)
 }
 
 fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId) -> Action {
@@ -5576,6 +5583,11 @@ fn console_echo_id(target: Target, body: &str, id: Option<[u8; 16]>) {
 /// expired state. Monotonic (`boot_ms`), like every other lifetime here.
 const OUTBOX_TTL_MS: u64 = 60 * 60 * 1000;
 
+/// How long a sent-but-unacknowledged DM waits before the sweep re-sends it. The wait is
+/// what keeps a flapping link from flooding the receiver: within it the first copy is
+/// either on its way or its delivered receipt is about to retire the entry.
+const OUTBOX_RESEND_WAIT_MS: u64 = 60 * 1000;
+
 const OUTBOX_SLOTS: usize = 4;
 
 struct OutboxEntry {
@@ -5583,6 +5595,13 @@ struct OutboxEntry {
     peer: [u8; 8],
     len: usize,
     text: [u8; private_message::MAX_CONTENT],
+    /// The message id the last sealed send carried — all-zero when nothing has left yet.
+    /// A re-send REUSES it: the receiver keys its seen-id dedupe on the id, so a
+    /// retransmission is the same message, never a second bubble (#120's bench round,
+    /// where re-sealed retries showed one parked DM as four).
+    sent_id: [u8; 16],
+    /// When the last send left (`boot_ms`); the re-send throttle's other half.
+    sent_ms: u64,
 }
 
 // Heap, not .bss, on purpose: the outbox's ~1.1 KB as a static is .bss "straight off the
@@ -5607,28 +5626,30 @@ fn outbox_len() -> usize {
     outbox_with(|slots| slots.iter().filter(|e| e.is_some()).count())
 }
 
-/// Park a composed DM whose peer has no link or no session right now. The peer's own entry
-/// is replaced (the newest text wins); a full outbox drops its OLDEST entry — a full outbox
-/// says the peer is unreachable, not that the user stopped typing.
-fn outbox_park(peer: [u8; 8], text: &[u8]) {
+/// Park a DM as the at-least-once safety net every outgoing DM gets (#120's bench round):
+/// the entry lives until the DELIVERED receipt for its id retires it, or the TTL drops
+/// it. `sent_id` non-zero means the frame already left once (the direct send's seal — a
+/// session the peer has since rebooted away from seals a frame it can never open, and
+/// without this copy the message was lost while reading as sent); zero means nothing has
+/// left yet and the session-up flush sends it fresh. Entries APPEND — the old
+/// replace-the-peer's-entry rule silently lost every DM but the newest when two were
+/// parked in a row; a full table drops its oldest.
+fn outbox_park(peer: [u8; 8], text: &[u8], sent_id: [u8; 16], sent_ms: u64) {
     let len = text.len();
     outbox_with(|slots| {
-        let at = match slots
-            .iter()
-            .position(|e| matches!(e, Some(entry) if entry.peer == peer))
-        {
+        let at = match slots.iter().position(|e| e.is_none()) {
             Some(at) => at,
-            None => match slots.iter().position(|e| e.is_none()) {
-                Some(at) => at,
-                None => slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.is_some())
-                    .min_by_key(|(_, e)| e.as_ref().unwrap().queued_ms)
-                    .map(|(at, _)| at)
-                    .unwrap_or(0),
-            },
+            None => slots
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.is_some())
+                .min_by_key(|(_, e)| e.as_ref().unwrap().queued_ms)
+                .map(|(at, _)| at)
+                .unwrap_or(0),
         };
+        if slots[at].is_some() {
+            p5!("outbox: full — the oldest parked DM is dropped to make room");
+        }
         let mut stored = [0u8; private_message::MAX_CONTENT];
         stored[..len].copy_from_slice(text);
         slots[at] = Some(OutboxEntry {
@@ -5636,26 +5657,28 @@ fn outbox_park(peer: [u8; 8], text: &[u8]) {
             peer,
             len,
             text: stored,
+            sent_id,
+            sent_ms,
         });
     });
     p5!(
-        "outbox: parked a {} byte DM to {:02x?} ({} pending) — it leaves when a link and session carry the peer (#80)",
+        "outbox: parked a {} byte DM to {:02x?} ({} pending) — it retires on the delivered receipt (#80, #120)",
         len,
         peer,
         outbox_len()
     );
 }
 
-/// Try to send one parked DM on `link`, which `link_carrying` has just proven carries the
-/// peer. True when it left: sealed (which also `note_sent`s it for receipt tracking) and
-/// queued; a busy outbound slot or a dead session keeps the entry for the next retry.
-fn outbox_try_one(peer: [u8; 8], text: &[u8], link: LinkId) -> bool {
+/// Seal `text` to `peer` under message id `msg_id` and queue it on `link`. True when it
+/// left: sealed (which also `note_sent`s it for receipt tracking) and queued; a busy
+/// outbound slot or a dead session keeps the entry for the next retry.
+fn outbox_try_one(peer: [u8; 8], text: &[u8], msg_id: &[u8; 16], link: LinkId) -> bool {
     let mut frame = [0u8; OUT_BUF];
-    match seal_text(&peer, text, &mut frame) {
+    match seal_text_id(&peer, text, msg_id, &mut frame) {
         Ok((len, _)) => {
             if queue_outbound(link, peer, &frame[..len]) {
                 p5!(
-                    "outbox: sent a parked {} byte DM to {:02x?} on the {} link (#80)",
+                    "outbox: sent a {} byte DM to {:02x?} on the {} link (#80)",
                     len,
                     peer,
                     link.label()
@@ -5677,49 +5700,68 @@ fn outbox_try_one(peer: [u8; 8], text: &[u8], link: LinkId) -> bool {
     }
 }
 
-/// Flush every parked DM for `peer` on the link that carries it (the session-just-up fast
-/// path; the sweep is the backstop).
+/// Send every parked DM for `peer` on the link that carries it (the session-just-up fast
+/// path; the sweep is the backstop). At-least-once (#120): a send does NOT remove its
+/// entry — the delivered receipt does — and a re-send reuses the entry's message id, so
+/// a receiver that already showed the first copy swallows the retransmission. A session
+/// that just (re)established is exactly why a previous send may have died unread: the
+/// flush re-sends regardless of the throttle, under the same id.
 fn outbox_flush_peer(peer: [u8; 8]) {
-    loop {
-        let next = outbox_with(|slots| {
-            slots.iter().find_map(|e| {
-                e.as_ref().filter(|entry| entry.peer == peer).map(|entry| {
-                    let mut text = [0u8; private_message::MAX_CONTENT];
-                    text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
-                    (text, entry.len)
-                })
-            })
-        });
-        let Some((text, len)) = next else {
-            return;
-        };
-        let Some(link) = link_carrying(peer) else {
-            return; // the link died between the trigger and here; the sweep retries
-        };
-        if !outbox_try_one(peer, &text[..len], link) {
-            return; // busy outbound slot or dead session: the sweep retries
-        }
-        outbox_with(|slots| {
-            if let Some(at) = slots.iter().position(|e| {
-                matches!(e, Some(entry) if entry.peer == peer && entry.text[..entry.len] == text[..len])
-            }) {
-                slots[at] = None;
+    let Some(link) = link_carrying(peer) else {
+        return; // no path right now; the sweep retries
+    };
+    let mut pending = [const { None }; OUTBOX_SLOTS];
+    outbox_with(|slots| {
+        for (at, entry) in slots.iter().enumerate() {
+            if let Some(entry) = entry
+                && entry.peer == peer
+            {
+                let mut text = [0u8; private_message::MAX_CONTENT];
+                text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
+                pending[at] = Some((text, entry.len, entry.sent_id));
             }
-        });
+        }
+    });
+    for (at, slot) in pending.into_iter().enumerate() {
+        let Some((text, len, sent_id)) = slot else {
+            continue;
+        };
+        let fresh = sent_id == [0u8; 16];
+        let id = if fresh { next_message_id() } else { sent_id };
+        if outbox_try_one(peer, &text[..len], &id, link) {
+            outbox_with(|slots| {
+                if let Some(entry) = slots[at].as_mut().filter(|e| e.peer == peer) {
+                    entry.sent_id = id;
+                    entry.sent_ms = boot_ms();
+                }
+            });
+        }
     }
 }
 
-/// Drop expired entries, then try every survivor whose peer a link now carries. Called from
-/// the status tick (10 s) — the backstop behind the session-up flush.
+/// Retire delivered entries, drop expired ones, then re-send survivors whose wait has
+/// elapsed and whose peer a link now carries. Called from the status tick (10 s) — the
+/// backstop behind the session-up flush. At-least-once (#120): an entry leaves the table
+/// only on its delivered receipt (the receiver opened the message) or the TTL; a send
+/// that died unread — a stale seal against a peer that rebooted, a link that dropped
+/// mid-flight — re-sends after [`OUTBOX_RESEND_WAIT_MS`], under the SAME message id, so
+/// the receiver's seen-id dedupe never shows it twice.
 fn outbox_sweep() {
     let now = boot_ms();
     outbox_with(|slots| {
         for slot in slots.iter_mut() {
-            if let Some(entry) = slot
-                && now.saturating_sub(entry.queued_ms) > OUTBOX_TTL_MS
-            {
+            let Some(entry) = slot else { continue };
+            if now.saturating_sub(entry.queued_ms) > OUTBOX_TTL_MS {
                 p5!(
                     "outbox: a DM to {:02x?} expired after an hour of retries — dropped (#80)",
+                    entry.peer
+                );
+                *slot = None;
+            } else if entry.sent_id != [0u8; 16]
+                && status_of(entry.peer, &id_hash(&entry.sent_id)) >= 2
+            {
+                p5!(
+                    "outbox: a DM to {:02x?} was delivered — the entry retires (#120)",
                     entry.peer
                 );
                 *slot = None;
@@ -5728,26 +5770,33 @@ fn outbox_sweep() {
     });
     // Copy the survivors out first: sending takes the node and OUTBOUND locks, which must not
     // nest inside OUTBOX_PARK.
-    let mut pending = [None; OUTBOX_SLOTS];
+    let mut pending = [const { None }; OUTBOX_SLOTS];
     outbox_with(|slots| {
         for (at, entry) in slots.iter().enumerate() {
             if let Some(entry) = entry {
                 let mut text = [0u8; private_message::MAX_CONTENT];
                 text[..entry.len].copy_from_slice(&entry.text[..entry.len]);
-                pending[at] = Some((entry.peer, text, entry.len));
+                pending[at] = Some((text, entry.len, entry.sent_id, entry.sent_ms, entry.peer));
             }
         }
     });
-    for (peer, text, len) in pending.into_iter().flatten() {
+    for (at, slot) in pending.into_iter().enumerate() {
+        let Some((text, len, sent_id, sent_ms, peer)) = slot else {
+            continue;
+        };
+        if sent_id != [0u8; 16] && now.saturating_sub(sent_ms) < OUTBOX_RESEND_WAIT_MS {
+            continue; // in flight: the receipt has time to come back
+        }
         let Some(link) = link_carrying(peer) else {
             continue;
         };
-        if outbox_try_one(peer, &text[..len], link) {
+        let fresh = sent_id == [0u8; 16];
+        let id = if fresh { next_message_id() } else { sent_id };
+        if outbox_try_one(peer, &text[..len], &id, link) {
             outbox_with(|slots| {
-                if let Some(at) = slots.iter().position(|e| {
-                    matches!(e, Some(entry) if entry.peer == peer && entry.text[..entry.len] == text[..len])
-                }) {
-                    slots[at] = None;
+                if let Some(entry) = slots[at].as_mut().filter(|e| e.peer == peer) {
+                    entry.sent_id = id;
+                    entry.sent_ms = boot_ms();
                 }
             });
         }
@@ -5764,10 +5813,10 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
     let text = &body.as_bytes()[..end];
     let Some(link) = link_carrying(peer) else {
         // #80 step 1: park instead of losing. The echo still happens (upstream shows such a
-        // message as NotSentYet); the sweep or the session-up flush re-seals and sends it.
-        // The echoed line carries no message id, so its checkmark stays dark grey — the
-        // receipt only attaches to a sealed id, and the re-seal mints a fresh one.
-        outbox_park(peer, text);
+        // message as NotSentYet); the sweep or the session-up flush sends it. The echoed
+        // line carries no message id, so its checkmark stays dark grey — the receipt only
+        // attaches to a sealed id, and the flush mints one when it sends.
+        outbox_park(peer, text, [0u8; 16], 0);
         console_echo_id(Target::Dm(peer), &body[..end], None);
         return;
     };
@@ -5781,12 +5830,18 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
                     peer,
                     link.label()
                 );
+                // At-least-once (#120): the outbox keeps a copy under this id until the
+                // delivered receipt retires it — a frame sealed on a session the peer has
+                // since rebooted away from is undecryptable there and would otherwise be
+                // lost while reading as sent. A re-send reuses the id, so a receiver that
+                // already showed the first copy never shows it twice.
+                outbox_park(peer, text, msg_id, boot_ms());
                 console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 // The outbound slot is busy — parking beats refusing: the sweep sends this
                 // once the slot frees (#80). The already-sealed id is burned (its re-seal
                 // mints a fresh one), so the echoed line has no receipt tracking.
-                outbox_park(peer, text);
+                outbox_park(peer, text, [0u8; 16], 0);
                 p5!("console: the outbound slot is busy — the DM is parked in the outbox (#80)");
                 console_echo_id(Target::Dm(peer), &body[..end], None);
             }
@@ -5794,7 +5849,7 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
         Err(e) => {
             // A link without a session: park (#80) — the session-up flush or the sweep
             // re-seals and sends once the session exists.
-            outbox_park(peer, text);
+            outbox_park(peer, text, [0u8; 16], 0);
             p5!(
                 "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox (#80)",
                 peer,
@@ -5844,12 +5899,18 @@ fn console_dm(body: &str, named: Option<LinkRole>) {
                     peer,
                     link.label()
                 );
+                // At-least-once (#120), same as the UI's send path.
+                outbox_park(peer, &body.as_bytes()[..end], msg_id, boot_ms());
                 console_echo_id(Target::Dm(peer), &body[..end], Some(msg_id));
             } else {
                 p5!("console: a frame is already queued — wait for it to leave");
+                outbox_park(peer, &body.as_bytes()[..end], [0u8; 16], 0);
             }
         }
-        Err(e) => p5!("console: could not seal the DM: {:?}", e),
+        Err(e) => {
+            p5!("console: could not seal the DM: {:?}", e);
+            outbox_park(peer, &body.as_bytes()[..end], [0u8; 16], 0);
+        }
     }
 }
 
