@@ -16,8 +16,10 @@
 //!
 //! # The design, locked (2026-12-14)
 //!
-//! * **Header** (22 px): the conversation's own name, elided to `PANEL_W - HEADER_MARK_W - 8`,
-//!   with an **unread dot** in the marker slot when another conversation has messages waiting.
+//! * **Header** (22 px): the conversation's own name, elided to the mark slot; an
+//!   **unread dot** in the mark slot when another conversation has messages waiting, and
+//!   the `(active/total)` discovered-users count flush right, left of nothing (#77) — the
+//!   dot sits between the name and the count.
 //!   Tapping anywhere on the header opens the dropdown. No product name, no status text — the
 //!   header says where you are, whether something is waiting, and is the way to go elsewhere.
 //! * **Unread**: the header dot says *something* is waiting; the dropdown says *which*
@@ -575,6 +577,46 @@ fn count_text(count: Option<(usize, usize)>) -> alloc::string::String {
     }
 }
 
+/// The header's right block (#77): the `(active/total)` count flush right — an 8 px margin,
+/// mirroring the name's left edge, inside the 1 px frame — and the unread mark's slot to
+/// the count's left. The block's width follows the count's text, so both header painters
+/// must derive it from this one helper: a status refresh computing a different block than
+/// the full paint would draw the count on top of the mark. Returns the mark's slot and the
+/// count's left edge.
+fn header_right_block(layout: &Layout, count_str: &str) -> (R, i32) {
+    let count_x = layout.header.right() - 1 - 8 - measure(count_str);
+    let mark = R::new(
+        count_x - (HEADER_MARK_W - 1),
+        layout.header.y + 1,
+        HEADER_MARK_W - 1,
+        layout.header.h - 2,
+    );
+    (mark, count_x)
+}
+
+/// The room name's available width when the mark slot starts at `mark_x`: a 4 px gap
+/// between the name's possible end and the slot.
+fn header_name_avail(mark_x: i32) -> i32 {
+    (mark_x - 4 - (DROPDOWN_PAD + 6)).max(0)
+}
+
+/// The region a status refresh clears before the count and the mark are repainted (#77):
+/// from the smaller of the two name ends — the new geometry's and the one on screen,
+/// whose block followed the previous count's width — to the frame's inside right edge.
+/// Starting at the smaller end covers the old count's wider region exactly, in both
+/// directions of a width change, without erasing a name pixel the redraw does not
+/// restore. The 1 px frame is not touched.
+fn header_status_clear(layout: &Layout, name_end: i32, prev_name_end: i32) -> R {
+    let from = name_end.min(prev_name_end);
+    let to = layout.header.right() - 1;
+    R::new(
+        from,
+        layout.header.y + 1,
+        (to - from).max(0),
+        layout.header.h - 2,
+    )
+}
+
 /// Split `text` into lines that each fit `max_w` in the body font, breaking on spaces (and
 /// hard-breaking a word longer than a whole line). Empty input yields one empty line.
 /// Word-wrap for the chat log: a long message takes several rows instead of eliding (#30).
@@ -814,55 +856,59 @@ impl Screen {
         // entries (row.x + 6 == DROPDOWN_PAD + 6 == 8).
         let baseline = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
         let count_str = count_text(count);
-        // The name owns everything up to the marker, minus the count's width, and is elided
-        // to fit rather than running under either: mesh group names are user-supplied and
-        // unbounded. The name is drawn in the TITLE (bold) font, so it must also be
-        // MEASURED in it — the bold face runs wider than the body face, and measuring the
-        // drawn name in the body font put the count on top of the name's tail (bench,
-        // #68 follow-up).
-        let avail = (layout.header.w - HEADER_MARK_W - 8 - measure(&count_str)).max(0);
-        let name_end = Self::draw_elided(d, &title(), DROPDOWN_PAD + 6, baseline, room, avail, FG);
+        let (mark, count_x) = header_right_block(layout, &count_str);
+        // The name owns everything left of the mark slot, minus a small gap, and is elided
+        // to fit rather than running under either block: mesh group names are user-supplied
+        // and unbounded. The name is drawn in the TITLE (bold) font, so it must also be
+        // MEASURED in it — the bold face runs wider than the body face (bench, #68
+        // follow-up). The count sits flush right (#77), out of the name's flow.
+        let avail = header_name_avail(mark.x);
+        Self::draw_elided(d, &title(), DROPDOWN_PAD + 6, baseline, room, avail, FG);
         if !count_str.is_empty() {
-            text_at(d, name_end, baseline, &count_str, FG);
+            text_at(d, count_x, baseline, &count_str, FG);
         }
-        Self::draw_mark(d, layout, unread);
+        Self::draw_mark_at(d, mark, unread);
     }
 
     /// Refresh only what changes between status ticks: the `(active/total)` count and the
     /// unread mark. The frame and the room name are left untouched — repainting the whole
     /// band (a green full-rect fill, then the blue inset over it, then the text) is what
     /// made the header visibly flicker every ten seconds on the bench (#68 follow-up).
-    /// Must be called with the same `room`/`count` the full paint used, so the count lands
-    /// exactly after the name that is already on screen.
+    /// `prev_count` is the count the header currently shows (the full paint's, tracked by
+    /// the caller): the count sits flush right now (#77), so its width moves the block,
+    /// and the clear must start left of the *old* count's region or its pixels stay
+    /// behind. A name end that moved means the clear retired part of the name (block
+    /// grew) or freed room for it (block shrank), so the name is redrawn to the new
+    /// geometry; otherwise it is already exactly what this paint would draw.
     pub fn draw_header_status<D: DrawTarget<Color = Rgb565>>(
         d: &mut D,
         layout: &Layout,
         room: &str,
         count: Option<(usize, usize)>,
+        prev_count: Option<(usize, usize)>,
         unread: bool,
     ) {
         let baseline = layout.header.y + (HEADER_H - BODY_H) / 2 + BODY_ASCENT;
         let count_str = count_text(count);
-        // Same geometry as the full paint, including the title font metrics: the count must
-        // land exactly after the name that is already on screen.
-        let avail = (layout.header.w - HEADER_MARK_W - 8 - measure(&count_str)).max(0);
-        let name_end = Self::title_end(&title(), DROPDOWN_PAD + 6, room, avail);
-        // Everything after the name up to the mark slot goes back to the inset colour
-        // first — the count can shrink as well as grow, so the region is cleared, not
-        // overdrawn. The 1 px frame is not touched, and neither is the name.
-        let from = name_end;
-        let to = layout.header.right() - HEADER_MARK_W;
-        if to > from {
-            Self::fill(
-                d,
-                R::new(from, layout.header.y + 1, to - from, layout.header.h - 2),
-                HEADER,
-            );
+        let prev_str = count_text(prev_count);
+        let (mark, count_x) = header_right_block(layout, &count_str);
+        let avail = header_name_avail(mark.x);
+        let name_x = DROPDOWN_PAD + 6;
+        let name_end = Self::title_end(&title(), name_x, room, avail);
+        let prev_avail = header_name_avail(header_right_block(layout, &prev_str).0.x);
+        let prev_name_end = Self::title_end(&title(), name_x, room, prev_avail);
+        Self::fill(
+            d,
+            header_status_clear(layout, name_end, prev_name_end),
+            HEADER,
+        );
+        if name_end != prev_name_end {
+            Self::draw_elided(d, &title(), name_x, baseline, room, avail, FG);
         }
         if !count_str.is_empty() {
-            text_at(d, from, baseline, &count_str, FG);
+            text_at(d, count_x, baseline, &count_str, FG);
         }
-        Self::draw_mark(d, layout, unread);
+        Self::draw_mark_at(d, mark, unread);
     }
 
     /// Where the title-font name drawn by [`Self::draw_elided`] ends, computed WITHOUT
@@ -880,23 +926,15 @@ impl Screen {
     /// The mark slot: a filled dot when some other conversation has messages waiting,
     /// wiped blue otherwise — a status refresh must also be able to CLEAR the dot, which
     /// the old full-band repaint did implicitly by wiping everything.
-    fn draw_mark<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, unread: bool) {
+    fn draw_mark_at<D: DrawTarget<Color = Rgb565>>(d: &mut D, slot: R, unread: bool) {
         // The slot stops INSIDE the frame: its old width reached `right() - 1`, which is
         // the frame's right border line, and the slot fill erased it for every inner row —
         // the header read as "frame cut off on the right" (bench, #68 follow-up). The dot
-        // fits: its rightmost ink is at `right() - 10 + 4 = right() - 6 < right() - 1`.
-        let slot = R::new(
-            layout.header.right() - HEADER_MARK_W,
-            layout.header.y + 1,
-            HEADER_MARK_W - 1,
-            layout.header.h - 2,
-        );
+        // fits: the slot is at least a dot's width of air away from the count's text.
         Self::fill(d, slot, HEADER);
         if unread {
-            // Same centre the old full-band draw_header used, so the dot does not move
-            // between a full paint and a status refresh.
-            let cx = layout.header.right() - HEADER_MARK_W / 2 - 2;
-            let cy = layout.header.y + layout.header.h / 2;
+            let cx = slot.x + slot.w / 2;
+            let cy = slot.y + slot.h / 2;
             Circle::new(
                 Point::new(cx - UNREAD_DOT_R as i32, cy - UNREAD_DOT_R as i32),
                 UNREAD_DOT_R * 2,
@@ -1744,23 +1782,80 @@ mod tests {
     /// jumps sideways when a message arrives.
     #[test]
     fn the_header_marker_is_a_fixed_slot() {
-        let avail = PANEL_W - HEADER_MARK_W - 8;
-        assert!(
-            4 + avail + HEADER_MARK_W <= PANEL_W,
-            "marker runs off the panel"
-        );
-        let dot_cx = CHAT.header.right() - HEADER_MARK_W / 2 - 2;
-        assert!(
-            dot_cx - UNREAD_DOT_R as i32 > 4 + avail,
-            "dot overlaps the name"
-        );
-        assert!(
-            dot_cx + UNREAD_DOT_R as i32 <= PANEL_W,
-            "dot runs off the right edge"
-        );
-        // The dot's whole extent stays inside the header band.
-        let r = UNREAD_DOT_R as i32;
-        assert!(CHAT.header.h / 2 - r >= 0 && CHAT.header.h / 2 + r <= CHAT.header.h);
+        // The mark's slot sits left of the flush-right count (#77): its slot ends where
+        // the count begins, and both stay inside the frame for the widest realistic
+        // count. With no count the slot is at its rightmost.
+        for count in [None, Some((0, 0)), Some((9, 9)), Some((99, 99))] {
+            let (mark, count_x) = header_right_block(&CHAT, &count_text(count));
+            assert!(
+                mark.x >= CHAT.header.x + 32,
+                "mark swallowed the name: {count:?}"
+            );
+            assert_eq!(
+                mark.right(),
+                count_x,
+                "mark must end where the count begins"
+            );
+            assert!(
+                count_x <= CHAT.header.right() - 1,
+                "count runs into the frame"
+            );
+            // The dot's whole extent stays inside the header band and inside the slot.
+            let r = UNREAD_DOT_R as i32;
+            let cx = mark.x + mark.w / 2;
+            assert!(cx - r >= mark.x && cx + r <= mark.right());
+            assert!(CHAT.header.h / 2 - r >= 0 && CHAT.header.h / 2 + r <= CHAT.header.h);
+        }
+    }
+
+    /// The status refresh's clear covers exactly what the previous paint could have put
+    /// right of the name — the old count's region and the old mark slot, whichever of the
+    /// two counts is wider — and never erases a name pixel the redraw does not restore
+    /// (#77).
+    #[test]
+    fn status_clear_covers_the_old_count_region_exactly() {
+        let room = "a very long group name that cannot fit";
+        let name_x = DROPDOWN_PAD + 6;
+        let name_end = |count: Option<(usize, usize)>| {
+            let (mark, _) = header_right_block(&CHAT, &count_text(count));
+            Screen::title_end(&title(), name_x, room, header_name_avail(mark.x))
+        };
+        for prev in [None, Some((2, 2)), Some((99, 99))] {
+            for cur in [None, Some((2, 2)), Some((99, 99))] {
+                let clear = header_status_clear(&CHAT, name_end(cur), name_end(prev));
+                // The old count began at its own block's count_x: the clear must start at
+                // or left of it, so no old count pixel survives…
+                let (_, prev_count_x) = header_right_block(&CHAT, &count_text(prev));
+                assert!(
+                    clear.x <= prev_count_x,
+                    "old count survives a {prev:?} -> {cur:?} refresh"
+                );
+                // …and must reach the frame's inside right edge, so no old mark survives.
+                assert_eq!(clear.right(), CHAT.header.right() - 1);
+                // The name on screen ends at the previous paint's name end; the clear may
+                // begin left of that only when the redraw restores the name (the paint
+                // redraws whenever the name end moved).
+                if clear.x < name_end(prev) {
+                    assert_ne!(name_end(cur), name_end(prev));
+                }
+            }
+        }
+    }
+
+    /// The count is flush right and identical in every view: one number from the peer
+    /// table, not a per-view guess (#77). The full paint and the refresh place it at the
+    /// same x for the same count.
+    #[test]
+    fn count_is_flush_right_in_every_view() {
+        for count in [Some((0, 0)), Some((2, 2)), Some((12, 34)), Some((99, 99))] {
+            let text = count_text(count);
+            let (_, count_x) = header_right_block(&CHAT, &text);
+            assert_eq!(
+                count_x + measure(&text),
+                CHAT.header.right() - 1 - 8,
+                "count not flush right: {count:?}"
+            );
+        }
     }
 
     /// An unread row keeps its name clear of both the count and the detail column.
@@ -1782,7 +1877,10 @@ mod tests {
     /// A name too long for the header is cut and marked, and never reaches the marker.
     #[test]
     fn long_names_are_elided_to_fit() {
-        let avail = PANEL_W - HEADER_MARK_W - 8;
+        // The name's avail with the widest realistic count present (the empty count gives
+        // more, not less): mark slot plus count, from the same helper the painters use.
+        let (mark, _) = header_right_block(&CHAT, &count_text(Some((99, 99))));
+        let avail = header_name_avail(mark.x);
         let long = "a very long group name that cannot fit";
         let marker = measure("..");
         let (head, cut) = elide(long, avail - marker);
@@ -1794,8 +1892,8 @@ mod tests {
             ("ok", false),
             "short names pass through"
         );
-        // The header reserves the chevron's own width, so the two cannot collide.
-        assert!(4 + avail <= PANEL_W - HEADER_MARK_W);
+        // The name never reaches the mark slot, whatever the count's width.
+        assert!(8 + avail + 4 <= mark.x);
     }
 
     /// The unread count defaults to zero and is set by the caller, so a row cannot claim unread

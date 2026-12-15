@@ -794,6 +794,12 @@ enum Target {
 }
 
 static SELECTED: NonReentrantMutex<Target> = NonReentrantMutex::new(Target::Public);
+
+/// The count the header currently shows, so the status refresh can pass the previous
+/// paint's count to `draw_header_status` — the flush-right count's width moves the mark
+/// slot, and the refresh's clear must start left of the old count's region or its pixels
+/// stay behind (#77).
+static HEADER_COUNT: NonReentrantMutex<Option<(usize, usize)>> = NonReentrantMutex::new(None);
 /// One seen #channel: the tag bytes and its length.
 type ChannelTag = ([u8; 24], usize);
 /// #channel rooms seen in received public posts, so they become selectable too.
@@ -5149,16 +5155,11 @@ fn header_parts(target: Target) -> (alloc::string::String, Option<(usize, usize)
     // Monotonic clock: peer last_seen is stamped in uptime, so a wall-clock jump must not
     // make everyone look stale.
     let now = boot_ms();
-    let counts: Option<(usize, usize)> = match target {
-        Target::Public | Target::Channel(..) => {
-            Some(node(|n| n.peer_counts(now)).unwrap_or((0, 0)))
-        }
-        Target::Dm(id) => {
-            let active = node(|n| n.peer_active(&id, now)).unwrap_or(false);
-            Some((active as usize, 1))
-        }
-        Target::Group(id) => node(|n| n.group_counts(&id, now)).flatten(),
-    };
+    // The counter is the discovered-users count in every view (#77): the same
+    // active/total from the peer table regardless of which room is open. A DM's
+    // hard-coded (active, 1) read like a connections count beside a name that was
+    // already the whole title.
+    let counts = Some(node(|n| n.peer_counts(now)).unwrap_or((0, 0)));
     (name, counts)
 }
 
@@ -5253,6 +5254,7 @@ fn ui_draw(
         // The name, the (active/total) count and, in the marker slot, whether anything
         // else is waiting.
         Screen::draw_header(display, layout, &name, count, unread_any());
+        HEADER_COUNT.with(|h| *h = count);
 
         shown = ui_draw_log(display, layout);
     }
@@ -5807,13 +5809,16 @@ async fn ui_loop(
                 // dropdown, which carries the per-room counts, still goes with it.
                 let selected = SELECTED.with(|s| *s);
                 let (name, count) = header_parts(selected);
+                let prev = HEADER_COUNT.with(|h| *h);
                 cyd_ui::Screen::draw_header_status(
                     &mut display,
                     &layout,
                     &name,
                     count,
+                    prev,
                     unread_any(),
                 );
+                HEADER_COUNT.with(|h| *h = count);
                 if mode.dropdown {
                     ui_draw_dropdown(&mut display);
                 }
