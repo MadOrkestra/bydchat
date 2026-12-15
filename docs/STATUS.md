@@ -2,6 +2,24 @@
 
 # STATUS — read this first
 
+**Last updated:** 2026-12-15 (host session: three UI fixes PR'd, boards flashed UI-off for
+the night). **Both boards run `main` @ `5d7c43a` built without `BITCHAT_UI`** (glass dark
+by design, `ALLOW_DEV_IDENTITY=1` bench gate open so sessions keep working) — c1+c2
+flashed 02:12/02:13 UTC, boot verified past `node:` with the persisted identities
+(`logs/flash-noui-c*.log`, `logs/monitor-noui-c1-*.log`). Two stale `espflash --monitor`
+sessions from earlier bench runs held both serial ports and had to be stopped first —
+worth a `fuser /dev/ttyUSB*` before flashing. Three UI fixes are **open PRs, not merged**:
+#84 (dropdown restore uses the geometry recorded at draw time — the bench's "48 rows
+restored" was a recomputed 2-row panel under a 9-row drawn one: the room list shrank
+while the dropdown sat open, which the capacity-clamping theory in #73 alone does not
+explain), #85 (read receipts require actual presence: touch-latch + settings flag +
+`cyd_ui::arrival_decision`; a UI-off build therefore never claims "read"), #86 (header
+count flush right, mark left of it, `peer_counts` in every view). #85/#86 reported CI
+`UNSTABLE` but the sandbox token cannot read check rollups (403) — needs eyes on the
+Actions tab. On-glass verification of all three waits for a daytime UI flash. #74
+(USERS row) is next after #84 lands (its geometry pattern is the template); #79
+(scrollback) still needs an owner decision on memory budget.
+
 **Last updated:** 2026-12-14 22:00 (**#65 regression fixed and verified on hardware**).
 **The phone↔board handshake is back.** Root cause of the #65 regression: the #35 HW-SHA
 wrapper (`bitchat_proto::sha256::sha256_parts`, commit `e88da7b` 11:24 — after the last
