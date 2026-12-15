@@ -1272,16 +1272,23 @@ fn msglog_init() {
     // STRAIGHT INTO the static (the scan allocates nothing, and a stack copy here tripped
     // the boot stack guard on hardware) — the newest-12 restore walks it backwards (newest
     // first), and the same index stays resident for the scrollback's reads (#79). Kept
-    // lines dedupe by seq: a receipt bump re-appends a record with the same seq, and the
-    // newest record per seq is the one to show. Receipt states rebuild first-wins the
+    // lines dedupe by the line's own (payload) seq below: a receipt bump re-appends a
+    // record whose header seq is fresh but whose payload seq is the original one, and the
+    // newest record per line is the one to show. Receipt states rebuild first-wins the
     // same way (newest record per (peer, id)).
     let indexed = MSG_INDEX.with(|ix| {
-        MSG_LOG.with(|slot| {
+        let n = MSG_LOG.with(|slot| {
             let Some(log) = slot.as_mut() else {
                 return 0;
             };
             log.index(&mut ix.0[..])
-        })
+        });
+        // Publish the count: the scrollback and the recents read `ix.0[..ix.1]`, and `ix.1`
+        // stayed 0 after every boot — restored history was invisible to them until the
+        // first live append extended the index (bench: "flash index (0)" right after a
+        // boot that had just logged "37 indexed", 2026-12-17).
+        ix.1 = n;
+        n
     });
     let mut kept: [Option<UiLine>; 12] = [const { None }; 12];
     let mut seen: [u32; 12] = [0; 12];
@@ -1317,8 +1324,14 @@ fn msglog_init() {
                     });
                 }
             }
-            if kept_n < seen.len() && !seen[..kept_n].contains(&loc.seq) {
-                seen[kept_n] = loc.seq;
+            // Dedupe by the LINE's seq (the payload's arrival stamp), not the record
+            // header's: a receipt bump re-appends a record whose *payload* keeps the
+            // original seq while the header gets a fresh one — deduping by header seq
+            // let every copy restore, and one sent DM appeared three times on the screen
+            // (sent + delivered + read bumps; bench 2026-12-17). Walking newest first,
+            // the first record per line seq is the newest state of that line.
+            if kept_n < seen.len() && !seen[..kept_n].contains(&line.seq) {
+                seen[kept_n] = line.seq;
                 kept[kept_n] = Some(line);
                 kept_n += 1;
             }
@@ -3593,6 +3606,15 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
         id[..n].copy_from_slice(&header.sender[..n]);
         id
     });
+    // The sender's send stamp, from the header captured before the node touches the
+    // buffer (fragments keep the original frame's timestamp, so a reassembled set
+    // reports the true send time too). A received DM is shown at when it was WRITTEN,
+    // not when it drained out of the stash or landed on a late link — the same stamp the
+    // public path already shows (bench 2026-12-17: "yolo" ordered after "what").
+    let frame_ts = frame::decode(&frame[..received])
+        .ok()
+        .map(|header| header.timestamp)
+        .unwrap_or(0);
     if let Ok(header) = frame::decode(&frame[..received])
         && header.sender != node(|n| n.peer_id()).unwrap_or([0u8; 8])
     {
@@ -3758,7 +3780,7 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     Target::Dm(from),
                     from,
                     &text[..n],
-                    wall_ms(),
+                    if frame_ts != 0 { frame_ts } else { wall_ms() },
                     Some(id16(&message_id[..id_len])),
                 );
                 // Read receipt: only when the message actually appeared on the user's
@@ -6283,33 +6305,42 @@ fn ui_draw_log(
 /// newest-first and returned in ASCENDING order so a rank maps to chronological
 /// position: ranks `0..hist_n` are flash, ranks `hist_n..total` are the RAM ring's
 /// matching lines. Returns the rank table, the flash count, and the conversation's total.
-fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
+fn conversation_ranks() -> (
+    [(u32, u32, u32); MSG_INDEX_SLOTS],
+    usize,
+    usize,
+) {
     let selected = SELECTED.with(|s| *s);
-    let (ram_matching, oldest_overall) = UI_LOG.with(|log| {
-        let m = log
-            .lines
-            .iter()
-            .flatten()
-            .filter(|slot| slot.target == selected)
-            .count();
-        let oldest = log
-            .lines
-            .iter()
-            .flatten()
-            .map(|slot| slot.seq)
-            .min()
-            .unwrap_or(u32::MAX);
-        (m, oldest)
+    // The ring's payload seqs, so history records that are already live in the ring are
+    // matched exactly — the old header-seq-vs-payload-seq comparison (`loc.seq >=
+    // oldest`) skipped repersisted records whose header seq had grown past the ring's
+    // oldest line while their line was nowhere in it (history lost), and kept records
+    // whose line WAS in the ring when the header/payload seqs drifted apart.
+    let mut ram_seqs = [0u32; 12];
+    let mut ram_n = 0usize;
+    let ram_matching = UI_LOG.with(|log| {
+        let mut m = 0usize;
+        for slot in log.lines.iter().flatten() {
+            if slot.target == selected {
+                m += 1;
+            }
+            if ram_n < ram_seqs.len() {
+                ram_seqs[ram_n] = slot.seq;
+                ram_n += 1;
+            }
+        }
+        m
     });
     let mut buffer = [0u8; MSGREC_LEN];
-    let mut entries = [(0u32, 0u32); MSG_INDEX_SLOTS];
+    // (payload ts, payload seq, flash offset): the conversation orders by the message's
+    // send time, so the history ranks must too — a header-seq order put a receipt-bumped
+    // old line after newer ones and a late-arriving (parked, then drained) message stayed
+    // at its arrival position instead of where it was written.
+    let mut entries = [(0u32, 0u32, 0u32); MSG_INDEX_SLOTS];
     let hist_n = {
         let mut n = 0usize;
         MSG_INDEX.with(|ix| {
             for loc in ix.0[..ix.1].iter().rev() {
-                if loc.seq >= oldest_overall || entries[..n].iter().any(|(s, _)| *s == loc.seq) {
-                    continue;
-                }
                 let Some(read) = MSG_LOG.with(|slot| {
                     slot.as_mut()
                         .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
@@ -6319,13 +6350,24 @@ fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
                 let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
                     continue;
                 };
-                if line.target == selected {
-                    entries[n] = (read.seq, read.at);
+                if line.target != selected {
+                    continue;
+                }
+                // Newest record first: the first entry per line seq carries that line's
+                // newest receipt state, and every later copy is a repersist bump.
+                if ram_seqs[..ram_n].contains(&line.seq)
+                    || entries[..n].iter().any(|(_, s, _)| *s == line.seq)
+                {
+                    continue;
+                }
+                if n < entries.len() {
+                    entries[n] = (line.ts, line.seq, read.at);
                     n += 1;
                 }
             }
         });
-        entries[..n].reverse();
+        // Oldest first for the rank walk, by send time (seq only breaks same-second ties).
+        entries[..n].sort_by_key(|&(ts, seq, _)| (ts, seq));
         n
     };
     (entries, hist_n, ram_matching + hist_n)
@@ -6339,7 +6381,7 @@ fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
 fn rank_talk(
     rank: usize,
     hist_n: usize,
-    entries: &[(u32, u32); MSG_INDEX_SLOTS],
+    entries: &[(u32, u32, u32); MSG_INDEX_SLOTS],
     buffer: &mut [u8; MSGREC_LEN],
     ram_talks: &mut Option<alloc::vec::Vec<Talk>>,
     layout: &cyd_ui::Layout,
@@ -6347,7 +6389,7 @@ fn rank_talk(
     let selected = SELECTED.with(|s| *s);
     let ours = OUR_PEER.with(|p| *p);
     if rank < hist_n {
-        let (_seq, at) = entries[rank];
+        let (_ts, _seq, at) = entries[rank];
         let read =
             MSG_LOG.with(|slot| slot.as_mut().and_then(|log| log.read_at(at, buffer).ok()))?;
         let (line, _, _) = msgrec_decode(&buffer[..read.len as usize])?;
@@ -6374,7 +6416,7 @@ fn rank_talk(
 /// the old estimate (`total - visible`) overshoot the deepest scroll, and a shorter old
 /// message let one scroll step absorb two — the bench's missing 2/4 page (#123).
 fn first_page_len(
-    entries: &[(u32, u32); MSG_INDEX_SLOTS],
+    entries: &[(u32, u32, u32); MSG_INDEX_SLOTS],
     hist_n: usize,
     total: usize,
     layout: &cyd_ui::Layout,
@@ -6729,7 +6771,11 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
             .filter_map(|i| log.lines[(log.next + i) % n].as_ref())
             .filter(|slot| slot.target == selected)
             .collect();
-        matching.sort_by_key(|slot| slot.seq);
+        // Send order (the message's own timestamp), not arrival order: a DM that sat
+        // parked through a session gap and drained late must sort where it was WRITTEN,
+        // not where it finally arrived (bench 2026-12-17: "yolo" above "what" although it
+        // was sent before it). The seq only breaks same-second ties.
+        matching.sort_by_key(|slot| (slot.ts, slot.seq));
         for slot in matching {
             v.push(line_to_talk(slot, layout, selected, ours));
         }
