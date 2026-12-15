@@ -104,29 +104,10 @@ pub struct MsgRecord<'a> {
     pub payload: &'a [u8],
 }
 
-/// The scan's compact index entry: 12 bytes, so a full 64 KiB region costs ~3 KB of scan
-/// frame rather than the ~5.6 KB a `usize`-wide tuple cost (one shared stack — see the
-/// note in [`MsgLog::scan_newest_first`]).
-#[derive(Clone, Copy)]
-struct RecRef {
-    seq: u32,
-    /// Record header's absolute offset within the region.
-    at: u32,
-    len: u16,
-}
-
-impl RecRef {
-    const ZERO: Self = Self {
-        seq: 0,
-        at: 0,
-        len: 0,
-    };
-}
-
 /// Where one record lives, for on-demand reads without a full rescan: `index` hands these
 /// out, `read_at` reads one back (CRC-checked). The caller that keeps an index across the
-/// session (the firmware's scrollback) stores `(seq, at)` pairs and lets `read_at` fetch
-/// the length from the record's own header.
+/// session (the firmware's scrollback) indexes straight into its own static — the scan
+/// allocates nothing of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordLoc {
     pub seq: u32,
@@ -182,6 +163,17 @@ impl<F: Flash> MsgLog<F> {
                 && best.is_none_or(|(_, best_seq, _)| seq > best_seq)
             {
                 best = Some((sector, seq, top));
+            } else if newest.is_none() {
+                // No record shaped bytes in this sector. If it is not blank either, it is
+                // junk from before this log existed (the bench's flash holds old images'
+                // remnants): the region was never erased, and a first append writing over
+                // junk through NOR's clear-only programming would corrupt its own record.
+                // A record-free sector is by definition not part of the valid ring, so
+                // erasing it cannot cost data — do it now, once, at mount.
+                let mut probe = [0u8; 16];
+                if flash.read(base, &mut probe).is_ok() && probe.iter().any(|&b| b != 0xFF) {
+                    flash.erase(base, sector_len).map_err(|_| MsgError::Flash)?;
+                }
             }
         }
         let (active, next_seq, append) = match best {
@@ -293,11 +285,11 @@ impl<F: Flash> MsgLog<F> {
     /// oldest first, so a caller reading history walks `out` backwards. When `out` is
     /// smaller than the log, the *newest* records are kept (history truncates at its old
     /// end). Records are indexed by shape only; [`Self::read_at`] CRC-verifies on read.
-    /// The full scan (index + read buffer) must stay small because every task in this
-    /// firmware shares one stack: the first draft held four `usize`-wide fields per record
-    /// and came to ~5.6 KB of frame, which a UI task has no business demanding.
+    /// The scan allocates nothing: the sort happens in place in `out`, so the whole call
+    /// is a few dozen bytes of frame — the firmware boots with this running on the one
+    /// shared stack (the first draft held a four-field record array and came to ~5.6 KB,
+    /// which tripped the stack guard on hardware).
     pub fn index(&mut self, out: &mut [RecordLoc]) -> usize {
-        let mut records = [RecRef::ZERO; RECORD_INDEX_MAX];
         let mut count = 0;
         for sector in 0..self.sector_count {
             // `offset` is sector-relative; `step` sees it region-absolute.
@@ -306,13 +298,19 @@ impl<F: Flash> MsgLog<F> {
             loop {
                 match Self::step(&mut self.flash, base + self.sector_len, base + offset) {
                     Step::Record { seq, len } => {
-                        if count < RECORD_INDEX_MAX {
-                            records[count] = RecRef {
-                                seq,
-                                at: (base + offset) as u32,
-                                len: len as u16,
-                            };
+                        let rec = RecordLoc {
+                            seq,
+                            at: (base + offset) as u32,
+                            len: len as u16,
+                        };
+                        if count < out.len() {
+                            out[count] = rec;
                             count += 1;
+                        } else if rec.seq > out[0].seq {
+                            // Full, and this record is newer than the oldest kept: evict
+                            // the oldest (history truncates at its old end).
+                            out.copy_within(1..count, 0);
+                            out[count - 1] = rec;
                         }
                         offset += MSG_HEADER_LEN + len + MSG_CRC_LEN;
                     }
@@ -324,25 +322,16 @@ impl<F: Flash> MsgLog<F> {
                 }
             }
         }
-        // Insertion sort ascending: the index is small and almost sorted after a mount
-        // (records sit in seq order within sectors, sectors in ring order).
+        // Insertion sort ascending: the array is almost sorted after a scan (records sit
+        // in seq order within sectors, sectors in ring order), so the sort is near-linear.
         for i in 1..count {
             let mut j = i;
-            while j > 0 && records[j].seq < records[j - 1].seq {
-                records.swap(j, j - 1);
+            while j > 0 && out[j].seq < out[j - 1].seq {
+                out.swap(j, j - 1);
                 j -= 1;
             }
         }
-        // Truncate at the OLD end when `out` cannot hold everything.
-        let keep = core::cmp::min(count, out.len());
-        for (dst, src) in out[..keep].iter_mut().zip(&records[count - keep..count]) {
-            *dst = RecordLoc {
-                seq: src.seq,
-                at: src.at,
-                len: src.len,
-            };
-        }
-        keep
+        count
     }
 
     /// Read the record whose header sits at region-absolute offset `at` (as [`Self::index`]
@@ -686,5 +675,22 @@ mod tests {
         let read = log.read_at(first.at, &mut buf).expect("read_at");
         assert_eq!((read.seq, read.len as usize), (first.seq, 3));
         assert_eq!(&buf[..3], b"one");
+    }
+
+    #[test]
+    fn mount_erases_junk_sectors_so_the_first_records_survive() {
+        // A region that predates the log: garbage everywhere, nothing shaped like a record.
+        // NOR programming can only clear bits, so appending over junk without an erase
+        // would corrupt the very records the log exists to keep — mount cleans instead.
+        let mut flash = MemFlash::<8192>::erased();
+        flash.data[..4096].copy_from_slice(&[0x37; 4096]);
+        flash.data[4096..4096 + 64].copy_from_slice(&[0x00; 64]);
+        let mut log = MsgLog::mount(flash, MSG_SECTOR_LEN).expect("mount");
+        let loc = log.append(b"survives").expect("append");
+        // Remount: the record written over cleaned sectors verifies, byte for byte.
+        let mut again = MsgLog::mount(log.flash, MSG_SECTOR_LEN).expect("remount");
+        let mut buf = [0u8; MSG_PAYLOAD_MAX];
+        let read = again.read_at(loc.at, &mut buf).expect("read_at");
+        assert_eq!(&buf[..read.len as usize], b"survives");
     }
 }

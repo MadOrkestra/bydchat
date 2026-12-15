@@ -191,10 +191,15 @@ const HCI_SLOTS: usize = 4;
 // straight off the stack, and the guard tripped at boot at BOTH 32 KiB and 30 KiB heap
 // ("write to the stack guard value", 2026-12-14): the node/NVS boot chain measured
 // ~34.6 KiB deep at the trip, so 30 KiB heap (stack 34,656) was still short. 28 KiB puts
-// .stack at ~36.7 KiB, ~2 KiB over the measured demand. Runtime heap use is ~15-19 KiB,
-// peak seen 17.4 KiB, so ~10 KiB stay free; the trade is documented at the top of this
-// file's memory note, and the status line's heap_used= is the thing to watch.
-const HEAP_BYTES: usize = 28 * 1024;
+// .stack at ~36.7 KiB, ~2 KiB over the measured demand.
+// 26 KiB, not 28: the message log's RAM index (#79) is another 1.2 KiB of .bss straight
+// off the stack, and the msglog boot restore adds ~1.3 KiB of call depth on the same
+// chain — the first boot with both tripped the guard ("write to the stack guard value",
+// 2026-12-17) even though 28 KiB had fit with ~2 KiB to spare. Runtime heap use is
+// ~15-19 KiB, peak seen 17.4 KiB before the serve buffers moved onto the heap (#109,
+// +3.4 KiB), so 26 KiB still leaves ~2-5 KiB free; the status line's heap_used= is the
+// thing to watch, and the trade is documented at the top of this file's memory note.
+const HEAP_BYTES: usize = 26 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
 
@@ -1042,14 +1047,23 @@ static MSG_LOG: NonReentrantMutex<
     Option<cyd_board::msglog::MsgLog<cyd_board::store::Region<RawFlash>>>,
 > = NonReentrantMutex::new(None);
 
-/// One record is always 319 B (fixed 307-byte payload + header + CRC), so sixteen 4 KiB
-/// sectors hold at most 192 — the RAM index of what the flash ring contains, for the
-/// scrollback to read history on demand (#79) instead of rescanning 64 KiB per repaint.
-/// `(seq, region-absolute offset)` pairs, 8 B each; entries are never removed, and a
-/// wrapped-erased record simply refuses its point read. ~1.5 KB of .bss.
-const MSG_INDEX_SLOTS: usize = 192;
-static MSG_INDEX: NonReentrantMutex<([(u32, u32); MSG_INDEX_SLOTS], usize)> =
-    NonReentrantMutex::new(([(0, 0); MSG_INDEX_SLOTS], 0));
+/// The RAM index of what the flash ring contains, for the scrollback to read history on
+/// demand (#79) instead of rescanning 64 KiB. One record is always 319 B (fixed 307-byte
+/// payload + header + CRC), so 16 sectors hold at most 192; 96 entries cap the scrollback
+/// ~8 screens deep and keep .bss at ~1.2 KiB — this board's DRAM shares .bss with the main
+/// stack, whose boot margin was ~2 KiB (the first boot with this tripped the guard, and
+/// the heap gave the stack 2 KiB back). `RecordLoc`s, ascending by seq; entries are never
+/// removed, and a wrapped-erased record simply refuses its point read.
+const MSG_INDEX_SLOTS: usize = 96;
+static MSG_INDEX: NonReentrantMutex<([cyd_board::msglog::RecordLoc; MSG_INDEX_SLOTS], usize)> =
+    NonReentrantMutex::new((
+        [cyd_board::msglog::RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; MSG_INDEX_SLOTS],
+        0,
+    ));
 
 /// Our own peer id, captured at boot. `ui_push_full` runs inside frame processing where
 /// taking the node mutex again would deadlock, and the persist/restore paths need to tell
@@ -1185,7 +1199,7 @@ fn msglog_append(rec: &[u8; MSGREC_LEN]) {
             // scrollback can read this record back without a rescan (#79).
             MSG_INDEX.with(|slot| {
                 if slot.1 < MSG_INDEX_SLOTS {
-                    slot.0[slot.1] = (loc.seq, loc.at);
+                    slot.0[slot.1] = loc;
                     slot.1 += 1;
                 }
             });
@@ -1233,65 +1247,83 @@ fn msglog_init() {
         MSG_LOG_OFFSET as usize,
         MSG_LOG_SECTORS * cyd_board::msglog::MSG_SECTOR_LEN,
     );
-    let mut log = match cyd_board::msglog::MsgLog::mount(region, cyd_board::msglog::MSG_SECTOR_LEN)
-    {
-        Ok(log) => log,
-        Err(e) => {
-            p5!(
-                "msglog: mount failed ({:?}) — messages will not survive a reboot",
-                e
-            );
-            return;
+    // Mount INTO the static — the first draft mounted into a local, scanned it, and
+    // dropped it: every append then found `MSG_LOG` empty and the log never wrote a byte
+    // (found on hardware, 2026-12-17: "msglog: append failed (1)" on the first DM).
+    let mounted = MSG_LOG.with(|slot| {
+        match cyd_board::msglog::MsgLog::mount(region, cyd_board::msglog::MSG_SECTOR_LEN) {
+            Ok(log) => {
+                *slot = Some(log);
+                true
+            }
+            Err(e) => {
+                p5!(
+                    "msglog: mount failed ({:?}) — messages will not survive a reboot",
+                    e
+                );
+                false
+            }
         }
-    };
-    // One scan serves both jobs: `index` orders every record ascending by seq, the
-    // newest-12 restore walks it backwards (newest first), and the same index installs
-    // into `MSG_INDEX` for the session's scrollback reads (#79). Kept lines dedupe by
-    // seq: a receipt bump re-appends a record with the same seq, and the newest record
-    // per seq is the one to show. Receipt states rebuild first-wins the same way (newest
-    // record per (peer, id)).
-    let mut idx = [cyd_board::msglog::RecordLoc {
-        seq: 0,
-        at: 0,
-        len: 0,
-    }; MSG_INDEX_SLOTS];
-    let indexed = log.index(&mut idx);
+    });
+    if !mounted {
+        return;
+    }
+    // One scan serves both jobs: `index` orders every record ascending by seq — written
+    // STRAIGHT INTO the static (the scan allocates nothing, and a stack copy here tripped
+    // the boot stack guard on hardware) — the newest-12 restore walks it backwards (newest
+    // first), and the same index stays resident for the scrollback's reads (#79). Kept
+    // lines dedupe by seq: a receipt bump re-appends a record with the same seq, and the
+    // newest record per seq is the one to show. Receipt states rebuild first-wins the
+    // same way (newest record per (peer, id)).
+    let indexed = MSG_INDEX.with(|ix| {
+        MSG_LOG.with(|slot| {
+            let Some(log) = slot.as_mut() else {
+                return 0;
+            };
+            log.index(&mut ix.0[..])
+        })
+    });
     let mut kept: [Option<UiLine>; 12] = [const { None }; 12];
     let mut seen: [u32; 12] = [0; 12];
     let mut kept_n = 0usize;
     let mut max_seq = 0u32;
     let mut visited = 0usize;
-    let mut buffer = [0u8; cyd_board::msglog::MSG_PAYLOAD_MAX];
-    for loc in idx[..indexed].iter().rev() {
-        max_seq = max_seq.max(loc.seq);
-        let Ok(loc) = log.read_at(loc.at, &mut buffer) else {
-            continue;
-        };
-        visited += 1;
-        let Some((line, ours, status)) = msgrec_decode(&buffer[..loc.len as usize]) else {
-            continue;
-        };
-        if ours && line.id != 0 {
-            // The receipt ring is keyed by the REMOTE peer (`note_sent`/`note_receipt`),
-            // but an echo line's `peer` is our own id — the remote it was sent to is the
-            // `Target::Dm` payload (see `conversation`'s lookup, #90's lesson).
-            if let Target::Dm(remote) = line.target {
-                SENT_STATUS.with(|slots| {
-                    let present = slots
-                        .iter()
-                        .any(|s| s.is_some_and(|(p, i, _)| p == remote && i == line.id));
-                    if !present && let Some(at) = slots.iter().position(|s| s.is_none()) {
-                        slots[at] = Some((remote, line.id, status));
-                    }
-                });
+    let mut buffer = [0u8; MSGREC_LEN];
+    MSG_INDEX.with(|ix| {
+        for loc in ix.0[..indexed].iter().rev() {
+            max_seq = max_seq.max(loc.seq);
+            let Some(read) = MSG_LOG.with(|slot| {
+                slot.as_mut()
+                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
+            }) else {
+                continue;
+            };
+            visited += 1;
+            let Some((line, ours, status)) = msgrec_decode(&buffer[..read.len as usize]) else {
+                continue;
+            };
+            if ours && line.id != 0 {
+                // The receipt ring is keyed by the REMOTE peer (`note_sent`/`note_receipt`),
+                // but an echo line's `peer` is our own id — the remote it was sent to is the
+                // `Target::Dm` payload (see `conversation`'s lookup, #90's lesson).
+                if let Target::Dm(remote) = line.target {
+                    SENT_STATUS.with(|slots| {
+                        let present = slots
+                            .iter()
+                            .any(|s| s.is_some_and(|(p, i, _)| p == remote && i == line.id));
+                        if !present && let Some(at) = slots.iter().position(|s| s.is_none()) {
+                            slots[at] = Some((remote, line.id, status));
+                        }
+                    });
+                }
+            }
+            if kept_n < seen.len() && !seen[..kept_n].contains(&loc.seq) {
+                seen[kept_n] = loc.seq;
+                kept[kept_n] = Some(line);
+                kept_n += 1;
             }
         }
-        if kept_n < seen.len() && !seen[..kept_n].contains(&loc.seq) {
-            seen[kept_n] = loc.seq;
-            kept[kept_n] = Some(line);
-            kept_n += 1;
-        }
-    }
+    });
     // Oldest first into the ring, so `next` lands after the newest.
     UI_LOG.with(|log| {
         for i in (0..kept_n).rev() {
@@ -1301,12 +1333,6 @@ fn msglog_init() {
     });
     // New arrivals must sort after everything restored (#3's ordering across reboots).
     ARRIVAL_SEQ.fetch_max(max_seq, Ordering::SeqCst);
-    MSG_INDEX.with(|slot| {
-        for (i, loc) in idx[..indexed].iter().enumerate() {
-            slot.0[i] = (loc.seq, loc.at);
-        }
-        slot.1 = indexed;
-    });
     p5!("msglog: mounted, {indexed} indexed / {visited} verified, restored {kept_n} lines");
 }
 
@@ -1702,9 +1728,14 @@ impl cyd_board::store::Flash for RawFlash {
         while done < data.len() {
             let word_off = (at & !3) as u32;
             let mut word = Word([0xFF; 4]);
-            self.0
-                .read_nor(word_off, &mut word.0)
-                .map_err(|_| cyd_board::store::Error::Flash)?;
+            if let Err(e) = self.0.read_nor(word_off, &mut word.0) {
+                p5!(
+                    "flash: read_nor failed at 0x{word_off:x} ({} bytes pending): {:?}",
+                    data.len() - done,
+                    e
+                );
+                return Err(cyd_board::store::Error::Flash);
+            }
             let skip = at & 3;
             let take = core::cmp::min(4 - skip, data.len() - done);
             for i in 0..take {
@@ -1712,9 +1743,14 @@ impl cyd_board::store::Flash for RawFlash {
                 // `current & new`.
                 word.0[skip + i] &= data[done + i];
             }
-            self.0
-                .write_nor(word_off, &word.0)
-                .map_err(|_| cyd_board::store::Error::Flash)?;
+            self.0.write_nor(word_off, &word.0).map_err(|e| {
+                p5!(
+                    "flash: write_nor failed at 0x{word_off:x} ({} bytes pending): {:?}",
+                    data.len() - done,
+                    e
+                );
+                cyd_board::store::Error::Flash
+            })?;
             at += take;
             done += take;
         }
@@ -5964,20 +6000,20 @@ fn ui_draw_log_at(
     let mut fetched: alloc::vec::Vec<Talk> = alloc::vec::Vec::new();
     let exhausted = MSG_INDEX.with(|ix| {
         let mut remaining = need;
-        for &(seq, at) in ix.0[..ix.1].iter().rev() {
-            if seq >= oldest_overall {
+        for loc in ix.0[..ix.1].iter().rev() {
+            if loc.seq >= oldest_overall {
                 continue;
             }
             if remaining == 0 {
                 return false;
             }
-            let Some(loc) = MSG_LOG.with(|slot| {
+            let Some(read) = MSG_LOG.with(|slot| {
                 slot.as_mut()
-                    .and_then(|log| log.read_at(at, &mut buffer).ok())
+                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
             }) else {
                 continue;
             };
-            let Some((line, _, _)) = msgrec_decode(&buffer[..loc.len as usize]) else {
+            let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
                 continue;
             };
             if line.target != selected {
