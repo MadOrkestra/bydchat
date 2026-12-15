@@ -1861,6 +1861,23 @@ and holds advertising while linked. The both-slots regression (phone on one slot
 drop the phone, expect `adv: advertising for peripheral slot 0` while c2 is still up) needs the
 phone on the bench.
 
+## 6zv. Messages survive a reboot: the flash message log (#80 step 2, 2026-12-17)
+
+**Status: host-verified, hardware verification pending.** Every line the screen shows
+(`ui_push_full`) is appended to `cyd-board::msglog` — a CRC'd, two-phase-commit ring in the
+flash's last 64 KiB (`0x3F0000`, 16 sectors; the release app image ends at `0xCE010`, checked
+with `espflash save-image`, so the tail is free). At boot, `msglog_init` (running in `main`
+while the frame is shallow — the scan holds a ~3 KB record index) restores the newest twelve
+lines into `UI_LOG` and rebuilds our own DMs' receipt states into `SENT_STATUS`; `ARRIVAL_SEQ`
+resumes above everything restored, so new messages still sort after old ones (#3's ordering
+across reboots). Receipt-state changes (`note_sent`, `note_receipt`) re-append the line's
+record; the restore scans newest-first and the newest record per line wins, so a mark's colour
+survives too and a re-sent outbox DM supersedes its older self.
+
+Region decision recorded in `05` §2.1 with the owner's step-2 budget (2026-12-16): 64 KB
+flash, ~100+ messages, coalesced through the ring — no per-message erase, the wrap erases the
+oldest sector only.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

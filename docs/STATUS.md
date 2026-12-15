@@ -1,6 +1,22 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-17 (host session: #80 step 2 — message persistence — built and
+host-tested, PR open; #79 scrollback queued on top). `main` now carries the outbox (#114,
+PR #114's park/drain), the advertise-stall fix (#111/#109) and the last-heard link fix
+(#112/#110); both boards were flashed with that build (~14:40 UTC 2026-12-16) and DM
+round-trips with delivered **and** read receipts verified on the bench. **In flight:**
+`feat/80-msglog` appends every shown line to a CRC'd two-phase-commit ring in the flash's
+last 64 KiB (`0x3F0000`, region budget in `05` §2.1, details in `bringup-log.md` §6zv) and
+restores the newest twelve lines + receipt states at boot — 50 host tests green, firmware
+clippy clean, hardware flash/verify pending. Then #79 (drag scrollback over the same log)
+on its own branch, then a combined flash to both boards. Open after that: #108 (0x21 sync
+variants), #113 (residual: session dying between queue and send), #76, #16, #78, #83, #24;
+#109 stays open until the phone both-slots regression round. Pre-existing BLE controller
+assert (`lld_evt.c:2411 ASSERT_PARAM(3 4)` → Illegal exception) seen once during
+verification — same family as #78, not caused by recent changes, tracked in #113's notes.
+
 **Last updated:** 2026-12-16 (receipt arc done end to end on hardware; PRs #90–#104 merged into
+
 `main`, boards flashed with it). The checkmark system is final: ONE checkmark beside the HH:MM
 stamp, colour = state — dark grey sent, white delivered, green read; `screen_viewing()` decides
 receipts/arrival per #88's owner rule. **The phone → board read receipt works** once the phone's

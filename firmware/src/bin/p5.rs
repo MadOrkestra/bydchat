@@ -739,6 +739,8 @@ const fn panel_from_env() -> cyd_board::display::Panel {
 
 /// One line of the on-screen message log. `target` is the conversation it belongs to, so a
 /// room, a direct chat and a group each show their own messages instead of one mixed stream.
+/// `Copy` because the persistence path duplicates a line out of the ring to re-encode it.
+#[derive(Clone, Copy)]
 struct UiLine {
     target: Target,
     peer: [u8; 8],
@@ -981,6 +983,9 @@ fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Opti
     // 5×7 font had no lowercase glyphs. The U8g2 face has them (measured: "hello" 26 px,
     // "HELLO" 30 px), so mangling what someone typed is no longer necessary.
     line.text[..len].copy_from_slice(&text[..len]);
+    // Encode before the line moves into the ring (its only copy): the record carries the
+    // line's final shape — tag retarget, seq, stamp, receipt id (#80 step 2).
+    let rec = msgrec_encode(&line, OUR_PEER.with(|p| *p) == peer, msglog_status(&line));
     UI_LOG.with(|log| {
         log.lines[log.next] = Some(line);
         log.next = (log.next + 1) % log.lines.len();
@@ -998,6 +1003,9 @@ fn ui_push_full(target_in: Target, peer: [u8; 8], text: &[u8], ts: u64, id: Opti
         unread_note(target);
         ui_wake();
     }
+    // Persist the line, now that it carries its final shape (tag retarget, seq, stamp,
+    // receipt id): the log is the boot restore's source (#80 step 2).
+    msglog_append(&rec);
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +1017,260 @@ macro_rules! p5 {
     ($($arg:tt)*) => {
         esp_println::println!("P5 {}", format_args!($($arg)*))
     };
+}
+
+// ---------------------------------------------------------------------------
+// Message persistence (#80 step 2). Every line [`ui_push_full`] shows is appended to a
+// CRC'd ring in the flash's last 64 KiB; at boot the newest twelve restore into
+// `UI_LOG` and our own DMs' receipt states rebuild into `SENT_STATUS`, so a reboot
+// (bench reflash, power cycle) no longer wipes the conversation. Receipt-state changes
+// re-append the record — the restore scans newest-first and the newest record per line
+// wins, which is also how a re-sent outbox DM supersedes its older self.
+// ---------------------------------------------------------------------------
+
+/// The message log lives in the last 64 KiB of the 4 MB flash: the app binary ends well
+/// below 0xD3000 and nothing else claims the tail. Sixteen 4 KiB sectors ≈ 190 records of
+/// ~320 B — several days of bench conversation. Recorded in `05` §2.1.
+const MSG_LOG_OFFSET: u32 = 0x3F_0000;
+const MSG_LOG_SECTORS: usize = 16;
+
+/// The mounted log; `None` after a mount failure (boot logs it loudly, the session
+/// continues RAM-only). All flash ops under this mutex are synchronous, so a second
+/// `FlashStorage` over `Peripherals::steal()` — the identity store already holds the
+/// first — is safe.
+static MSG_LOG: NonReentrantMutex<
+    Option<cyd_board::msglog::MsgLog<cyd_board::store::Region<RawFlash>>>,
+> = NonReentrantMutex::new(None);
+
+/// Our own peer id, captured at boot. `ui_push_full` runs inside frame processing where
+/// taking the node mutex again would deadlock, and the persist/restore paths need to tell
+/// our own echoes (which carry our peer) from received lines without it.
+static OUR_PEER: NonReentrantMutex<[u8; 8]> = NonReentrantMutex::new([0u8; 8]);
+
+/// Consecutive append failures before the log gives up for the session: a flash that
+/// refuses writes three times in a row (erased-out region, controller trouble) should not
+/// cost every message a retry.
+static MSGLOG_FAULTS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Record payload layout (fixed, 307 B): `flags | tag | tag_len | target[24] | peer[8] |
+/// seq(u32 LE) | ts(u32 LE, s) | id(u64 LE) | text_len | text[255]`.
+/// `flags` bit0 = ours (an echo of a DM we sent); bits1–2 = receipt state 0–3 (0 = n/a,
+/// 1 = sent, 2 = delivered, 3 = read — the checkmark's colour, #96).
+const MSGREC_TEXT_MAX: usize = TEXT_LOG;
+const MSGREC_LEN: usize = 1 + 1 + 1 + 24 + 8 + 4 + 4 + 8 + 1 + MSGREC_TEXT_MAX;
+
+/// Encode one shown line for the flash ring.
+fn msgrec_encode(line: &UiLine, ours: bool, status: u8) -> [u8; MSGREC_LEN] {
+    debug_assert!(status <= 3);
+    let mut rec = [0u8; MSGREC_LEN];
+    rec[0] = (ours as u8) | (status & 0b11) << 1;
+    let (tag, bytes, tag_len): (u8, &[u8], usize) = match &line.target {
+        Target::Public => (0, &[], 0),
+        Target::Channel(t, l) => (1, &t[..*l], *l),
+        Target::Dm(id) => (2, id, 8),
+        Target::Group(g) => (3, g, 16),
+    };
+    rec[1] = tag;
+    rec[2] = tag_len as u8;
+    rec[3..3 + tag_len].copy_from_slice(&bytes[..tag_len]);
+    let at = 3 + 24;
+    rec[at..at + 8].copy_from_slice(&line.peer);
+    rec[at + 8..at + 12].copy_from_slice(&line.seq.to_le_bytes());
+    rec[at + 12..at + 16].copy_from_slice(&line.ts.to_le_bytes());
+    rec[at + 16..at + 24].copy_from_slice(&line.id.to_le_bytes());
+    let text_at = at + 24;
+    rec[text_at] = line.len as u8;
+    rec[text_at + 1..text_at + 1 + line.len].copy_from_slice(&line.text[..line.len]);
+    rec
+}
+
+/// Decode a record payload back into a line (ours flag + status out). `false` = a shape
+/// the decoder does not trust (tag beyond the table, tag_len over its field) — skipped,
+/// never guessed at.
+fn msgrec_decode(payload: &[u8]) -> Option<(UiLine, bool, u8)> {
+    if payload.len() != MSGREC_LEN {
+        return None;
+    }
+    let ours = payload[0] & 1 != 0;
+    let status = (payload[0] >> 1) & 0b11;
+    let (tag, tag_len) = (payload[1], payload[2] as usize);
+    if tag_len > 24 {
+        return None;
+    }
+    let target = match (tag, tag_len) {
+        (0, 0) => Target::Public,
+        (1, 1..=24) => {
+            let mut t = [0u8; 24];
+            t[..tag_len].copy_from_slice(&payload[3..3 + tag_len]);
+            Target::Channel(t, tag_len)
+        }
+        (2, 8) => {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&payload[3..11]);
+            Target::Dm(id)
+        }
+        (3, 16) => {
+            let mut g = [0u8; 16];
+            g.copy_from_slice(&payload[3..19]);
+            Target::Group(g)
+        }
+        _ => return None,
+    };
+    let at = 3 + 24;
+    let mut peer = [0u8; 8];
+    peer.copy_from_slice(&payload[at..at + 8]);
+    let seq = u32::from_le_bytes(payload[at + 8..at + 12].try_into().ok()?);
+    let ts = u32::from_le_bytes(payload[at + 12..at + 16].try_into().ok()?);
+    let id = u64::from_le_bytes(payload[at + 16..at + 24].try_into().ok()?);
+    let text_at = at + 24;
+    let len = core::cmp::min(payload[text_at] as usize, MSGREC_TEXT_MAX);
+    let mut text = [0u8; TEXT_LOG];
+    text[..len].copy_from_slice(&payload[text_at + 1..text_at + 1 + len]);
+    Some((
+        UiLine {
+            target,
+            peer,
+            len,
+            text,
+            seq,
+            ts,
+            id,
+        },
+        ours,
+        status,
+    ))
+}
+
+/// The receipt state a line should carry in the log right now (0 = n/a).
+fn msglog_status(line: &UiLine) -> u8 {
+    if line.id == 0 {
+        return 0;
+    }
+    let ours = OUR_PEER.with(|p| *p);
+    if line.peer != ours {
+        return 0;
+    }
+    // The remote our own DM went to is not in the line (the echo carries our own peer as
+    // `peer`); the receipt ring is keyed by (remote, id), so look the id up across the
+    // ring the same way `conversation`'s status lookup does.
+    SENT_STATUS.with(|slots| {
+        slots
+            .iter()
+            .flatten()
+            .find(|(_, i, _)| *i == line.id)
+            .map(|(_, _, st)| *st)
+            .unwrap_or(1)
+    })
+}
+
+/// Append one shown line to the flash ring. Failures count toward a give-up threshold;
+/// the first one is logged.
+fn msglog_append(rec: &[u8; MSGREC_LEN]) {
+    if MSGLOG_FAULTS.load(Ordering::SeqCst) >= 3 {
+        return;
+    }
+    let ok = MSG_LOG.with(|slot| {
+        slot.as_mut()
+            .is_some_and(|log| log.append(&rec[..]).is_ok())
+    });
+    if ok {
+        MSGLOG_FAULTS.store(0, Ordering::SeqCst);
+    } else {
+        let faults = MSGLOG_FAULTS.fetch_add(1, Ordering::SeqCst) + 1;
+        if faults == 1 {
+            p5!("msglog: append failed ({faults}) — check the flash region");
+        } else if faults == 3 {
+            p5!("msglog: three append failures — persistence off for this session");
+        }
+    }
+}
+
+/// A sent DM's state moved (`note_sent`/`note_receipt`): re-append the line's record so
+/// the restore picks up the newest state. The line is found by id hash — receipt marks
+/// only ever decorate our own echoes (#96), which the peer check confirms.
+fn msglog_repersist(id: u64, status: u8) {
+    if id == 0 {
+        return;
+    }
+    let ours = OUR_PEER.with(|p| *p);
+    let line = UI_LOG.with(|log| {
+        log.lines
+            .iter()
+            .flatten()
+            .find(|slot| slot.id == id && slot.peer == ours)
+            .map(|slot| UiLine { ..*slot })
+    });
+    if let Some(line) = line {
+        msglog_append(&msgrec_encode(&line, true, status));
+    }
+}
+
+/// Mount the log and restore what it holds. Runs in `main` before the node exists — the
+/// frame there is shallow, and the scan holds ~3 KB of index that must not sit on the
+/// UI path's stack.
+fn msglog_init() {
+    let storage =
+        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    let region = cyd_board::store::Region::new(
+        RawFlash(storage),
+        MSG_LOG_OFFSET as usize,
+        MSG_LOG_SECTORS * cyd_board::msglog::MSG_SECTOR_LEN,
+    );
+    let mut log = match cyd_board::msglog::MsgLog::mount(region, cyd_board::msglog::MSG_SECTOR_LEN)
+    {
+        Ok(log) => log,
+        Err(e) => {
+            p5!(
+                "msglog: mount failed ({:?}) — messages will not survive a reboot",
+                e
+            );
+            return;
+        }
+    };
+    // Newest-first scan. Kept lines dedupe by seq: a receipt bump re-appends a record
+    // with the same seq, and the newest record per seq is the one to show. Receipt
+    // states rebuild first-wins the same way (newest record per (peer, id)).
+    let mut kept: [Option<UiLine>; 12] = [const { None }; 12];
+    let mut seen: [u32; 12] = [0; 12];
+    let mut kept_n = 0usize;
+    let mut max_seq = 0u32;
+    let restored = log.scan_newest_first(|rec| {
+        max_seq = max_seq.max(rec.seq);
+        let Some((line, ours, status)) = msgrec_decode(rec.payload) else {
+            return true;
+        };
+        if ours && line.id != 0 {
+            // The receipt ring is keyed by the REMOTE peer (`note_sent`/`note_receipt`),
+            // but an echo line's `peer` is our own id — the remote it was sent to is the
+            // `Target::Dm` payload (see `conversation`'s lookup, #90's lesson).
+            if let Target::Dm(remote) = line.target {
+                SENT_STATUS.with(|slots| {
+                    let present = slots
+                        .iter()
+                        .any(|s| s.is_some_and(|(p, i, _)| p == remote && i == line.id));
+                    if !present && let Some(at) = slots.iter().position(|s| s.is_none()) {
+                        slots[at] = Some((remote, line.id, status));
+                    }
+                });
+            }
+        }
+        if kept_n < seen.len() && !seen[..kept_n].contains(&rec.seq) {
+            seen[kept_n] = rec.seq;
+            kept[kept_n] = Some(line);
+            kept_n += 1;
+        }
+        true
+    });
+    // Oldest first into the ring, so `next` lands after the newest.
+    UI_LOG.with(|log| {
+        for i in (0..kept_n).rev() {
+            log.lines[log.next] = kept[i].take();
+            log.next = (log.next + 1) % log.lines.len();
+        }
+    });
+    // New arrivals must sort after everything restored (#3's ordering across reboots).
+    ARRIVAL_SEQ.fetch_max(max_seq, Ordering::SeqCst);
+    p5!("msglog: mounted, {restored} records, restored {kept_n} lines");
 }
 
 // ---------------------------------------------------------------------------
@@ -2095,6 +2357,8 @@ fn note_sent(peer: [u8; 8], id: &[u8]) {
         let at = slots.iter().position(|s| s.is_none()).unwrap_or(0);
         slots[at] = Some((peer, id_hash(id), 1));
     });
+    // Persist the state change so a reboot restores "sent", not an older shape (#80).
+    msglog_repersist(id_hash(id), 1);
 }
 
 /// A delivered (0x03) / read (0x02) receipt arrived for `id` from `peer`: bump the status.
@@ -2121,6 +2385,8 @@ fn note_receipt(peer: [u8; 8], kind: u8, id: &[u8]) {
             }
         }
     });
+    // Persist the state change so a reboot restores the newest mark colour (#80).
+    msglog_repersist(id_hash(id), status);
     ui_wake_full();
 }
 
@@ -4337,12 +4603,19 @@ async fn main(_spawner: Spawner) {
     //    the heap or the scheduler, so the order is free. The identity comes from NVS first
     //    (#22): `identity_init` only does flash reads through esp-storage, no node temporary.
     identity_init();
+    // The message log mounts at the same shallow point of the frame as the identity store:
+    // its boot scan holds ~3 KB of index, and everything later on this stack (the node
+    // temporary, the radio bring-up) is deeper (#80 step 2).
+    msglog_init();
     if DEV_SEED_IN_USE.load(Ordering::SeqCst) {
         p5!(
             "boot: WARNING — dev-seed identity in use: the keys are derivable from this public repo, sessions/DMs are refused without ALLOW_DEV_IDENTITY=1 (#23)."
         );
     }
     node_init();
+    // The persistence paths must tell our own echoes from received lines without taking
+    // the node mutex (they run inside frame processing) — capture the id once, here.
+    node(|n| OUR_PEER.with(|p| *p = n.peer_id()));
     // Groups the phone invited us to last run, so a reflash does not cost the group its name or
     // key (bench, 2026-12-14: after every flash the dropdown went back to #341C). Here, not inside
     // `node_init`, because that frame still holds the 12 KiB `Node` temporary.

@@ -104,6 +104,25 @@ pub struct MsgRecord<'a> {
     pub payload: &'a [u8],
 }
 
+/// The scan's compact index entry: 12 bytes, so a full 64 KiB region costs ~3 KB of scan
+/// frame rather than the ~5.6 KB a `usize`-wide tuple cost (one shared stack — see the
+/// note in [`MsgLog::scan_newest_first`]).
+#[derive(Clone, Copy)]
+struct RecRef {
+    seq: u32,
+    /// Record header's absolute offset within the region.
+    at: u32,
+    len: u16,
+}
+
+impl RecRef {
+    const ZERO: Self = Self {
+        seq: 0,
+        at: 0,
+        len: 0,
+    };
+}
+
 /// The append-only message ring. Owns its flash window; one instance per region.
 pub struct MsgLog<F: Flash> {
     flash: F,
@@ -229,10 +248,13 @@ impl<F: Flash> MsgLog<F> {
     /// returns false to stop early. Records are visited exactly once; torn or foreign bytes
     /// are skipped silently.
     pub fn scan_newest_first(&mut self, mut visitor: impl FnMut(MsgRecord<'_>) -> bool) -> usize {
-        // Collect (sector, offset, seq, len), then visit in seq order. The RAM cost is the
-        // record index: `records` bounds at what a sector can hold times the sector count.
-        let mut records: [(usize, usize, u32, u16); RECORD_INDEX_MAX] =
-            [(0, 0, 0, 0); RECORD_INDEX_MAX];
+        // Collect a compact index — (seq, absolute offset, payload len), 12 bytes per
+        // record — then visit in seq order. The whole scan (index + the read buffer) must
+        // stay small because every task in this firmware shares one stack: the first draft
+        // held four `usize`-wide fields per record and came to ~5.6 KB of frame, which a UI
+        // task has no business demanding. Overflow drops the *oldest* records only: the
+        // array fills in ring order, oldest sector first, and the visit sorts by seq.
+        let mut records = [RecRef::ZERO; RECORD_INDEX_MAX];
         let mut count = 0;
         let mut buffer = [0u8; MSG_RECORD_MAX];
         for sector in 0..self.sector_count {
@@ -243,7 +265,11 @@ impl<F: Flash> MsgLog<F> {
                 match Self::step(&mut self.flash, base + self.sector_len, base + offset) {
                     Step::Record { seq, len } => {
                         if count < RECORD_INDEX_MAX {
-                            records[count] = (sector, offset, seq, len as u16);
+                            records[count] = RecRef {
+                                seq,
+                                at: (base + offset) as u32,
+                                len: len as u16,
+                            };
                             count += 1;
                         }
                         offset += MSG_HEADER_LEN + len + MSG_CRC_LEN;
@@ -260,16 +286,16 @@ impl<F: Flash> MsgLog<F> {
         // (records sit in seq order within sectors, sectors in ring order).
         for i in 1..count {
             let mut j = i;
-            while j > 0 && records[j].2 > records[j - 1].2 {
+            while j > 0 && records[j].seq > records[j - 1].seq {
                 records.swap(j, j - 1);
                 j -= 1;
             }
         }
         let mut visited = 0;
-        for &(sector, offset, seq, len) in &records[..count] {
-            let len = len as usize;
+        for rec in &records[..count] {
+            let len = rec.len as usize;
             let record_len = MSG_HEADER_LEN + len + MSG_CRC_LEN;
-            let base = sector * self.sector_len + offset;
+            let base = rec.at as usize;
             if self.flash.read(base, &mut buffer[..record_len]).is_err() {
                 continue;
             }
@@ -286,7 +312,7 @@ impl<F: Flash> MsgLog<F> {
             }
             visited += 1;
             if !visitor(MsgRecord {
-                seq,
+                seq: rec.seq,
                 payload: &buffer[MSG_HEADER_LEN..MSG_HEADER_LEN + len],
             }) {
                 break;
