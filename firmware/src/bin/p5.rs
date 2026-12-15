@@ -5477,6 +5477,14 @@ impl Talk {
 fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
     let selected = SELECTED.with(|s| *s);
     let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+    // The peer our own DMs were sent to: the receipt ring is keyed by the *remote* peer
+    // (`note_sent`/`note_receipt`), while the echo line's `slot.peer` is our own id —
+    // that is what `mine` is computed from. Looking the status up by `slot.peer` therefore
+    // never matched and no ✓ ever rendered (#90).
+    let remote = match selected {
+        Target::Dm(id) => Some(id),
+        _ => None,
+    };
     UI_LOG.with(|log| {
         let mut v = alloc::vec::Vec::new();
         // Insertion order, not slot order: `next` is where the next write lands, so the oldest
@@ -5505,10 +5513,9 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
             } else {
                 alloc::string::String::new()
             };
-            let status = if mine && slot.id != 0 {
-                status_of(slot.peer, &slot.id)
-            } else {
-                0
+            let status = match (mine, remote) {
+                (true, Some(peer)) if slot.id != 0 => status_of(peer, &slot.id),
+                _ => 0,
             };
             // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
             // follow-up). A message with a stamp wraps inside the stamp's narrower budget
