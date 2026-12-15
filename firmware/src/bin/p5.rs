@@ -2056,8 +2056,12 @@ type SeenDm = ([DmKey; SEEN_DM_SLOTS], usize);
 type SentReceipt = ([u8; 8], u64, u8);
 /// Receipt status of our own sent DMs (#62).
 static SENT_STATUS: NonReentrantMutex<[Option<SentReceipt>; 8]> = NonReentrantMutex::new([None; 8]);
-/// One received-but-unread DM id: (peer, message id) (#62).
-type UnreadDm = ([u8; 8], [u8; 16]);
+/// One received-but-unread DM id: (peer, message id, id length) (#62, #91). The id is the
+/// **full** wire id — the read receipt's body must be the exact id the sender knows, and a
+/// truncated one is discarded by the app as "unknown message id" (#91: the old 16-byte
+/// `id16` cut the 36-character UUIDs to a prefix no app could match).
+const RECV_ID_MAX: usize = 64;
+type UnreadDm = ([u8; 8], [u8; RECV_ID_MAX], usize);
 /// Received DM ids not yet acknowledged with a read receipt, per peer (#62).
 static RECV_UNREAD: NonReentrantMutex<[Option<UnreadDm>; 8]> = NonReentrantMutex::new([None; 8]);
 
@@ -2126,16 +2130,30 @@ fn status_of(peer: [u8; 8], id: &u64) -> u8 {
 }
 
 /// Remember a received DM id until the conversation is opened and a read receipt goes out.
+/// The full id is stored verbatim (#91): the `0x02` body must equal the id the sender
+/// knows, byte for byte.
 fn note_unread_dm(peer: [u8; 8], id: &[u8]) {
+    if id.len() > RECV_ID_MAX {
+        // Upstream sends 36-character UUIDs; a longer id is non-stock. Withholding the
+        // receipt beats sending one the app can never match (the #91 truncation bug).
+        p5!(
+            "pm: message id {} bytes exceeds the unread ring's {} — read receipt withheld",
+            id.len(),
+            RECV_ID_MAX
+        );
+        return;
+    }
     RECV_UNREAD.with(|slots| {
         if slots
             .iter()
-            .any(|s| s.is_some_and(|(p, i)| p == peer && i == id16(id)))
+            .any(|s| s.is_some_and(|(p, i, l)| p == peer && &i[..l] == id))
         {
             return;
         }
         let at = slots.iter().position(|s| s.is_none()).unwrap_or(0);
-        slots[at] = Some((peer, id16(id)));
+        let mut stored = [0u8; RECV_ID_MAX];
+        stored[..id.len()].copy_from_slice(id);
+        slots[at] = Some((peer, stored, id.len()));
     });
 }
 
@@ -2172,11 +2190,12 @@ fn send_read_receipts_for(peer: [u8; 8]) {
     }
     RECV_UNREAD.with(|slots| {
         for s in slots.iter_mut() {
-            if let Some((p, i)) = s
+            if let Some((p, i, l)) = s
                 && *p == peer
             {
-                let id = *i;
-                send_receipt(&peer, inner::TYPE_READ_RECEIPT, &id);
+                let mut id = [0u8; RECV_ID_MAX];
+                id.copy_from_slice(i);
+                send_receipt(&peer, inner::TYPE_READ_RECEIPT, &id[..*l]);
                 *s = None;
             }
         }
