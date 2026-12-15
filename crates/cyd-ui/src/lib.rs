@@ -1218,13 +1218,13 @@ impl Screen {
             _ => RECEIPT_SENT,
         };
         // The glyph straddles the stamp's baseline like a piece of text: its ink spans
-        // `baseline−4..baseline+1`, inside the text's glyph box (`baseline−7..baseline+2`)
-        // — the first version hung in the descender zone and read as misaligned (bench,
-        // #102).
+        // `baseline−6..baseline−1`, centred on the text's visual centre (x-height centre
+        // ≈ baseline−3.5). The first two placements sat low — descender zone, then
+        // +1.5 px off — and both read as misaligned on the glass (#102, bench).
         let check = [
-            Point::new(x, baseline - 1),
-            Point::new(x + 2, baseline + 1),
-            Point::new(x + 5, baseline - 4),
+            Point::new(x, baseline - 3),
+            Point::new(x + 2, baseline - 1),
+            Point::new(x + 5, baseline - 6),
         ];
         Polyline::new(&check)
             .into_styled(PrimitiveStyle::with_stroke(colour, 1))
