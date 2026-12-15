@@ -5520,11 +5520,11 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
             // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
             // follow-up). A message with a stamp wraps inside the stamp's narrower budget
             // on every line, so no bubble can reach across and overlap the stamp. A
-            // message that carries a receipt mark also reserves the mark's room (gap
-            // included) on every line, so the mark drawn after its last line never
-            // covers the text (#94).
+            // message of ours that carries a receipt mark reserves the checkmark's room
+            // too: the mark sits beside the stamp at the screen edge (#96), so the
+            // stamp+check block and the right-aligned bubble can never overlap.
             let mark_w = if mine && status > 0 {
-                cyd_ui::receipt_mark_width(status) + cyd_ui::RECEIPT_MARK_GAP
+                cyd_ui::RECEIPT_CHECK_W + cyd_ui::RECEIPT_MARK_GAP
             } else {
                 0
             };
