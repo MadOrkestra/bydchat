@@ -5525,8 +5525,24 @@ fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
         // undecryptable there, the relay floods it into dedup, and the outbound slot burns.
         // The last-heard link is proven by the peer's own traffic ([`PEER_LINK`]); without
         // fresh traffic, there is no path and the caller learns so.
+        //
+        // #120's bench round adds the second half of that test: "last heard" includes
+        // traffic that arrived RELAYED through the link, and a relayed arrival is not a
+        // path — the bench sent a DM to c1 the moment c1's direct link had died, the
+        // last-heard entry pointed at the phone's link (c1's frames had been arriving
+        // relayed through it), the c1-sealed frame went to the phone and died quietly,
+        // and because the queue accepted it the outbox never parked a copy: nothing
+        // re-sent when c1 came back. The fallback now answers only while the peer is
+        // still FRESH on the mesh (`peer_active`, the same 30 s window the peer table
+        // expires on) — a peer heard only through relays is tabled by its relayed
+        // announces, so multi-hop routing keeps working; a peer gone past the timeout
+        // has no path, and the caller parks.
         match peer_last_link(peer) {
-            Some(link) if s.up(link) => Some(link),
+            Some(link)
+                if s.up(link) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false) =>
+            {
+                Some(link)
+            }
             _ => None,
         }
     })
