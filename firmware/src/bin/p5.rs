@@ -6305,11 +6305,7 @@ fn ui_draw_log(
 /// newest-first and returned in ASCENDING order so a rank maps to chronological
 /// position: ranks `0..hist_n` are flash, ranks `hist_n..total` are the RAM ring's
 /// matching lines. Returns the rank table, the flash count, and the conversation's total.
-fn conversation_ranks() -> (
-    [(u32, u32, u32); MSG_INDEX_SLOTS],
-    usize,
-    usize,
-) {
+fn conversation_ranks() -> ([(u32, u32, u32); MSG_INDEX_SLOTS], usize, usize) {
     let selected = SELECTED.with(|s| *s);
     // The ring's payload seqs, so history records that are already live in the ring are
     // matched exactly — the old header-seq-vs-payload-seq comparison (`loc.seq >=
