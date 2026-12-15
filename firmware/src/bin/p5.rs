@@ -2517,36 +2517,60 @@ fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
     })
 }
 
-/// Take the queued frame if this link carries a session with the frame's peer.
+/// Take the queued frame if this link can deliver it — directly, or into the mesh.
 ///
-/// Matching is on the *peer*, not the link the frame was queued for: between queueing and the
-/// next tick the link can end and the peer can come back on a different slot (a peripheral slot
-/// is reused by whoever dials next), and the peer-matched check sends the frame wherever that
-/// peer's session actually lives. Sending one peer's sealed message over another's link looks
-/// like a delivered message that never arrives (observed 2026-12-13: `queued a 113 byte DM`
-/// with no `pm:` on the other board).
+/// History, because each rule here was paid for on the bench:
+/// * **2026-12-13:** sending one peer's sealed message over another's link looks like a
+///   delivered message that never arrives (`queued a 113 byte DM` with no `pm:` on the other
+///   board) — so the frame only leaves on a link that demonstrably carries its peer.
+/// * **2026-12-15, first attempt:** a link that is up but whose handshake has not re-run yet
+///   has an empty session slot; dropping there ate a queued DM exactly when its link came
+///   back (`queued a 76 byte DM` → link up → `dropped a queued frame … carries None` → the
+///   reply never left). The frame must wait through that window: the seal is tied to the
+///   *session*, which survives link drops.
+/// * **2026-12-15, second attempt:** the one-peer-per-link slot map is itself lossy — one
+///   link can carry two sessions (a handshake relayed through this peer), and the slot names
+///   whichever handshake completed last, so a strict slot match jams the single-frame queue
+///   forever (the c2 reply that never appeared on screen or on the phone). The node's session
+///   table is the authority; see the match arms. Known limit: a *re-handshake* while a frame
+///   waits leaves the seal stale — the phone's decrypt fails and its content is lost.
+///   Re-sealing at send time is the thorough fix.
 ///
-/// A session slot of `None` means "no session on this link *yet*" — the link can be up with its
-/// handshake still running — so the frame *waits* rather than being dropped. Dropping there ate
-/// a queued DM exactly when its link came back (2026-12-15: `queued a 76 byte DM` → link up →
-/// `dropped a queued frame … the central0 link now carries None` → the reply never left). The
-/// frame was sealed under the peer's session, which survives link drops, so waiting delivers it
-/// on the next tick once the session slot is repopulated. Known limit (not fixed here): if the
-/// peer *re-handshakes* while the frame waits, the seal is stale and the phone's decrypt fails —
-/// the app then clears and re-initiates; the frame left, but its content is lost. Re-sealing at
-/// send time is the thorough fix.
 /// The peer tag a broadcast frame (a public post) carries: no single recipient, so it is taken
 /// on whatever link it was queued for.
 const BROADCAST_PEER: [u8; 8] = [0; 8];
 
 fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
     let current = SESSION_PEERS.with(|slots| slots[link.index()]);
+    let up = stats(|s| s.up(link));
     OUTBOUND.with(|slot| match slot {
         // A broadcast leaves on the link it was queued for, whatever that link carries.
         Some(outbound) if outbound.peer == BROADCAST_PEER && outbound.link == link => slot.take(),
-        // A DM leaves on the first link whose session is with its peer — the queued link is
-        // only a hint. No session (or another peer's session) here: the frame stays queued.
-        Some(outbound) if current.is_some() && current == Some(outbound.peer) => slot.take(),
+        // Direct hit: this link's session slot names the frame's peer.
+        Some(outbound) if current == Some(outbound.peer) => slot.take(),
+        // The slot is not authoritative: it holds ONE peer per link, but one link can carry
+        // TWO sessions (a handshake relayed through this peer establishes the remote peer's
+        // session over it, and the slot ends up naming whichever handshake completed last —
+        // measured 2026-12-15 on the relay test, where the e0ab slot was overwritten by ed13
+        // and the frame for e0ab waited forever, jamming the one-frame queue behind it). The
+        // node's own session table is the authority: a frame whose peer has a session leaves
+        // on any up link — if this link is not the peer's own, the receiving peer relays the
+        // frame (directed frames are relayable; that is the mesh working). A frame whose peer
+        // has NO session anywhere can never be opened again — its seal died with the session —
+        // so it is dropped, loudly, to unblock the queue.
+        Some(outbound) if up => {
+            let has_session = node(|n| n.session(&outbound.peer).is_some()).unwrap_or(false);
+            if has_session {
+                slot.take()
+            } else {
+                let dead = slot.take();
+                p5!(
+                    "console: dropped a queued DM for {:02x?} — no session with that peer exists any more, the seal is undecryptable",
+                    dead.as_ref().map(|out| out.peer),
+                );
+                None
+            }
+        }
         Some(_) => None,
         None => None,
     })
