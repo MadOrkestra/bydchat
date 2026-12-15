@@ -123,6 +123,18 @@ impl RecRef {
     };
 }
 
+/// Where one record lives, for on-demand reads without a full rescan: `index` hands these
+/// out, `read_at` reads one back (CRC-checked). The caller that keeps an index across the
+/// session (the firmware's scrollback) stores `(seq, at)` pairs and lets `read_at` fetch
+/// the length from the record's own header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordLoc {
+    pub seq: u32,
+    /// Record header's absolute offset within the region.
+    pub at: u32,
+    pub len: u16,
+}
+
 /// The append-only message ring. Owns its flash window; one instance per region.
 pub struct MsgLog<F: Flash> {
     flash: F,
@@ -189,8 +201,10 @@ impl<F: Flash> MsgLog<F> {
     }
 
     /// Append one record. Erases the next sector first when the payload does not fit the
-    /// active one — in a ring written strictly in order, that is the oldest data.
-    pub fn append(&mut self, payload: &[u8]) -> Result<(), MsgError> {
+    /// active one — in a ring written strictly in order, that is the oldest data. Returns
+    /// where the record landed, so a caller keeping a RAM index can extend it without a
+    /// rescan.
+    pub fn append(&mut self, payload: &[u8]) -> Result<RecordLoc, MsgError> {
         if payload.len() > MSG_PAYLOAD_MAX {
             return Err(MsgError::TooBig);
         }
@@ -241,22 +255,50 @@ impl<F: Flash> MsgLog<F> {
             .map_err(|_| MsgError::Flash)?;
         self.next_seq = seq.wrapping_add(1);
         self.append += record_len;
-        Ok(())
+        Ok(RecordLoc {
+            seq,
+            at: base as u32,
+            len: payload.len() as u16,
+        })
     }
 
     /// Walk every verifying record, **newest first** (by sequence number). The visitor
     /// returns false to stop early. Records are visited exactly once; torn or foreign bytes
     /// are skipped silently.
     pub fn scan_newest_first(&mut self, mut visitor: impl FnMut(MsgRecord<'_>) -> bool) -> usize {
-        // Collect a compact index — (seq, absolute offset, payload len), 12 bytes per
-        // record — then visit in seq order. The whole scan (index + the read buffer) must
-        // stay small because every task in this firmware shares one stack: the first draft
-        // held four `usize`-wide fields per record and came to ~5.6 KB of frame, which a UI
-        // task has no business demanding. Overflow drops the *oldest* records only: the
-        // array fills in ring order, oldest sector first, and the visit sorts by seq.
+        let mut index = [RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; RECORD_INDEX_MAX];
+        let count = self.index(&mut index);
+        let mut buffer = [0u8; MSG_PAYLOAD_MAX];
+        let mut visited = 0;
+        for loc in index[..count].iter().rev() {
+            let Ok(loc) = self.read_at(loc.at, &mut buffer) else {
+                continue;
+            };
+            visited += 1;
+            if !visitor(MsgRecord {
+                seq: loc.seq,
+                payload: &buffer[..loc.len as usize],
+            }) {
+                break;
+            }
+        }
+        visited
+    }
+
+    /// Index every record whose shape verifies, **ascending by seq**, into `out` — the
+    /// oldest first, so a caller reading history walks `out` backwards. When `out` is
+    /// smaller than the log, the *newest* records are kept (history truncates at its old
+    /// end). Records are indexed by shape only; [`Self::read_at`] CRC-verifies on read.
+    /// The full scan (index + read buffer) must stay small because every task in this
+    /// firmware shares one stack: the first draft held four `usize`-wide fields per record
+    /// and came to ~5.6 KB of frame, which a UI task has no business demanding.
+    pub fn index(&mut self, out: &mut [RecordLoc]) -> usize {
         let mut records = [RecRef::ZERO; RECORD_INDEX_MAX];
         let mut count = 0;
-        let mut buffer = [0u8; MSG_RECORD_MAX];
         for sector in 0..self.sector_count {
             // `offset` is sector-relative; `step` sees it region-absolute.
             let base = sector * self.sector_len;
@@ -282,43 +324,70 @@ impl<F: Flash> MsgLog<F> {
                 }
             }
         }
-        // Insertion sort newest-first: the index is small and almost sorted after a mount
+        // Insertion sort ascending: the index is small and almost sorted after a mount
         // (records sit in seq order within sectors, sectors in ring order).
         for i in 1..count {
             let mut j = i;
-            while j > 0 && records[j].seq > records[j - 1].seq {
+            while j > 0 && records[j].seq < records[j - 1].seq {
                 records.swap(j, j - 1);
                 j -= 1;
             }
         }
-        let mut visited = 0;
-        for rec in &records[..count] {
-            let len = rec.len as usize;
-            let record_len = MSG_HEADER_LEN + len + MSG_CRC_LEN;
-            let base = rec.at as usize;
-            if self.flash.read(base, &mut buffer[..record_len]).is_err() {
-                continue;
-            }
-            // Re-verify in full: the mount scan CRCs at scan time? No — `step` checks only
-            // the shape; the CRC is checked here, where the record is actually handed out.
-            let crc_stored = u32::from_le_bytes([
-                buffer[record_len - 4],
-                buffer[record_len - 3],
-                buffer[record_len - 2],
-                buffer[record_len - 1],
-            ]);
-            if crc32(&buffer[..record_len - MSG_CRC_LEN]) != crc_stored {
-                continue;
-            }
-            visited += 1;
-            if !visitor(MsgRecord {
-                seq: rec.seq,
-                payload: &buffer[MSG_HEADER_LEN..MSG_HEADER_LEN + len],
-            }) {
-                break;
-            }
+        // Truncate at the OLD end when `out` cannot hold everything.
+        let keep = core::cmp::min(count, out.len());
+        for (dst, src) in out[..keep].iter_mut().zip(&records[count - keep..count]) {
+            *dst = RecordLoc {
+                seq: src.seq,
+                at: src.at,
+                len: src.len,
+            };
         }
-        visited
+        keep
+    }
+
+    /// Read the record whose header sits at region-absolute offset `at` (as [`Self::index`]
+    /// reported it) into `buf`, CRC-checked; returns its `(seq, payload len)`. A record that
+    /// no longer verifies (erased, torn, CRC mismatch) is an error, never guessed data.
+    pub fn read_at(&mut self, at: u32, buf: &mut [u8]) -> Result<RecordLoc, MsgError> {
+        let at = at as usize;
+        let mut head = [0u8; MSG_HEADER_LEN];
+        if at + MSG_HEADER_LEN > self.sector_count * self.sector_len {
+            return Err(MsgError::TooSmall);
+        }
+        self.flash
+            .read(at, &mut head)
+            .map_err(|_| MsgError::Flash)?;
+        if head[0] != MSG_KIND || head[7] != MSG_COMMIT {
+            return Err(MsgError::Flash);
+        }
+        let len = u16::from_le_bytes([head[1], head[2]]) as usize;
+        if len > MSG_PAYLOAD_MAX || len > buf.len() {
+            return Err(MsgError::TooBig);
+        }
+        let record_len = MSG_HEADER_LEN + len + MSG_CRC_LEN;
+        if at + record_len > self.sector_count * self.sector_len {
+            return Err(MsgError::Flash);
+        }
+        let mut body = [0u8; MSG_HEADER_LEN + MSG_PAYLOAD_MAX];
+        body[..MSG_HEADER_LEN].copy_from_slice(&head);
+        self.flash
+            .read(at + MSG_HEADER_LEN, &mut body[MSG_HEADER_LEN..record_len])
+            .map_err(|_| MsgError::Flash)?;
+        let crc_stored = u32::from_le_bytes([
+            body[record_len - 4],
+            body[record_len - 3],
+            body[record_len - 2],
+            body[record_len - 1],
+        ]);
+        if crc32(&body[..record_len - MSG_CRC_LEN]) != crc_stored {
+            return Err(MsgError::Flash);
+        }
+        buf[..len].copy_from_slice(&body[MSG_HEADER_LEN..record_len - MSG_CRC_LEN]);
+        Ok(RecordLoc {
+            seq: u32::from_le_bytes([head[3], head[4], head[5], head[6]]),
+            at: at as u32,
+            len: len as u16,
+        })
     }
 
     /// Decode one record slot at `offset` in a sector: the record shape without the CRC
@@ -567,5 +636,55 @@ mod tests {
             MsgLog::mount(MemFlash::<4096>::erased(), MSG_SECTOR_LEN),
             Err(MsgError::TooSmall)
         ));
+    }
+
+    #[test]
+    fn the_index_and_point_read_agree_with_the_scan() {
+        let mut log = MsgLog::mount(MemFlash::<16384>::erased(), MSG_SECTOR_LEN).expect("mount");
+        let mut appends = 0;
+        for i in 0..40u32 {
+            let payload = [i as u8; 24];
+            log.append(&payload).expect("append");
+            appends += 1;
+        }
+        let mut index = [RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; 8];
+        let kept = log.index(&mut index);
+        // 40 records, 8 kept: the NEWEST eight, ascending (seqs start at 1).
+        assert_eq!(kept, 8);
+        assert_eq!(index[0].seq, (40 - 8 + 1) as u32);
+        assert_eq!(index[7].seq, 40);
+        // A point read returns the same payload the scan hands out, CRC-verified. The
+        // payload of the i-th append (seq = i+1) is `[i; 24]`.
+        let mut buf = [0u8; MSG_PAYLOAD_MAX];
+        for loc in &index {
+            let read = log.read_at(loc.at, &mut buf).expect("read_at");
+            assert_eq!((read.seq, read.len as usize), (loc.seq, loc.len as usize));
+            assert_eq!(buf[..read.len as usize], [(loc.seq - 1) as u8; 24]);
+        }
+        // An offset that is not a record header is refused, never guessed at.
+        assert!(log.read_at(index[0].at + 1, &mut buf).is_err());
+        // A buffer too small for the payload is refused before any write into it.
+        let mut tiny = [0u8; 4];
+        assert!(matches!(
+            log.read_at(index[0].at, &mut tiny),
+            Err(MsgError::TooBig)
+        ));
+    }
+
+    #[test]
+    fn append_reports_where_the_record_landed() {
+        let mut log = MsgLog::mount(MemFlash::<8192>::erased(), MSG_SECTOR_LEN).expect("mount");
+        let first = log.append(b"one").expect("append");
+        let second = log.append(b"two").expect("append");
+        assert_eq!(second.seq, first.seq + 1);
+        assert!(second.at > first.at);
+        let mut buf = [0u8; MSG_PAYLOAD_MAX];
+        let read = log.read_at(first.at, &mut buf).expect("read_at");
+        assert_eq!((read.seq, read.len as usize), (first.seq, 3));
+        assert_eq!(&buf[..3], b"one");
     }
 }

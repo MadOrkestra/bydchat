@@ -1042,6 +1042,15 @@ static MSG_LOG: NonReentrantMutex<
     Option<cyd_board::msglog::MsgLog<cyd_board::store::Region<RawFlash>>>,
 > = NonReentrantMutex::new(None);
 
+/// One record is always 319 B (fixed 307-byte payload + header + CRC), so sixteen 4 KiB
+/// sectors hold at most 192 — the RAM index of what the flash ring contains, for the
+/// scrollback to read history on demand (#79) instead of rescanning 64 KiB per repaint.
+/// `(seq, region-absolute offset)` pairs, 8 B each; entries are never removed, and a
+/// wrapped-erased record simply refuses its point read. ~1.5 KB of .bss.
+const MSG_INDEX_SLOTS: usize = 192;
+static MSG_INDEX: NonReentrantMutex<([(u32, u32); MSG_INDEX_SLOTS], usize)> =
+    NonReentrantMutex::new(([(0, 0); MSG_INDEX_SLOTS], 0));
+
 /// Our own peer id, captured at boot. `ui_push_full` runs inside frame processing where
 /// taking the node mutex again would deadlock, and the persist/restore paths need to tell
 /// our own echoes (which carry our peer) from received lines without it.
@@ -1169,18 +1178,26 @@ fn msglog_append(rec: &[u8; MSGREC_LEN]) {
     if MSGLOG_FAULTS.load(Ordering::SeqCst) >= 3 {
         return;
     }
-    let ok = MSG_LOG.with(|slot| {
-        slot.as_mut()
-            .is_some_and(|log| log.append(&rec[..]).is_ok())
-    });
-    if ok {
-        MSGLOG_FAULTS.store(0, Ordering::SeqCst);
-    } else {
-        let faults = MSGLOG_FAULTS.fetch_add(1, Ordering::SeqCst) + 1;
-        if faults == 1 {
-            p5!("msglog: append failed ({faults}) — check the flash region");
-        } else if faults == 3 {
-            p5!("msglog: three append failures — persistence off for this session");
+    let loc = MSG_LOG.with(|slot| slot.as_mut().and_then(|log| log.append(&rec[..]).ok()));
+    match loc {
+        Some(loc) => {
+            // Extend the RAM index (ascending by seq, since appends only go up) so the
+            // scrollback can read this record back without a rescan (#79).
+            MSG_INDEX.with(|slot| {
+                if slot.1 < MSG_INDEX_SLOTS {
+                    slot.0[slot.1] = (loc.seq, loc.at);
+                    slot.1 += 1;
+                }
+            });
+            MSGLOG_FAULTS.store(0, Ordering::SeqCst);
+        }
+        None => {
+            let faults = MSGLOG_FAULTS.fetch_add(1, Ordering::SeqCst) + 1;
+            if faults == 1 {
+                p5!("msglog: append failed ({faults}) — check the flash region");
+            } else if faults == 3 {
+                p5!("msglog: three append failures — persistence off for this session");
+            }
         }
     }
 }
@@ -1227,17 +1244,32 @@ fn msglog_init() {
             return;
         }
     };
-    // Newest-first scan. Kept lines dedupe by seq: a receipt bump re-appends a record
-    // with the same seq, and the newest record per seq is the one to show. Receipt
-    // states rebuild first-wins the same way (newest record per (peer, id)).
+    // One scan serves both jobs: `index` orders every record ascending by seq, the
+    // newest-12 restore walks it backwards (newest first), and the same index installs
+    // into `MSG_INDEX` for the session's scrollback reads (#79). Kept lines dedupe by
+    // seq: a receipt bump re-appends a record with the same seq, and the newest record
+    // per seq is the one to show. Receipt states rebuild first-wins the same way (newest
+    // record per (peer, id)).
+    let mut idx = [cyd_board::msglog::RecordLoc {
+        seq: 0,
+        at: 0,
+        len: 0,
+    }; MSG_INDEX_SLOTS];
+    let indexed = log.index(&mut idx);
     let mut kept: [Option<UiLine>; 12] = [const { None }; 12];
     let mut seen: [u32; 12] = [0; 12];
     let mut kept_n = 0usize;
     let mut max_seq = 0u32;
-    let restored = log.scan_newest_first(|rec| {
-        max_seq = max_seq.max(rec.seq);
-        let Some((line, ours, status)) = msgrec_decode(rec.payload) else {
-            return true;
+    let mut visited = 0usize;
+    let mut buffer = [0u8; cyd_board::msglog::MSG_PAYLOAD_MAX];
+    for loc in idx[..indexed].iter().rev() {
+        max_seq = max_seq.max(loc.seq);
+        let Ok(loc) = log.read_at(loc.at, &mut buffer) else {
+            continue;
+        };
+        visited += 1;
+        let Some((line, ours, status)) = msgrec_decode(&buffer[..loc.len as usize]) else {
+            continue;
         };
         if ours && line.id != 0 {
             // The receipt ring is keyed by the REMOTE peer (`note_sent`/`note_receipt`),
@@ -1254,13 +1286,12 @@ fn msglog_init() {
                 });
             }
         }
-        if kept_n < seen.len() && !seen[..kept_n].contains(&rec.seq) {
-            seen[kept_n] = rec.seq;
+        if kept_n < seen.len() && !seen[..kept_n].contains(&loc.seq) {
+            seen[kept_n] = loc.seq;
             kept[kept_n] = Some(line);
             kept_n += 1;
         }
-        true
-    });
+    }
     // Oldest first into the ring, so `next` lands after the newest.
     UI_LOG.with(|log| {
         for i in (0..kept_n).rev() {
@@ -1270,7 +1301,13 @@ fn msglog_init() {
     });
     // New arrivals must sort after everything restored (#3's ordering across reboots).
     ARRIVAL_SEQ.fetch_max(max_seq, Ordering::SeqCst);
-    p5!("msglog: mounted, {restored} records, restored {kept_n} lines");
+    MSG_INDEX.with(|slot| {
+        for (i, loc) in idx[..indexed].iter().enumerate() {
+            slot.0[i] = (loc.seq, loc.at);
+        }
+        slot.1 = indexed;
+    });
+    p5!("msglog: mounted, {indexed} indexed / {visited} verified, restored {kept_n} lines");
 }
 
 // ---------------------------------------------------------------------------
@@ -5890,6 +5927,101 @@ fn ui_draw_log(
     (talks.len() - start, _extent)
 }
 
+/// Repaint the log band showing the window that sits `back` messages above the live tail
+/// (#79). The RAM ring carries only the newest twelve lines; older messages are read from
+/// the flash log through the RAM index, one record per paint step (~520 B of buffer, one
+/// `read_at` per message — cheap next to the 10 MHz panel repaint). Returns the shown
+/// (count, extent) and whether the window hit the conversation's oldest message — the
+/// caller clamps its scroll bound there.
+fn ui_draw_log_at(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    back: usize,
+) -> (usize, i32, bool) {
+    use cyd_ui::Screen;
+    if back == 0 {
+        let (count, extent) = ui_draw_log(display, layout);
+        return (count, extent, true);
+    }
+    Screen::clear_log(display, layout);
+    let mut talks = conversation(layout);
+    // A flash record can duplicate a RAM line only if both show it: the RAM ring holds the
+    // newest twelve records overall, so anything with a smaller seq is RAM-only history.
+    let oldest_overall = UI_LOG.with(|log| {
+        log.lines
+            .iter()
+            .flatten()
+            .map(|slot| slot.seq)
+            .min()
+            .unwrap_or(u32::MAX)
+    });
+    // Walk the index newest-first, fetch the selected conversation's older messages until
+    // the window (`back` + a screenful) is covered or the log's oldest record is reached.
+    let need = back + 24;
+    let selected = SELECTED.with(|s| *s);
+    let ours = OUR_PEER.with(|p| *p);
+    let mut buffer = [0u8; cyd_board::msglog::MSG_PAYLOAD_MAX];
+    let mut fetched: alloc::vec::Vec<Talk> = alloc::vec::Vec::new();
+    let exhausted = MSG_INDEX.with(|ix| {
+        let mut remaining = need;
+        for &(seq, at) in ix.0[..ix.1].iter().rev() {
+            if seq >= oldest_overall {
+                continue;
+            }
+            if remaining == 0 {
+                return false;
+            }
+            let Some(loc) = MSG_LOG.with(|slot| {
+                slot.as_mut()
+                    .and_then(|log| log.read_at(at, &mut buffer).ok())
+            }) else {
+                continue;
+            };
+            let Some((line, _, _)) = msgrec_decode(&buffer[..loc.len as usize]) else {
+                continue;
+            };
+            if line.target != selected {
+                continue;
+            }
+            fetched.push(line_to_talk(&line, layout, selected, ours));
+            remaining -= 1;
+        }
+        true
+    });
+    for talk in fetched.into_iter().rev() {
+        talks.insert(0, talk);
+    }
+    // Window: skip `back` from the end, then take the newest whole messages that fit —
+    // the same whole-bubble rule `visible_tail` applies to the live tail.
+    let end = talks.len().saturating_sub(back);
+    let cap = layout.log.h - cyd_ui::BUBBLE_MARGIN;
+    let mut start = end;
+    let mut extent = 0i32;
+    for talk in talks[..end].iter().rev() {
+        extent += talk.h();
+        if extent > cap {
+            break;
+        }
+        start -= 1;
+    }
+    if start < end && extent > cap {
+        extent -= talks[start].h();
+    }
+    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
+    for talk in &talks[start..end] {
+        let lines: alloc::vec::Vec<&str> = talk
+            .lines
+            .iter()
+            .map(alloc::string::String::as_str)
+            .collect();
+        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+        y += talk.h();
+    }
+    cyd_ui::draw_scroll_hint(display, layout, back);
+    let top_reached = exhausted && start == 0;
+    (end - start, extent, top_reached)
+}
+
 /// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
 /// whole messages that fit between the band's top and bottom edges, oldest first. The
 /// pixel extent is what lets a caller append one message later at exactly `log.y +
@@ -5919,6 +6051,7 @@ fn ui_draw(
     layout: &cyd_ui::Layout,
     dropdown: bool,
     settings: bool,
+    scroll: usize,
 ) -> (usize, i32) {
     use cyd_ui::Screen;
 
@@ -5943,7 +6076,12 @@ fn ui_draw(
         Screen::draw_header(display, layout, &name, count, unread_any());
         HEADER_COUNT.with(|h| *h = count);
 
-        shown = ui_draw_log(display, layout);
+        if scroll == 0 {
+            shown = ui_draw_log(display, layout);
+        } else {
+            let (count, extent, _) = ui_draw_log_at(display, layout, scroll);
+            shown = (count, extent);
+        }
     }
 
     let compose = compose_text();
@@ -6085,9 +6223,10 @@ impl Talk {
 ///
 /// One builder for the three places that draw them (full paint, dropdown restore) so a
 /// partial repaint cannot disagree with the frame it lands in.
-fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
-    let selected = SELECTED.with(|s| *s);
-    let ours = node(|n| n.peer_id()).unwrap_or([0u8; 8]);
+/// Build one conversation row from one log line — the shared body of [`conversation`]
+/// (the RAM ring) and the scrollback's flash reads (#79), so a scrolled repaint cannot
+/// disagree with the live one.
+fn line_to_talk(slot: &UiLine, layout: &cyd_ui::Layout, selected: Target, ours: [u8; 8]) -> Talk {
     // The peer our own DMs were sent to: the receipt ring is keyed by the *remote* peer
     // (`note_sent`/`note_receipt`), while the echo line's `slot.peer` is our own id —
     // that is what `mine` is computed from. Looking the status up by `slot.peer` therefore
@@ -6096,6 +6235,53 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
         Target::Dm(id) => Some(id),
         _ => None,
     };
+    let raw = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
+    // #62: public bubbles carry the sender's name; the HH:MM stamp moved out of the
+    // bubble to the opposite screen edge (#68 follow-up).
+    let mine = slot.peer == ours;
+    let mut text = raw;
+    if selected == Target::Public && !mine {
+        text = alloc::format!("@{} {}", peer_label(slot.peer), text);
+    }
+    let ts = if slot.ts > 0 {
+        let secs = slot.ts as u64;
+        alloc::format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
+    } else {
+        alloc::string::String::new()
+    };
+    let status = match (mine, remote) {
+        (true, Some(peer)) if slot.id != 0 => status_of(peer, &slot.id),
+        _ => 0,
+    };
+    // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
+    // follow-up). A message with a stamp wraps inside the stamp's narrower budget
+    // on every line, so no bubble can reach across and overlap the stamp. A
+    // message of ours that carries a receipt mark reserves the checkmark's room
+    // too: the mark sits beside the stamp at the screen edge (#96), so the
+    // stamp+check block and the right-aligned bubble can never overlap.
+    let mark_w = if mine && status > 0 {
+        cyd_ui::RECEIPT_CHECK_W + cyd_ui::RECEIPT_MARK_GAP
+    } else {
+        0
+    };
+    let limit = (layout.wrap_limit(!ts.is_empty()) - mark_w).max(20);
+    let lines = cyd_ui::wrap_text(&text, limit)
+        .into_iter()
+        .map(alloc::borrow::ToOwned::to_owned)
+        .collect();
+    Talk {
+        mine,
+        status,
+        ts,
+        lines,
+    }
+}
+
+fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
+    let selected = SELECTED.with(|s| *s);
+    // Captured at boot (`OUR_PEER`): taking the node mutex here is fine on the UI task,
+    // but the scrollback reads the same id from flash records and must agree with it.
+    let ours = OUR_PEER.with(|p| *p);
     UI_LOG.with(|log| {
         let mut v = alloc::vec::Vec::new();
         // Insertion order, not slot order: `next` is where the next write lands, so the oldest
@@ -6110,46 +6296,7 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
             .collect();
         matching.sort_by_key(|slot| slot.seq);
         for slot in matching {
-            let raw = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
-            // #62: public bubbles carry the sender's name; the HH:MM stamp moved out of the
-            // bubble to the opposite screen edge (#68 follow-up).
-            let mine = slot.peer == ours;
-            let mut text = raw;
-            if selected == Target::Public && !mine {
-                text = alloc::format!("@{} {}", peer_label(slot.peer), text);
-            }
-            let ts = if slot.ts > 0 {
-                let secs = slot.ts as u64;
-                alloc::format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
-            } else {
-                alloc::string::String::new()
-            };
-            let status = match (mine, remote) {
-                (true, Some(peer)) if slot.id != 0 => status_of(peer, &slot.id),
-                _ => 0,
-            };
-            // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
-            // follow-up). A message with a stamp wraps inside the stamp's narrower budget
-            // on every line, so no bubble can reach across and overlap the stamp. A
-            // message of ours that carries a receipt mark reserves the checkmark's room
-            // too: the mark sits beside the stamp at the screen edge (#96), so the
-            // stamp+check block and the right-aligned bubble can never overlap.
-            let mark_w = if mine && status > 0 {
-                cyd_ui::RECEIPT_CHECK_W + cyd_ui::RECEIPT_MARK_GAP
-            } else {
-                0
-            };
-            let limit = (layout.wrap_limit(!ts.is_empty()) - mark_w).max(20);
-            let lines = cyd_ui::wrap_text(&text, limit)
-                .into_iter()
-                .map(alloc::borrow::ToOwned::to_owned)
-                .collect();
-            v.push(Talk {
-                mine,
-                status,
-                ts,
-                lines,
-            });
+            v.push(line_to_talk(slot, layout, selected, ours));
         }
         v
     })
@@ -6451,6 +6598,10 @@ fn ui_send() -> bool {
 }
 
 /// The P7 loop: draw, poll the touchscreen, redraw only what changed.
+/// Finger travel that scrolls one message in the drag gesture (#79) — about one talk's
+/// height on this layout, so a step visibly moves the window.
+const SCROLL_PX: i32 = 24;
+
 async fn ui_loop(
     mut display: cyd_board::display::Display<'static>,
     mut touch: cyd_board::xpt2046::Touch<'static>,
@@ -6493,7 +6644,20 @@ async fn ui_loop(
     // own slot instead of the whole log band (bench, 2026-12-14: clear+redraw of ~84% of
     // the panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
     let mut shown = (0usize, 0i32);
+    // Scrollback (#79): how many messages the window sits above the live tail (0 = live),
+    // and the clamp the drag discovered by hitting the conversation's oldest message.
+    let mut scroll = 0usize;
+    let mut scroll_cap = usize::MAX;
+    let mut last_selected = SELECTED.with(|s| *s);
     loop {
+        // A conversation switch snaps back to the live tail: the scroll belongs to the
+        // conversation that was open, not to the one just opened.
+        let selected = SELECTED.with(|s| *s);
+        if selected != last_selected {
+            last_selected = selected;
+            scroll = 0;
+            scroll_cap = usize::MAX;
+        }
         // Anything the other tasks changed for the screen (a delivered message, an unread mark, a
         // group invite naming a room) bumps [`UI_GEN`]. Without this the chat only repainted on a
         // tap or a send, so a message that arrived while its conversation was open sat unseen on
@@ -6519,7 +6683,16 @@ async fn ui_loop(
                 let (count, extent) = shown;
                 let last = talks.last();
                 let appends = talks.len() == count + 1;
-                if let (true, Some(talk)) = (appends, last) {
+                if scroll > 0 {
+                    // Scrolled back: the window is anchored to the tail, so the new message
+                    // pushes it — repaint the scrolled window, no append fast path.
+                    let (_, _, top) = ui_draw_log_at(&mut display, &layout, scroll);
+                    if top {
+                        scroll_cap = scroll;
+                    }
+                    shown = (0, 0);
+                    p5!("ui: scrolled repaint (new message in the open chat)");
+                } else if let (true, Some(talk)) = (appends, last) {
                     let (top, ext) = (
                         layout.log.y + cyd_ui::BUBBLE_MARGIN + extent,
                         cyd_ui::BUBBLE_MARGIN + extent + talk.h(),
@@ -6579,7 +6752,7 @@ async fn ui_loop(
         }
         if dirty {
             let t = Instant::now();
-            shown = ui_draw(&mut display, &layout, mode.dropdown, mode.settings);
+            shown = ui_draw(&mut display, &layout, mode.dropdown, mode.settings, scroll);
             p5!("ui: repaint {} ms", t.elapsed().as_millis());
             dirty = false;
         }
@@ -6588,41 +6761,94 @@ async fn ui_loop(
             && !was_pressed
             && let Some((x, y)) = touch.read_panel(&cal)
         {
-            p5!("ui: tap at ({},{})", x, y);
-            let was_typing = mode.typing;
-            match ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
-                TapOutcome::KeyboardClosed => {
-                    // SEND sent and dropped the keyboard. The layout changed, but only the
-                    // log band (now taller, covering the keys) and the compose strip moved;
-                    // the header is untouched. Repaint exactly those two — a full frame
-                    // clear here is the flash the bench complained about. The echo of our
-                    // own message is already in the log, so this paints it too; consume
-                    // UI_FULL so the next loop does not redraw the row again.
-                    layout = cyd_ui::Layout::chat();
-                    let t = Instant::now();
-                    shown = ui_draw_log(&mut display, &layout);
-                    cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
-                    UI_FULL.store(false, Ordering::SeqCst);
-                    p5!(
-                        "ui: send closed the keyboard in {} ms",
-                        t.elapsed().as_millis()
-                    );
-                }
-                outcome => {
-                    if outcome == TapOutcome::Full {
-                        dirty = true;
+            // A press in the log band (no overlay, keys down) is a scrollback drag (#79):
+            // poll the panel while held, step one message per SCROLL_PX of finger travel,
+            // repaint the band per step. A release that never scrolled is just a tap on
+            // the conversation — the old behaviour (dismiss) costs nothing to skip.
+            let drag_start = !mode.dropdown
+                && !mode.settings
+                && !mode.typing
+                && layout.log.contains(i32::from(x), i32::from(y));
+            if drag_start {
+                let mut last_y = i32::from(y);
+                let mut acc = 0i32;
+                let mut moved = false;
+                loop {
+                    Timer::after(Duration::from_millis(20)).await;
+                    if !touch.pressed() {
+                        break;
                     }
-                    if mode.typing != was_typing {
-                        layout = if mode.typing {
-                            cyd_ui::Layout::typing()
-                        } else {
-                            cyd_ui::Layout::chat()
-                        };
-                        dirty = true;
+                    let Some((_, y2)) = touch.read_panel(&cal) else {
+                        continue;
+                    };
+                    // Finger up the glass = scroll back into history.
+                    acc += last_y - i32::from(y2);
+                    last_y = i32::from(y2);
+                    let mut changed = false;
+                    while acc >= SCROLL_PX {
+                        acc -= SCROLL_PX;
+                        if scroll < scroll_cap {
+                            scroll += 1;
+                            changed = true;
+                        }
+                    }
+                    while acc <= -SCROLL_PX {
+                        acc += SCROLL_PX;
+                        if scroll > 0 {
+                            scroll -= 1;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        moved = true;
+                        let (_, _, top) = ui_draw_log_at(&mut display, &layout, scroll);
+                        if top {
+                            scroll_cap = scroll;
+                        }
+                        shown = (0, 0);
                     }
                 }
+                if moved {
+                    p5!("ui: scrollback drag to {scroll}");
+                }
+                caret_on = true;
+            } else {
+                p5!("ui: tap at ({},{})", x, y);
+                let was_typing = mode.typing;
+                match ui_tap(&mut display, &layout, &mut mode, i32::from(x), i32::from(y)) {
+                    TapOutcome::KeyboardClosed => {
+                        // SEND sent and dropped the keyboard. The layout changed, but only the
+                        // log band (now taller, covering the keys) and the compose strip moved;
+                        // the header is untouched. Repaint exactly those two — a full frame
+                        // clear here is the flash the bench complained about. The echo of our
+                        // own message is already in the log, so this paints it too; consume
+                        // UI_FULL so the next loop does not redraw the row again.
+                        layout = cyd_ui::Layout::chat();
+                        let t = Instant::now();
+                        shown = ui_draw_log(&mut display, &layout);
+                        cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                        UI_FULL.store(false, Ordering::SeqCst);
+                        p5!(
+                            "ui: send closed the keyboard in {} ms",
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    outcome => {
+                        if outcome == TapOutcome::Full {
+                            dirty = true;
+                        }
+                        if mode.typing != was_typing {
+                            layout = if mode.typing {
+                                cyd_ui::Layout::typing()
+                            } else {
+                                cyd_ui::Layout::chat()
+                            };
+                            dirty = true;
+                        }
+                    }
+                }
+                caret_on = true;
             }
-            caret_on = true;
         }
         was_pressed = pressed;
         if pressed {
