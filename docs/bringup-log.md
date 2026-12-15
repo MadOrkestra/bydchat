@@ -1986,6 +1986,32 @@ full. Two session notes: the background serial monitors must be started detached
 which is how one parked DM ("dedupe check one") was lost mid-test (the outbox is RAM-only;
 a reboot of the SENDER drops it — accepted for #120, the retirement is receipt-driven).
 
+## 6zy. #113 verified on the bench: the relay link no longer eats the phone's DM (2026-12-15)
+
+Issue #113's race — `take_outbound`'s session-exists clause letting whichever link's tick
+ran first consume a DM whose own link was up — was fixed in `96a04bd` (#80 step 1) with the
+`own_link_up` guard the issue proposed (plus an `owed_elsewhere` check so a non-deliverable
+link no longer drops an entry another live link is still owed). What the issue never got
+was the bench proof. It ran today, on the exact geometry the bug needs — the phone direct
+on c1's peripheral0 (mtu 251) while c2's link is **also up** on the same board:
+
+```
+P5 links: 2 up — central0=down(mtu=0) peripheral0=up(mtu=251) peripheral1=up(mtu=23)
+P5 console: queued a 92 byte DM to [e0, ab, …] on the peripheral0 link; it leaves on the next tick
+P5 console: sending a 92 byte frame on the peripheral0 link
+P5 pm: from=[e0, ab, …] delivered receipt for message id …
+P5 outbox: a DM to [e0, ab, …] was delivered — the entry retires (#120)
+```
+
+The frame left on the **phone's** link, not the relay's; the delivered receipt came back
+and the at-least-once outbox copy retired. Before `96a04bd` this queue-then-send pair read
+"queued … on the peripheral0 link" / "sending … on the peripheral1 link" and the DM burned
+in c2's dead-end relay. Logged in `logs/monitor-113a-c1.log` (the run also introduced
+`/tmp/monitor-in.py`, a stdin-forwarding serial monitor: one process holds the port
+exclusively, commands go to its stdin, and — unlike `console.py`, whose RTS toggle resets
+the board on every call — driving the console no longer reboots it, which is what made a
+live-links race test possible at all).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

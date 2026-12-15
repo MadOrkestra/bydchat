@@ -1,5 +1,16 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-15 (bench session #2: #126 merged — #120 closed; #113 verified
+on hardware and closed by `docs/113-verify-relay-race`). #113's relay-link race was
+already fixed in `96a04bd`; the bench round ran the bug's exact geometry (phone direct on
+peripheral0 **and** c2 up on the same board): the DM queued and left on the phone's link,
+the delivered receipt retired the outbox copy (`logs/monitor-113a-c1.log`,
+`bringup-log.md` §6zy). New bench tool: `/tmp/monitor-in.py` (not in the repo) is a
+stdin-forwarding serial monitor — one process holds the port, commands go to its stdin,
+and no RTS toggle means driving the console no longer reboots the board. Next in the
+queue: #109 (advertising not restarted after a slot-0 loss), #108 (0x21 sync variants),
+#74 (USERS row, the peer-name cache from #120 is its foundation).
+
 **Last updated:** 2026-12-15 (bench session: #120's feature is done and its three bench
 bugs are fixed and hardware-verified — `feat/120-offline-rooms`, PR #126). The feature:
 offline favourites and DM recents stay in the room list (peer-name cache in the NVS store,
