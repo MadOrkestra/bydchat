@@ -554,6 +554,18 @@ spec ciphertext>`, byte for byte.
   canonical encoding, not the decompressed payload [S25].
 - **Announce rate limits are enforced on the receive side**: minimum 2 s per central, exponential
   backoff to 30 s, 5 attempts per 60 s window — exceeding them means being ignored [S17].
+- **Read receipts are a phone-side privacy setting, not a protocol behaviour.** The inner `0x02`
+  READ (§4) is emitted by the app only when *all* of these hold [S50]: the app is in the foreground
+  (`isAppActive`), the conversation is the selected one, an established Noise session can carry it
+  (`MessageRouter.sendReadReceipt` → `BLEService.sendReadReceipt`, `BLENoisePayloadFactory.readReceipt`)
+  [S74], and **"Send Read Receipts" is on** — a Settings toggle (`PrivacyModeSettings.shouldSendReadReceipts`)
+  that defaults to **true in Everyday Mode** and is **always false in Stealth Mode**, where the read
+  is recorded as withheld so it is never sent retroactively either [S49]. The delivered ACK (inner
+  `0x03`) is *not* gated by that toggle. Bench consequence (2026-12-16, issue #106): a phone with the
+  toggle off answers every DM with a delivered ACK and nothing else, so the receiving side's READ
+  state is unreachable and its checkmarks stop at "delivered" — that is correct behaviour, not a bug.
+  The route itself is proven by upstream's own simulation tests (`BLEReceiptRoutingTests`, since
+  2026-11-27), which also pin that READs flow to **non-favourite mesh peers** [S75].
 
 ---
 
@@ -608,7 +620,7 @@ spec ciphertext>`, byte for byte.
 47. S47 — https://github.com/permissionlesstech/bitchat/blob/669d5ea1fa0ca559850b9450a91368a99fb406e9/SECURITY.md
 48. S48 — .../bitchat/ViewModels/Extensions/ChatViewModel%2BPanicWipe.swift
 49. S49 — .../bitchat/Services/PrivacyModeSettings.swift
-50. S50 — .../bitchat/ViewModels/ChatLifecycleCoordinator.swift#L183-L210
+50. S50 — .../bitchat/ViewModels/ChatLifecycleCoordinator.swift#L183-L210 ; #L244-L360 (`markPrivateMessagesAsRead`, the READ gating loop, read 2026-12-16)
 51. S51 — .../localPackages/BitFoundation/Sources/BitFoundation/PeerID.swift#L184-L196
 52. S52 — .../bitchat/ViewModels/Extensions/ChatViewModel%2BChannelAndPeerActions.swift (`identityManager.isBlocked(fingerprint:)`)
 53. S53 — .../docs/GeohashPresenceSpec.md
@@ -636,11 +648,14 @@ decisions in §3.1, §3.4, §3.5, §4, §6 and §7 were pinned and tested (read 
 71. S71 — `crates/bitchat-mesh/src/{dedup,reassembly}.rs` (16-byte dedup key, 64 entries / 300 s, 4 concurrent assemblies / 30 s / 4 KB)
 72. S72 — `crates/bitchat-mesh/src/peer.rs` (announce table; sender must equal the announce's own peer ID)
 73. S73 — `crates/bitchat-proto/tests/conformance.rs` and `tests/data/wire-format-test-vectors.json` (the gate; the vector file is a verbatim copy of upstream's)
+74. S74 — .../bitchat/Services/BLE/BLEService%2BMessagingAPI.swift#L411-L417 (`sendReadReceipt`, read 2026-12-16) ; .../bitchat/Services/MessageRouter.swift#L721-L738 (`sendReadReceipt` transport selection)
+75. S75 — .../bitchatTests/Simulation/BLEReceiptRoutingTests.swift (READ routing over an established BLE session, first committed 2026-11-27 #1912, read 2026-12-16)
 
 Relative source paths in S13–S62 are under
 `https://github.com/permissionlesstech/bitchat/blob/669d5ea1fa0ca559850b9450a91368a99fb406e9/`
 unless the entry names another repository. S63–S73 are paths inside **this** repository, relative to
-its root, and are the only sources here that describe our code rather than upstream's.
+its root, and are the only sources here that describe our code rather than upstream's (S74–S75 are
+upstream again).
 
 ### Verified by reading source, and what remains uncertain
 
