@@ -52,6 +52,11 @@ pub const TYPE_LEAVE: u8 = 0x03;
 pub const TYPE_NOISE_HANDSHAKE: u8 = 0x10;
 pub const TYPE_NOISE_ENCRYPTED: u8 = 0x11;
 pub const TYPE_FRAGMENT: u8 = 0x20;
+/// `requestSync` (0x21): the neighbourhood-resync request, `bitchat_proto::request_sync`.
+/// Link-local by construction — upstream always sends it with `ttl = 0` and refuses to
+/// answer one with a nonzero TTL (`BLEService+BoardAndNoiseHandlers.swift:57-80`) — so it
+/// is never relayed; a nonzero-TTL copy is ignored and counted, not relayed and not guessed.
+pub const TYPE_REQUEST_SYNC: u8 = 0x21;
 
 /// Why a frame did not become anything.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +72,10 @@ pub enum Ignored {
     BadSignature,
     /// A type this port does not implement. Counted, not a failure.
     UnknownType(u8),
+    /// A `requestSync` (0x21) that is not link-local (`ttl != 0`): no stock peer sends one,
+    /// upstream refuses to answer it, and it never travels on (#108). Ignored on purpose,
+    /// not unknown.
+    SyncNotLinkLocal(u8),
     /// TTL reached zero: this node is the end of the line.
     TtlExpired,
     /// A fragment that completed nothing: it is parked, or it was the first of a set. The
@@ -152,6 +161,10 @@ pub enum Outcome {
     /// completion of the same set, or the same frame arriving whole, is a duplicate), its
     /// signature is verified, and its TTL decides the relay.
     Reassembled(Complete),
+    /// A `requestSync` (0x21) arrived for us. Link-local (`ttl = 0`), so there is no relay:
+    /// whether and how to answer is the caller's policy (#108 — the request must reach the
+    /// caller as a known type, not die as `UnknownType(33)`).
+    SyncRequest { sender: [u8; PEER_ID_LEN] },
     /// Forward this frame to the other links. Its TTL has already been decremented in place.
     Relay { ttl: u8 },
 }
@@ -166,6 +179,9 @@ pub struct Stats {
     pub bad_announcements: u32,
     pub messages: u32,
     pub encrypted: u32,
+    /// `requestSync` (0x21) frames accepted for us (#108) — counted separately from
+    /// `unknown`, which used to absorb them.
+    pub sync_requests: u32,
     pub fragments: u32,
     pub reassembled: u32,
     pub unknown: u32,
@@ -440,6 +456,18 @@ impl Node {
                     len: payload_len,
                 }
             }
+            TYPE_REQUEST_SYNC => {
+                // Deliberate, not unknown (#108): the app's neighbourhood-resync request. It
+                // is link-local by construction — a nonzero-TTL copy is not a shape a stock
+                // peer sends and not one we answer — so anything but ttl 0 is ignored and
+                // counted, never relayed.
+                if ttl != 0 {
+                    self.stats.ttl_expired = self.stats.ttl_expired.saturating_add(1);
+                    return Outcome::Ignored(Ignored::SyncNotLinkLocal(ttl));
+                }
+                self.stats.sync_requests = self.stats.sync_requests.saturating_add(1);
+                Outcome::SyncRequest { sender }
+            }
             other => {
                 self.stats.unknown = self.stats.unknown.saturating_add(1);
                 // A type we do not implement is data, not a fault: relay it if we may.
@@ -636,6 +664,7 @@ mod tests {
     use crate::peer::MAX_PEERS;
     use bitchat_proto::fragment;
     use bitchat_proto::frame::Flags;
+    use bitchat_proto::request_sync;
     use bitchat_proto::tlv::Announce;
 
     const NOISE_KEY: [u8; 32] = [
@@ -1719,5 +1748,74 @@ mod tests {
             Outcome::Left { relay: Some(6), .. }
         ));
         assert!(node.peers.is_empty(), "a signed leave evicts");
+    }
+
+    /// A plaintext `requestSync` (0x21) frame from a sender id, with an empty GCS filter —
+    /// the shape the phone's small variants carry (#108: 18–20 B payloads, flags 0x03).
+    fn sync_request(timestamp: u64, ttl: u8, out: &mut [u8]) -> usize {
+        let mut payload = [0u8; 64];
+        let len = request_sync::RequestSync {
+            p: 1,
+            m: 1,
+            data: &[],
+            types: Some(&[0x07, 0x00]),
+            since_timestamp: None,
+            fragment_id_filter: None,
+        }
+        .encode(&mut payload)
+        .unwrap();
+        let sender = bitchat_proto::peer_id::peer_id(&NOISE_KEY);
+        let wire = Frame {
+            version: 1,
+            kind: TYPE_REQUEST_SYNC,
+            ttl,
+            timestamp,
+            flags: Flags::HAS_SIGNATURE,
+            sender: &sender,
+            recipient: None,
+            route: None,
+            payload: &payload[..len],
+            signature: None,
+            consumed: 0,
+        };
+        // A sync request travels plain (it precedes any session); the flags bit only says the
+        // envelope shape upstream emits. Encode unsigned: the mesh dispatch under test does
+        // not consult the signature for this type.
+        let mut wire = wire;
+        wire.flags = 0;
+        frame::encode(&wire, out).unwrap()
+    }
+
+    #[test]
+    fn a_link_local_sync_request_is_a_sync_request_not_an_unknown_type() {
+        let mut node = node();
+        let mut buf = [0u8; 256];
+        let mut out = [0u8; 128];
+        let n = sync_request(1_000, 0, &mut buf);
+        match node.on_frame(&mut buf[..n], 1_000, 1_000, &mut out) {
+            Outcome::SyncRequest { sender } => {
+                assert_eq!(sender, bitchat_proto::peer_id::peer_id(&NOISE_KEY));
+            }
+            other => panic!("expected a sync request, got {other:?}"),
+        }
+        assert_eq!(node.stats().sync_requests, 1);
+        assert_eq!(node.stats().unknown, 0, "0x21 is a known type now (#108)");
+    }
+
+    #[test]
+    fn a_nonzero_ttl_sync_request_is_ignored_on_purpose_and_never_relayed() {
+        // Upstream always sends ttl=0 and refuses to answer a nonzero-TTL copy
+        // (BLEService+BoardAndNoiseHandlers.swift:57-80); so do we — ignored and counted,
+        // and the frame must not travel on either.
+        let mut node = node();
+        let mut buf = [0u8; 256];
+        let mut out = [0u8; 128];
+        let n = sync_request(1_000, 4, &mut buf);
+        assert!(matches!(
+            node.on_frame(&mut buf[..n], 1_000, 1_000, &mut out),
+            Outcome::Ignored(Ignored::SyncNotLinkLocal(4))
+        ));
+        assert_eq!(node.stats().sync_requests, 0);
+        assert_eq!(node.stats().relayed, 0, "a sync request is never relayed");
     }
 }

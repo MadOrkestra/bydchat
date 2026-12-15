@@ -102,7 +102,7 @@
 extern crate alloc;
 
 use bitchat_node::{Clock, Event, Identity, Node, identity};
-use bitchat_proto::{fragment, frame, inner, private_message, signing};
+use bitchat_proto::{fragment, frame, inner, private_message, request_sync, signing};
 use bt_hci::param::FilterDuplicates;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embassy_executor::Spawner;
@@ -2454,8 +2454,6 @@ fn node<R>(f: impl FnOnce(&mut Node) -> R) -> Option<R> {
 /// (the extended encoding) still truncates here; the length printed next to it says so.
 const TEXT_LOG: usize = 255;
 
-/// `requestSync` — link-local, unimplemented in the node, answered here (`research/03` §3.2).
-const TYPE_REQUEST_SYNC: u8 = 0x21;
 /// `noiseEncrypted`: an encrypted frame we cannot open is the trigger for a fresh XX above.
 const TYPE_NOISE_ENCRYPTED: u8 = 0x11;
 
@@ -4156,12 +4154,34 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             );
             Action::Relay(len)
         }
-        Event::Ignored { kind, reason } => {
-            // `0x21` is `requestSync`, which is link-local and asks exactly one thing: "tell me
-            // who you are" (research/03 §3.2). It is the only neighbourly answer to give, and
-            // it is also why a peer that re-syncs does not need us to be announcing blindly
-            // every ten seconds to stay visible. Answered before the log line so the reason
-            // (`UnknownType(33)`) is not mistaken for something actionable.
+        Event::SyncRequest { from, len } => {
+            // `0x21` is `requestSync`, which is link-local and asks exactly one thing: "tell
+            // me who you are" (research/03 §3.2). It is the only neighbourly answer to give,
+            // and it is also why a peer that re-syncs does not need us to be announcing
+            // blindly every ten seconds to stay visible. The mesh now names the type
+            // (`Outcome::SyncRequest`) so a throttled request is understood, not an
+            // `UnknownType(33)` (#108): the payload is parsed and its shape is one log line,
+            // whether or not we answer.
+            match request_sync::RequestSync::parse(&out[..len]) {
+                Ok(request) => p5!(
+                    "sync: request from={:02x?} p={} m={} data={}B types={:?} since={:?} frag={:?} ({} bytes)",
+                    from,
+                    request.p,
+                    request.m,
+                    request.data.len(),
+                    request.types.map(|t| t.len()),
+                    request.since_timestamp,
+                    request.fragment_id_filter,
+                    len
+                ),
+                Err(e) => p5!(
+                    "sync: request from={:02x?} UNPARSEABLE ({:?}) len={} head={:02x?}",
+                    from,
+                    e,
+                    len,
+                    &out[..core::cmp::min(len, 16)]
+                ),
+            }
             // **Throttled.** The app asks again the moment it sees a new announce, and our
             // answer *is* an announce, so answering every request is a loop: one run counted 26
             // of them. That loop is expensive rather than harmless — every announce we publish
@@ -4169,25 +4189,27 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // (10/min per peer, 30/min global, shared between received and initiated) is what
             // decides whether our XX reply is processed at all. Answering once per
             // `SYNC_ANSWER_PERIOD` says "here I am" without spending the budget on ourselves
-            // (`docs/bringup-log.md` §6q).
-            if kind == Some(TYPE_REQUEST_SYNC) {
-                let due = SYNC_ANSWERED_AT.with(|last| match *last {
-                    None => true,
-                    Some(at) => boot_ms().saturating_sub(at) >= SYNC_ANSWER_PERIOD_MS,
-                });
-                if due && let Some(len) = announce_rsr_frame(out) {
-                    SYNC_ANSWERED_AT.with(|last| *last = Some(boot_ms()));
-                    p5!(
-                        "sync: peer asked for a sync (0x21), answering with our announce as RSR ({} bytes, ttl=0, flag 0x10)",
-                        len
-                    );
-                    return Action::Reply(len);
-                }
+            // (`docs/bringup-log.md` §6q). The throttle suppresses ANSWERING, never
+            // UNDERSTANDING — the parse above runs on every request (#108).
+            let due = SYNC_ANSWERED_AT.with(|last| match *last {
+                None => true,
+                Some(at) => boot_ms().saturating_sub(at) >= SYNC_ANSWER_PERIOD_MS,
+            });
+            if due && let Some(len) = announce_rsr_frame(out) {
+                SYNC_ANSWERED_AT.with(|last| *last = Some(boot_ms()));
                 p5!(
-                    "sync: peer asked again within {}ms — not answering twice",
-                    SYNC_ANSWER_PERIOD_MS
+                    "sync: answering with our announce as RSR ({} bytes, ttl=0, flag 0x10)",
+                    len
                 );
+                return Action::Reply(len);
             }
+            p5!(
+                "sync: peer asked again within {}ms — not answering twice",
+                SYNC_ANSWER_PERIOD_MS
+            );
+            Action::Nothing
+        }
+        Event::Ignored { kind, reason } => {
             // The reason comes from the mesh layer and the type byte from the header, because
             // "ignored" on its own is not a fact anyone can act on: the first `p5` run logged
             // 45 unidentified frames that way and could not say whether the phone was sending
