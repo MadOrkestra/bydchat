@@ -33,6 +33,10 @@ pub enum Error {
     TableFull,
     /// The frame was well-formed but not something this layer handles.
     NotForUs,
+    /// An XX handshake with this peer is already in flight (#100): a second initiation
+    /// would overwrite the half-open state and the two sides would never converge. Retry
+    /// once the in-flight window passes or the handshake completes.
+    HandshakeInFlight,
 }
 
 impl From<bitchat_noise::Error> for Error {
