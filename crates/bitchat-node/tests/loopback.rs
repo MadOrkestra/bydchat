@@ -2293,3 +2293,110 @@ fn the_nickname_is_settable_and_survives_into_the_announce() {
         .announce(1_766_000_000_000, &mut preimage, &mut out)
         .expect("announce builds with the new nickname");
 }
+
+/// #100: while an XX with a peer is being *answered* (their message 1 in, our message 2
+/// out, message 3 awaited), initiating our own XX with that peer is refused — the
+/// competing handshakes are what kept the board and the stock phone from converging, and
+/// every DM of that churn window was lost. The answered handshake stays intact, so the
+/// peer's message 3 still completes it and a DM flows.
+#[test]
+fn no_second_xx_while_answering_one() {
+    const NOW: u64 = 1_766_000_000_000;
+    let mut alice = node(0x81, "alice");
+    let mut board = node(0x93, "board");
+    let alice_id = alice.peer_id();
+    let board_id = board.peer_id();
+    let mut frame = [0u8; 256];
+    let mut out = [0u8; 576];
+
+    // Alice's message 1 arrives at the board; the board answers (message 2 leaves).
+    let n = alice
+        .begin_handshake(&board_id, [0xA1; 32], NOW, &mut frame)
+        .expect("message 1");
+    let (event, msg2) = deliver_at(&mut board, &frame[..n], NOW, 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Handshake { step: 1, .. }),
+        "the board is mid-handshake after message 1: {event:?}"
+    );
+
+    // The announce-freshness trigger now wants the board's own XX with alice: refused —
+    // the answered handshake is in flight, and starting a second one would overwrite it.
+    let attempted = board.begin_handshake(&alice_id, [0xA3; 32], NOW + 1_000, &mut frame);
+    assert!(
+        matches!(attempted, Err(bitchat_node::Error::HandshakeInFlight)),
+        "the in-flight XX must refuse a second initiation: {attempted:?}"
+    );
+
+    // The answered handshake survives the refused initiation: alice completes on message 2…
+    let (event, msg3) = deliver_at(&mut alice, &msg2, NOW + 1_000, 0xA1, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Handshake {
+                established: true,
+                ..
+            }
+        ),
+        "alice finishes on the board's message 2: {event:?}"
+    );
+    // …and the board completes on her message 3 — no restart, no churn.
+    let (event, _) = deliver_at(&mut board, &msg3, NOW + 1_000, 0xB2, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Handshake {
+                established: true,
+                ..
+            }
+        ),
+        "the board completes the answered handshake: {event:?}"
+    );
+    let dm = b"#100 converged";
+    let n = alice
+        .send_private(
+            &board_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            dm,
+            7,
+            NOW + 2_000,
+            &mut out,
+        )
+        .expect("the session carries a DM");
+    frame[..n].copy_from_slice(&out[..n]);
+    let (event, _) = deliver_at(&mut board, &frame[..n], NOW + 2_000, 0xB2, &mut out);
+    assert!(matches!(event, Event::Private { .. }), "{event:?}");
+}
+
+/// #100: past the in-flight window an unanswered handshake is dead state, and initiating
+/// is the recovery again — a fresh message 1 leaves.
+#[test]
+fn xx_reinitiation_is_allowed_once_the_window_passes() {
+    const NOW: u64 = 1_766_000_000_000;
+    let mut alice = node(0x81, "alice");
+    let mut board = node(0x93, "board");
+    let alice_id = alice.peer_id();
+    let board_id = board.peer_id();
+    let mut frame = [0u8; 256];
+    let mut out = [0u8; 576];
+
+    // Message 1 answered; message 3 never comes (the link died mid-handshake).
+    let n = alice
+        .begin_handshake(&board_id, [0xA1; 32], NOW, &mut frame)
+        .expect("message 1");
+    let (event, _) = deliver_at(&mut board, &frame[..n], NOW, 0xB2, &mut out);
+    assert!(matches!(event, Event::Handshake { step: 1, .. }));
+
+    // Still in the window: refused.
+    let attempted = board.begin_handshake(&alice_id, [0xA3; 32], NOW + 14_000, &mut frame);
+    assert!(matches!(
+        attempted,
+        Err(bitchat_node::Error::HandshakeInFlight)
+    ));
+
+    // Past the window: the dead state may be overwritten with a fresh initiation.
+    let retried = board.begin_handshake(&alice_id, [0xA4; 32], NOW + 16_000, &mut frame);
+    assert!(
+        retried.is_ok(),
+        "re-initiation after the window: {retried:?}"
+    );
+}

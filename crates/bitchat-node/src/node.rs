@@ -164,7 +164,17 @@ struct Pending {
     handshake: HandshakeState,
     /// Who we are talking to, once known: the peer we dialled, or the sender of message 1.
     peer: Option<[u8; PEER_ID_LEN]>,
+    /// Wall clock when this half-open state began (#100): a handshake that has not
+    /// completed within [`HANDSHAKE_IN_FLIGHT_MS`] is dead — the link dropped mid-flight —
+    /// and re-initiating past this age is the recovery, not a collision.
+    started_ms: u64,
 }
+
+/// How long a half-open handshake is considered in flight (#100). A full XX round on a
+/// live link takes well under a second; the stock app restarts a stalled handshake on its
+/// own (§6i), so 15 s is several restart cycles of grace before re-initiation is allowed
+/// to overwrite the state.
+const HANDSHAKE_IN_FLIGHT_MS: u64 = 15_000;
 
 pub struct Node {
     identity: Identity,
@@ -251,6 +261,18 @@ impl Node {
     /// the next frame a `NoSession`, which is what the caller's re-handshake trigger keys on —
     /// the same recovery the stock app performs ("Failed to decrypt … clearing session and
     /// re-initiating handshake", `BLENoisePacketHandler.handleEncrypted`).
+    /// When the session with `peer` was established (`established_at`, #100): `None` when
+    /// no session exists or the adopter never stamped it. A decrypt failure on a *young*
+    /// session is an in-flight straggler from the previous epoch — the frame goes, the
+    /// session stays; on an old session the peer's epoch really changed.
+    pub fn session_established_at(&self, peer: &[u8; PEER_ID_LEN]) -> Option<u64> {
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|session| &session.peer_id() == peer)
+            .map(|session| session.established_at())
+    }
+
     pub fn drop_session(&mut self, peer: &[u8; PEER_ID_LEN]) -> bool {
         let mut dropped = false;
         for slot in self.sessions.iter_mut() {
@@ -347,6 +369,25 @@ impl Node {
         now_ms: u64,
         out: &mut [u8],
     ) -> Result<usize, Error> {
+        // #100: the one colliding case is an XX we are *answering* — their message 1
+        // arrived, our message 2 left, message 3 is awaited (`incoming`). Initiating our
+        // own XX with that peer anyway is what kept the board and the stock phone from
+        // ever converging: the board re-initiated on every freshness-due announce while
+        // the phone's handshake was mid-flight, the phone restarted on our stray message 1
+        // (§6i), which overwrote the answered state, and the two sides chased each other's
+        // handshakes for minutes — every DM of the churn window decrypt-failed into
+        // oblivion. A fresh answered handshake with this peer means *their* handshake is
+        // running: let it finish. (Re-initiating while only our own `outgoing` is pending
+        // stays allowed — a lost message 1 with no reply is exactly when a retry with a
+        // fresh ephemeral is the recovery, §6i.) Past the window the answered state is
+        // dead (the link dropped mid-flight) and initiating is the recovery, not a
+        // collision.
+        if self.incoming.as_ref().is_some_and(|pending| {
+            pending.peer.as_ref() == Some(peer)
+                && now_ms.saturating_sub(pending.started_ms) < HANDSHAKE_IN_FLIGHT_MS
+        }) {
+            return Err(Error::HandshakeInFlight);
+        }
         let mut handshake = HandshakeState::new(Role::Initiator, &[], self.identity.noise_static);
         handshake.set_ephemeral(ephemeral);
         let mut message = [0u8; 128];
@@ -354,6 +395,7 @@ impl Node {
         self.outgoing = Some(Pending {
             handshake,
             peer: Some(*peer),
+            started_ms: now_ms,
         });
         self.encode_handshake(peer, &message[..len], now_ms, out)
     }
@@ -1058,7 +1100,7 @@ impl Node {
                     && let Ok(len) = handshake.write_message(&[], &mut reply)
                 {
                     // XX ends here for the initiator: message 3 was just written.
-                    let established = self.adopt(handshake);
+                    let established = self.adopt(handshake, now_ms);
                     if let Ok(written) = self.encode_handshake(&sender, &reply[..len], now_ms, out)
                     {
                         return Event::Handshake {
@@ -1084,7 +1126,7 @@ impl Node {
         if let Some(pending) = self.incoming.take() {
             let mut handshake = pending.handshake;
             if handshake.read_message(frame.payload, &mut message).is_ok() {
-                let established = self.adopt(handshake);
+                let established = self.adopt(handshake, now_ms);
                 return Event::Handshake {
                     peer: Some(sender),
                     len: 0,
@@ -1137,6 +1179,7 @@ impl Node {
         self.incoming = Some(Pending {
             handshake,
             peer: Some(sender),
+            started_ms: now_ms,
         });
         self.last_handshake_answer = Some((sender, now_ms));
         match self.encode_handshake(&sender, &reply[..len], now_ms, out) {
@@ -1324,7 +1367,7 @@ impl Node {
     }
 
     /// Finish an XX handshake and store the session, if it is finished.
-    fn adopt(&mut self, handshake: HandshakeState) -> bool {
+    fn adopt(&mut self, handshake: HandshakeState, now_ms: u64) -> bool {
         if !handshake.is_finished() {
             return false;
         }
@@ -1337,7 +1380,11 @@ impl Node {
         // produces with useExtractedNonce=true (upstream NoiseSession.swift:127).
         // The spec framing would decrypt nothing the app sends.
         match handshake.into_transport_bitchat() {
-            Ok(transport) => self.store(Session::new(remote, transport)),
+            Ok(transport) => {
+                let mut session = Session::new(remote, transport);
+                session.stamp_established(now_ms);
+                self.store(session)
+            }
             Err(_) => false,
         }
     }
