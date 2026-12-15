@@ -1944,6 +1944,48 @@ inputs stay displayable). Operational notes from the session: two stale serial r
 `fuser /dev/ttyUSB*` before `espflash`; and a flash without `BITCHAT_UI=1` boots healthy
 with a dark glass, which reads as "the flash failed" from the bench.
 
+## 6zx. Every message exactly once, in the order it was written (2026-12-15, #120)
+
+The #120 bench round (offline favourites and log recents in the room list) surfaced three
+display bugs, all sharing one root: the flash message log's **record header seq** (the
+msglog's own per-record counter, bumped by every append) versus the **payload seq** (the
+UI line's arrival stamp, kept unchanged across re-appends). `msglog_repersist` re-appends
+a line's record on every receipt bump (sent → delivered → read): three flash records, one
+line. Everything that deduped or ordered by the header seq then misbehaved:
+
+- **A sent DM showed three times after a reboot** (plus the live one: four on the glass).
+  The boot restore walked the newest records first and deduped by header seq — unique per
+  record, so no copy was ever dropped. The dedupe now keys on the decoded line's own seq;
+  the newest record per line wins, which keeps the newest receipt state.
+- **The scrollback was blind after every boot** (`seqs` console command, added this
+  session, printed `flash index (0)` right after a boot that had logged "37 indexed"):
+  `msglog_init` filled the resident index array but never published its count, and every
+  reader reads `ix.0[..ix.1]`. One line: `ix.1 = n`.
+- **The history ranks** skipped records by comparing a record's header seq against the
+  RAM ring's oldest *payload* seq — a bumped copy's header seq had grown past the ring's
+  oldest line, so copies passed the skip and lines whose record sat outside the ring were
+  dropped. The ranks now decode first and dedupe on the payload seq against the ring's
+  exact seqs.
+- **A parked DM sorted where it arrived, not where it was written.** With the at-least-once
+  outbox (§6zv's successor, #120), a DM that waited through a session gap drains when the
+  session comes up — arrival seq after messages the peer wrote later. Received DMs are now
+  stamped with the frame header's send time (fragments keep the original frame's stamp; the
+  public path already did this), and the conversation and the history ranks order by
+  (send time, seq).
+
+Bench proof (c1/c2, `logs/monitor-120g-*.log`, `logs/monitor-120h-c1-*.log`): c1 held in
+the serial download mode (BLE dead, the honest "offline"), a `dmto` from c2 parks
+(`outbox: parked … retires on the delivered receipt`); the RTS reset releases c1, the
+link and session come up, the session-up flush sends the parked DM
+(`outbox: sent a 88 byte DM … peripheral0`), the delivered receipt retires the entry, and
+c1 shows it exactly once with `read receipt deferred (chat not on screen) — noted unread`.
+A fresh DM shows once; the restore holds no duplicate lines and the flash index reads back
+full. Two session notes: the background serial monitors must be started detached
+(`setsid nohup …`), or the tool call that spawned them takes them down when it ends; and
+`console.py` toggles RTS on open — every console command **reboots the board it talks to**,
+which is how one parked DM ("dedupe check one") was lost mid-test (the outbox is RAM-only;
+a reboot of the SENDER drops it — accepted for #120, the retirement is receipt-driven).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

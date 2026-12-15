@@ -1,5 +1,22 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-15 (bench session: #120's feature is done and its three bench
+bugs are fixed and hardware-verified — `feat/120-offline-rooms`, PR #126). The feature:
+offline favourites and DM recents stay in the room list (peer-name cache in the NVS store,
+`Key::PeerName0..15`; rooms() appends offline favourites with an "offline" detail and the
+log's newest DM partners with a "recent" one). The bugs, all found while verifying it:
+a DM parked while the peer was offline rode out the re-handshake on a STALE session
+(outbox now flushes at session-up and re-seals fresh), the outbox is at-least-once
+(entries retire on the delivered receipt, re-sends reuse the id so the peer's dedupe
+swallows them), a sent DM restored three times after a reboot (restore deduped by the
+log's header seq instead of the line's own — receipt bumps re-append), the scrollback's
+flash index was empty after every boot (`ix.1` never published), and conversations
+ordered by arrival instead of send time (received DMs now stamp the frame's send time;
+rings and history ranks order by (send time, seq)). Bench proof in
+`logs/monitor-120g-*.log` + `logs/monitor-120h-c1-*.log`: c1 held offline, c2's DM parks,
+c1 released → session-up flush → delivered → shown once → unread noted. A `seqs` console
+command dumps the ring's seqs for the next ordering question. See `bringup-log.md` §6zx.
+
 **Last updated:** 2026-12-17 (bench session: the scrollback hardening arc is done and
 verified on hardware — PR #118, `fix/117-drag-oom`, twelve commits). The arc, in order:
 #117 (drag OOM → window-only drawing), #119 (rank underflow guard), the scroll window
