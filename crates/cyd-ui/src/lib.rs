@@ -784,17 +784,17 @@ pub fn draw_probe_text<D: DrawTarget<Color = Rgb565>>(d: &mut D, text: &str) {
     text_at(d, 10, 20, text, FG);
 }
 
-/// The scrolled page badge's numbers (#123) from the window's hidden-above count and the
-/// scroll cap: page 1 is the oldest message at the band's top, page `pages` the live
-/// tail. Both steps saturate and the page clamps to `pages`, so the pair is always a
-/// displayable `1..=pages` — the firmware's first version computed `cap + 1` on a
-/// `usize::MAX` "no cap yet" sentinel, which wrapped to zero pages in release and
-/// silenced the badge from the first drag step on, and had dropped the older
-/// `(above + 1).min(pages)` clamp, which could show `8/7` when the scrolled window fit
-/// fewer messages than the live tail.
-pub fn scroll_pages(above: usize, scroll_cap: usize) -> (usize, usize) {
+/// The scrollback page badge's numbers (#123) from the scroll position and the scroll
+/// cap. The page counts POSITIONS: the live tail (scroll 0) is page `pages`, the deepest
+/// scroll (`scroll == scroll_cap`, the oldest message at the band's top) is page 1, and
+/// every step between shows the next number — none skipped. The first version derived
+/// the page from the scrolled window's hidden-above count, which moves with the window's
+/// CONTENT: a shorter old message let one step absorb two and the bench saw 3/4 then
+/// 1/4 with no 2/4. `pages` saturates, so even a caller that passes an unmeasured
+/// sentinel gets a displayable pair.
+pub fn scroll_pages(scroll: usize, scroll_cap: usize) -> (usize, usize) {
     let pages = scroll_cap.saturating_add(1);
-    (above.saturating_add(1).min(pages), pages)
+    (pages - scroll.min(scroll_cap), pages)
 }
 
 /// The page indicator (#79): the window's page as `x/y`, where page `y` is the live tail

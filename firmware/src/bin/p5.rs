@@ -5963,108 +5963,12 @@ fn ui_draw_log(
     (talks.len() - start, _extent)
 }
 
-/// How many of this conversation's messages sit above the live tail: the RAM ring's
-/// overflow plus the flash log's older records (deduped by seq — receipt bumps re-append
-/// records, #79's bench round). The page badge's count at `scroll == 0`.
-fn msglog_hist_count() -> usize {
-    let selected = SELECTED.with(|s| *s);
-    let oldest_overall = UI_LOG.with(|log| {
-        log.lines
-            .iter()
-            .flatten()
-            .map(|slot| slot.seq)
-            .min()
-            .unwrap_or(u32::MAX)
-    });
-    let mut seen = [0u32; MSG_INDEX_SLOTS];
-    let mut buffer = [0u8; MSGREC_LEN];
-    MSG_INDEX.with(|ix| {
-        let mut n = 0usize;
-        for loc in ix.0[..ix.1].iter().rev() {
-            if loc.seq >= oldest_overall || seen[..n].contains(&loc.seq) {
-                continue;
-            }
-            let Some(read) = MSG_LOG.with(|slot| {
-                slot.as_mut()
-                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
-            }) else {
-                continue;
-            };
-            let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
-                continue;
-            };
-            if line.target == selected {
-                seen[n] = read.seq;
-                n += 1;
-            }
-        }
-        n
-    })
-}
-
-/// Draw the page badge when the keyboard is down and messages hide above the window —
-/// including on the live tail, so scrollability shows before the first scroll. `visible`
-/// is how many bubbles the last band paint showed (None: unknown, count RAM overflow
-/// conservatively as zero for the live tail... callers that know pass it).
-fn draw_page_badge(
-    display: &mut cyd_board::display::Display<'_>,
-    layout: &cyd_ui::Layout,
-    scroll: usize,
-    visible: Option<usize>,
-) -> usize {
-    // While the keyboard is up the strip belongs to typing — no badge on it. The depth
-    // still counts (the cap tracks it), it just is not drawn.
-    if layout.keys.is_some() {
-        return if scroll > 0 {
-            scroll
-        } else {
-            msglog_hist_count()
-                + UI_LOG.with(|log| {
-                    let selected = SELECTED.with(|s| *s);
-                    log.lines
-                        .iter()
-                        .flatten()
-                        .filter(|slot| slot.target == selected)
-                        .count()
-                })
-        };
-    }
-    let above = if scroll > 0 {
-        scroll
-    } else {
-        let ram_total = UI_LOG.with(|log| {
-            let selected = SELECTED.with(|s| *s);
-            log.lines
-                .iter()
-                .flatten()
-                .filter(|slot| slot.target == selected)
-                .count()
-        });
-        msglog_hist_count() + ram_total.saturating_sub(visible.unwrap_or(0))
-    };
-    // Page numbering: page 1 = the oldest message at the band's top, page `pages` = the
-    // live tail — opening a chat shows `pages/pages` (owner, 2026-12-17). Returns the
-    // depth (the deepest scroll the live tail measures), so the caller's scroll cap comes
-    // from the same measurement the badge shows.
-    let pages = above + 1;
-    cyd_ui::draw_scroll_hint(display, layout, pages, pages);
-    above
-}
-
-/// Repaint the log band showing the window that sits `back` messages above the live tail
-/// (#79). Ranks the conversation newest-first — the RAM ring's matching lines, then the
-/// flash log's older records for this conversation (walked via the RAM index, decoded into
-/// a stack buffer) — and draws ONLY the visible window, one bubble at a time. Nothing on
-/// the heap grows with the drag depth: the first draft collected `back + 24` heap `Talk`s
-/// per step and OOM'd the board at depth four (#117); now the per-step heap is
-/// `conversation()`'s RAM vec when the window reaches into the ring, plus one `Talk` at a
-/// time. Returns the deepest scroll that still shows one message — the caller clamps on it.
-fn ui_draw_log_scrolled(
-    display: &mut cyd_board::display::Display<'_>,
-    layout: &cyd_ui::Layout,
-    back: usize,
-) -> (usize, usize) {
-    use cyd_ui::Screen;
+/// The conversation's flash ranks: the records older than the RAM ring, deduped by seq
+/// (receipt bumps re-append records — same seq, newer state, #79's bench round), walked
+/// newest-first and returned in ASCENDING order so a rank maps to chronological
+/// position: ranks `0..hist_n` are flash, ranks `hist_n..total` are the RAM ring's
+/// matching lines. Returns the rank table, the flash count, and the conversation's total.
+fn conversation_ranks() -> ([(u32, u32); MSG_INDEX_SLOTS], usize, usize) {
     let selected = SELECTED.with(|s| *s);
     let (ram_matching, oldest_overall) = UI_LOG.with(|log| {
         let m = log
@@ -6082,11 +5986,6 @@ fn ui_draw_log_scrolled(
             .unwrap_or(u32::MAX);
         (m, oldest)
     });
-    // The conversation's flash records older than the RAM ring, indexed ascending (oldest
-    // first) so a rank maps to chronological position: ranks `0..hist_n` are flash, ranks
-    // `hist_n..total` are the RAM ring's matching lines. Dedupe by seq (receipt bumps
-    // re-append records — same seq, newer state): walk newest-first, first wins, then
-    // reverse to ascending.
     let mut buffer = [0u8; MSGREC_LEN];
     let mut entries = [(0u32, 0u32); MSG_INDEX_SLOTS];
     let hist_n = {
@@ -6114,12 +6013,132 @@ fn ui_draw_log_scrolled(
         entries[..n].reverse();
         n
     };
-    let total = ram_matching + hist_n;
+    (entries, hist_n, ram_matching + hist_n)
+}
+
+/// The `Talk` at one conversation rank, or `None` when the record is unreadable: ranks
+/// below `hist_n` come from the flash log through `entries`, the rest from the RAM ring
+/// (built once per paint into `ram_talks`, on the first rank that reaches it — a deep
+/// scroll never does, it lives in the flash records). The one fetch for the scrolled
+/// window and the first-page measurement, so the two cannot disagree.
+fn rank_talk(
+    rank: usize,
+    hist_n: usize,
+    entries: &[(u32, u32); MSG_INDEX_SLOTS],
+    buffer: &mut [u8; MSGREC_LEN],
+    ram_talks: &mut Option<alloc::vec::Vec<Talk>>,
+    layout: &cyd_ui::Layout,
+) -> Option<Talk> {
+    let selected = SELECTED.with(|s| *s);
+    let ours = OUR_PEER.with(|p| *p);
+    if rank < hist_n {
+        let (_seq, at) = entries[rank];
+        let read =
+            MSG_LOG.with(|slot| slot.as_mut().and_then(|log| log.read_at(at, buffer).ok()))?;
+        let (line, _, _) = msgrec_decode(&buffer[..read.len as usize])?;
+        Some(line_to_talk(&line, layout, selected, ours))
+    } else {
+        if ram_talks.is_none() {
+            *ram_talks = Some(conversation(layout));
+        }
+        let talk = ram_talks.as_ref()?.get(rank - hist_n)?;
+        Some(Talk {
+            mine: talk.mine,
+            status: talk.status,
+            ts: alloc::string::String::clone(&talk.ts),
+            lines: talk.lines.clone(),
+        })
+    }
+}
+
+/// The first page's length: how many of the conversation's OLDEST messages fill one
+/// band, whole messages only — the same pixel budget and the same rules as the scrolled
+/// window (a bubble is never cut in half; the first message is kept even when it alone
+/// overflows). The page count derives from THIS measurement, not from the live tail's
+/// tail-fit count: the tail's messages can be taller than the oldest ones, which made
+/// the old estimate (`total - visible`) overshoot the deepest scroll, and a shorter old
+/// message let one scroll step absorb two — the bench's missing 2/4 page (#123).
+fn first_page_len(
+    entries: &[(u32, u32); MSG_INDEX_SLOTS],
+    hist_n: usize,
+    total: usize,
+    layout: &cyd_ui::Layout,
+) -> usize {
+    let cap = layout.log.h - cyd_ui::BUBBLE_MARGIN;
+    let mut buffer = [0u8; MSGREC_LEN];
+    let mut ram_talks: Option<alloc::vec::Vec<Talk>> = None;
+    let mut sum = 0i32;
+    let mut count = 0usize;
+    for rank in 0..total {
+        let Some(talk) = rank_talk(rank, hist_n, entries, &mut buffer, &mut ram_talks, layout)
+        else {
+            continue;
+        };
+        let h = talk.h();
+        if sum + h > cap && count > 0 {
+            break;
+        }
+        sum += h;
+        count += 1;
+        if sum >= cap {
+            break;
+        }
+    }
+    count
+}
+
+/// The conversation's deepest scroll: the window anchored at the oldest message —
+/// `total` minus the first page's length. The page count derives from it (`pages` is
+/// this plus one) and the drag clamps here, so the numbers the badge shows and the
+/// scroll's limit come from ONE measurement of the conversation's content. Computed
+/// fresh per paint — a pure function of the messages, not a stateful guess: the old cap
+/// was *discovered* by scrolling and only grew, which is how it both overshot the oldest
+/// message and starved the badge of a honest denominator (#123).
+fn scroll_cap_exact(layout: &cyd_ui::Layout) -> usize {
+    let (entries, hist_n, total) = conversation_ranks();
+    total.saturating_sub(first_page_len(&entries, hist_n, total, layout))
+}
+
+/// Draw the page badge when the keyboard is down — on the live tail too, so
+/// scrollability shows before the first scroll. The page counts POSITIONS: the live
+/// tail is page `pages`, the deepest scroll (the oldest message at the band's top) is
+/// page 1, and every step between shows the next number — none skipped (#123). The
+/// caller passes the cap from the same paint that drew the band.
+fn draw_page_badge(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    scroll: usize,
+    scroll_cap: usize,
+) {
+    // While the keyboard is up the strip belongs to typing — no badge on it.
+    if layout.keys.is_some() {
+        return;
+    }
+    let (page, pages) = cyd_ui::scroll_pages(scroll, scroll_cap);
+    cyd_ui::draw_scroll_hint(display, layout, page, pages);
+}
+
+/// Repaint the log band showing the window that sits `back` messages above the live tail
+/// (#79). Ranks the conversation newest-first — the RAM ring's matching lines, then the
+/// flash log's older records for this conversation (walked via the RAM index, decoded into
+/// a stack buffer) — and draws ONLY the visible window, one bubble at a time. Nothing on
+/// the heap grows with the drag depth: the first draft collected `back + 24` heap `Talk`s
+/// per step and OOM'd the board at depth four (#117); now the per-step heap is
+/// `conversation()`'s RAM vec when the window reaches into the ring, plus one `Talk` at a
+/// time. Returns the conversation's exact scroll cap (`total` minus the first page's
+/// length, [`scroll_cap_exact`]'s measurement from this paint's own rank table): the
+/// caller clamps against it and the badge's page count comes from it (#123).
+fn ui_draw_log_scrolled(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    back: usize,
+) -> usize {
+    use cyd_ui::Screen;
+    let (entries, hist_n, total) = conversation_ranks();
     if back == 0 {
         // Live tail: the newest `count` visible; everything above hides.
-        let (count, _extent) = ui_draw_log(display, layout);
-        let above = total.saturating_sub(count);
-        return (above, above);
+        let _ = ui_draw_log(display, layout);
+        return total.saturating_sub(first_page_len(&entries, hist_n, total, layout));
     }
     // Scrolled: the window is anchored at its BOTTOM — the newest visible message is
     // `back` above the conversation's newest — and older messages fill upward, exactly
@@ -6127,56 +6146,25 @@ fn ui_draw_log_scrolled(
     // ranks [back..]), which let `back` run to total-1 past the oldest message with blank
     // space and no stop (bench, 2026-12-17: "10 where 4 would be enough").
     Screen::clear_log(display, layout);
-    let ours = OUR_PEER.with(|p| *p);
-    let bottom = total.saturating_sub(1 + back);
-    // Walk upward from `bottom`, collecting the window (heights first: a bubble is placed
-    // from the band's top only after the whole window is known). Heap: one `Talk` per
-    // window member, capped at PAGE_WINDOW — nothing grows with the drag depth (#117).
     let cap = layout.log.h - cyd_ui::BUBBLE_MARGIN;
     let mut window: alloc::vec::Vec<Talk> = alloc::vec::Vec::new();
     let mut sum = 0i32;
-    let mut filled = false;
+    let mut buffer = [0u8; MSGREC_LEN];
     let mut ram_talks: Option<alloc::vec::Vec<Talk>> = None;
+    let bottom = total.saturating_sub(1 + back);
+    // Walk upward from `bottom`, collecting the window (heights first: a bubble is placed
+    // from the band's top only after the whole window is known).
     let mut r = bottom as isize;
     while r >= 0 && sum < cap {
         let rank = r as usize;
-        let talk = if rank < hist_n {
-            let (_seq, at) = entries[rank];
-            let Some(read) = MSG_LOG.with(|slot| {
-                slot.as_mut()
-                    .and_then(|log| log.read_at(at, &mut buffer).ok())
-            }) else {
-                r -= 1;
-                continue;
-            };
-            let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
-                r -= 1;
-                continue;
-            };
-            line_to_talk(&line, layout, selected, ours)
-        } else {
-            // RAM rank: the ring's matching lines, built once on the first rank that
-            // reaches them (a deep scroll never does — it lives in the flash records).
-            if ram_talks.is_none() {
-                ram_talks = Some(conversation(layout));
-            }
-            match ram_talks.as_ref().and_then(|t| t.get(rank - hist_n)) {
-                Some(talk) => Talk {
-                    mine: talk.mine,
-                    status: talk.status,
-                    ts: alloc::string::String::clone(&talk.ts),
-                    lines: talk.lines.clone(),
-                },
-                None => {
-                    r -= 1;
-                    continue;
-                }
-            }
+        let Some(talk) = rank_talk(rank, hist_n, &entries, &mut buffer, &mut ram_talks, layout)
+        else {
+            r -= 1;
+            continue;
         };
         let h = talk.h();
         if sum + h > cap && !window.is_empty() {
             // The band is full: the window holds a full page of messages.
-            filled = true;
             break;
         }
         sum += h;
@@ -6194,15 +6182,13 @@ fn ui_draw_log_scrolled(
         Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
         y += talk.h();
     }
-    // Messages above the window = everything older than its top rank. The deepest scroll
-    // is measured only from a FULL band: in the partial regime (the walk ran past the
-    // oldest message) `total - visible` shrinks as `back` grows, so raising the cap there
-    // lets the scroll chase itself upward forever (bench, 2026-12-17: "1/3 then 1/4 then
-    // 1/5 and then up forever"). A partial window raises nothing; the cap stands where
-    // the last full band (or the live tail) measured it.
-    let above = total.saturating_sub(back + window.len());
-    let raise = if filled { back + above } else { 0 };
-    (raise, above)
+    // The deepest scroll is the window anchored at the OLDEST message — the first page's
+    // measurement, not this window's: `total - back - window.len()` moved with the
+    // window's content (taller tail messages made the live tail underestimate the depth;
+    // a shorter old message let one step absorb two, skipping a page — the bench's
+    // missing 2/4, #123). Measured from this paint's own rank table, it is the same
+    // number every paint of this conversation returns.
+    total.saturating_sub(first_page_len(&entries, hist_n, total, layout))
 }
 
 /// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
@@ -6262,10 +6248,12 @@ fn ui_draw(
 
         if scroll == 0 {
             shown = ui_draw_log(display, layout);
+            // The live tail measures the conversation's full depth from the first page:
+            // that IS the cap, and the badge's denominator.
+            *scroll_cap = scroll_cap_exact(layout);
         } else {
             // Scrolled: the window repaint never leaves an appendable tail state behind.
-            // The clamp itself is re-measured on the next scrolled repaint in the loop.
-            let _ = ui_draw_log_scrolled(display, layout, scroll);
+            *scroll_cap = ui_draw_log_scrolled(display, layout, scroll);
             shown = (0, 0);
         }
     }
@@ -6277,11 +6265,7 @@ fn ui_draw(
     // strip's own paint — on the live tail too when history hides above it (#79), never
     // under the settings screen.
     if !settings {
-        let depth = draw_page_badge(display, layout, scroll, Some(shown.0));
-        if scroll == 0 {
-            // The live tail measures the conversation's full depth: that IS the cap.
-            *scroll_cap = (*scroll_cap).max(depth);
-        }
+        draw_page_badge(display, layout, scroll, *scroll_cap);
     }
 
     if dropdown {
@@ -6841,12 +6825,13 @@ async fn ui_loop(
     // the panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
     let mut shown = (0usize, 0i32);
     // Scrollback (#79): how many messages the window sits above the live tail (0 = live),
-    // and the deepest scroll a measurement has seen (0 = not yet measured — the first
-    // full frame's live-tail depth sets it, before any drag can start: the loop handles
-    // `dirty` before it reads the panel). It was usize::MAX once, a "no cap yet" sentinel
-    // that every update only raised — no measurement could ever replace it, and the
-    // badge's `cap + 1` wrapped it to zero pages, so the badge vanished on the first
-    // drag step and never came back (#123).
+    // and the conversation's deepest scroll as the last paint measured it from the first
+    // page's heights (0 until then — the loop handles `dirty` before it reads the panel,
+    // so the first full frame always measures before any drag can start). It was
+    // usize::MAX once, a "no cap yet" sentinel that every update only raised — no
+    // measurement could ever replace it, and the badge's `cap + 1` wrapped it to zero
+    // pages, so the badge vanished on the first drag step and never came back (#123).
+    // The cap is now re-measured per paint (`scroll_cap_exact`), not accumulated.
     let mut scroll = 0usize;
     let mut scroll_cap = 0usize;
     let mut last_selected = SELECTED.with(|s| *s);
@@ -6886,14 +6871,13 @@ async fn ui_loop(
                 let appends = talks.len() == count + 1;
                 if scroll > 0 {
                     // Scrolled back: the window is anchored to the tail, so the new message
-                    // pushes it — repaint the scrolled window, no append fast path. The
-                    // generation bump means one more message exists: the clamp grows.
-                    let (raise, above) = ui_draw_log_scrolled(&mut display, &layout, scroll);
-                    scroll_cap = scroll_cap.max(raise);
+                    // pushes it — repaint the scrolled window, no append fast path.
+                    let cap = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                    scroll_cap = cap;
                     scroll = scroll.min(scroll_cap);
                     shown = (0, 0);
                     if !mode.typing {
-                        let (page, pages) = cyd_ui::scroll_pages(above, scroll_cap);
+                        let (page, pages) = cyd_ui::scroll_pages(scroll, scroll_cap);
                         cyd_ui::draw_scroll_hint(&mut display, &layout, page, pages);
                     }
                     p5!("ui: scrolled repaint (new message in the open chat)");
@@ -6929,10 +6913,12 @@ async fn ui_loop(
                 }
                 let compose = compose_text();
                 cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
-                let depth = draw_page_badge(&mut display, &layout, scroll, Some(shown.0));
                 if scroll == 0 {
-                    scroll_cap = scroll_cap.max(depth);
+                    // The live tail was (re)painted: re-measure the depth from the first
+                    // page — a new message grew the conversation, the cap grows with it.
+                    scroll_cap = scroll_cap_exact(&layout);
                 }
+                draw_page_badge(&mut display, &layout, scroll, scroll_cap);
             } else {
                 // Only the count and the mark moved (a status tick, a message in another
                 // conversation, a new group): refresh those two in place — wiping and
@@ -7017,14 +7003,14 @@ async fn ui_loop(
                     }
                     if changed {
                         moved = true;
-                        let (raise, above) = ui_draw_log_scrolled(&mut display, &layout, scroll);
-                        scroll_cap = scroll_cap.max(raise);
+                        let cap = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                        scroll_cap = cap;
                         scroll = scroll.min(scroll_cap);
                         shown = (0, 0);
                         // The badge lives on the compose strip: repaint the strip (which
                         // erases a stale badge) and draw the current page on top.
                         cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
-                        let (page, pages) = cyd_ui::scroll_pages(above, scroll_cap);
+                        let (page, pages) = cyd_ui::scroll_pages(scroll, scroll_cap);
                         p5!(
                             "ui: badge page={} pages={} scroll={} cap={}",
                             page,
@@ -7055,17 +7041,15 @@ async fn ui_loop(
                         if scroll > 0 {
                             // The send landed while scrolled: repaint the scrolled window,
                             // not the live tail — the echo sorts below the window (#79).
-                            let (raise, _) = ui_draw_log_scrolled(&mut display, &layout, scroll);
-                            scroll_cap = scroll_cap.max(raise);
+                            let cap = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                            scroll_cap = cap;
                             scroll = scroll.min(scroll_cap);
                         } else {
                             shown = ui_draw_log(&mut display, &layout);
+                            scroll_cap = scroll_cap_exact(&layout);
                         }
                         cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
-                        let depth = draw_page_badge(&mut display, &layout, scroll, Some(shown.0));
-                        if scroll == 0 {
-                            scroll_cap = scroll_cap.max(depth);
-                        }
+                        draw_page_badge(&mut display, &layout, scroll, scroll_cap);
                         UI_FULL.store(false, Ordering::SeqCst);
                         p5!(
                             "ui: send closed the keyboard in {} ms",
