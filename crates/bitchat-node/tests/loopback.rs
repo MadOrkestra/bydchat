@@ -224,6 +224,93 @@ fn two_nodes_complete_xx_and_exchange_private_messages() {
     assert_eq!(&body, b"hi alice");
 }
 
+/// The recovery the #16 responder gate relies on: the responder's message 2 never arrived —
+/// dropped by the peer (an uptime-stamped reply fails the ±120 s window, §6t) or withheld by
+/// `p5`'s unsynced-clock refusal — and the initiator retries with fresh ephemerals. The
+/// half-open responder state must not wedge the handshake: the retry's message 1 is answered
+/// (§6i restart rule), the full XX then completes, and a DM flows over the session.
+#[test]
+fn a_lost_msg2_does_not_wedge_the_responder() {
+    const NOW: u64 = 1_766_000_000_000;
+    let mut alice = node(0x81, "alice");
+    let mut bob = node(0x92, "bob");
+    let alice_id = alice.peer_id();
+    let bob_id = bob.peer_id();
+    let mut frame = [0u8; 256];
+    let mut out = [0u8; 576];
+
+    // Message 1 goes out; the reply is lost — never delivered back to alice.
+    let n = alice
+        .begin_handshake(&bob_id, [0xA1; 32], NOW, &mut frame)
+        .expect("message 1");
+    let (event, _lost_msg2) = deliver_at(&mut bob, &frame[..n], NOW, 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Handshake { step: 1, .. }),
+        "{event:?}"
+    );
+
+    // Alice retries with a fresh ephemeral after her timeout; this time the reply is kept.
+    let n = alice
+        .begin_handshake(&bob_id, [0xA2; 32], NOW + 4_000, &mut frame)
+        .expect("retried message 1");
+    let (event, msg2) = deliver_at(&mut bob, &frame[..n], NOW + 4_000, 0xB2, &mut out);
+    assert!(
+        matches!(event, Event::Handshake { step: 1, .. }),
+        "the retry's message 1 is answered after the lost msg2: {event:?}"
+    );
+
+    // The rest of XX runs as usual: initiator finishes on msg2, responder on msg3.
+    let (event, msg3) = deliver_at(&mut alice, &msg2, NOW + 4_000, 0xA1, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Handshake {
+                established: true,
+                ..
+            }
+        ),
+        "the initiator completes on the retry: {event:?}"
+    );
+    let (event, _) = deliver_at(&mut bob, &msg3, NOW + 4_000, 0xB2, &mut out);
+    assert!(
+        matches!(
+            event,
+            Event::Handshake {
+                established: true,
+                ..
+            }
+        ),
+        "the responder completes on the retry: {event:?}"
+    );
+    assert_eq!(
+        bob.session_count(),
+        1,
+        "exactly one session, from the retry"
+    );
+
+    // The recovered session carries traffic both ways.
+    let n = alice
+        .send_private(
+            &bob_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            b"after retry",
+            7,
+            NOW + 5_000,
+            &mut frame,
+        )
+        .expect("sealed");
+    let (event, body) = deliver_at(&mut bob, &frame[..n], NOW + 5_000, 0xB2, &mut out);
+    match event {
+        Event::Private { from, kind, len } => {
+            assert_eq!(from, alice_id);
+            assert_eq!(kind, inner::TYPE_PRIVATE_MESSAGE);
+            assert_eq!(len, 11);
+        }
+        other => panic!("expected a private message, got {other:?}"),
+    }
+    assert_eq!(&body, b"after retry");
+}
+
 /// The stock app's acceptance gates, played against our node's actual output frames
 /// (2026-12-13, `docs/bringup-log.md` §6t): the reply must be addressed to the app, and its
 /// timestamp must sit inside the app's ±120 s freshness window — which is exactly what

@@ -2922,6 +2922,20 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     SESSION_PEERS.with(|slots| slots[link.index()] = Some(peer_id));
                 }
             }
+            // `step == 1` is the responder's reply to a fresh message 1. While unsynced, our
+            // stamp is raw uptime (~1970) and a stock peer drops it silently (±120 s window) —
+            // the handshake then dies at message 3 and the phone's 0x11 frames pile up as
+            // `no session` (#16). Answering at all is worse than not answering: skip the
+            // reply and let the app retry (it mints fresh ephemerals each time, §6i). The
+            // next stamped announce syncs the clock (`clock_observe`) and the retry is then
+            // answered with a wall-stamped msg2. Initiation is gated the same way (#28).
+            if step == 1 && len > 0 && !CLOCK.with(|c| c.synced()) {
+                p5!(
+                    "noise: clock unsynced — not sending XX msg2 to {:02x?}; an uptime-stamped reply is dropped by a stock peer (#16). Waiting for a stamped frame to sync.",
+                    peer
+                );
+                return Action::Nothing;
+            }
             if len > 0 {
                 Action::Reply(len)
             } else {
