@@ -6085,9 +6085,7 @@ fn ui_draw_log_scrolled(
         rank += 1;
     }
     // `ram_matching + hist_n` messages in total; the deepest scroll still shows one.
-    let max_back = (ram_matching + hist_n).saturating_sub(1);
-    cyd_ui::draw_scroll_hint(display, layout, back.min(max_back));
-    max_back
+    (ram_matching + hist_n).saturating_sub(1)
 }
 
 /// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
@@ -6157,6 +6155,11 @@ fn ui_draw(
     let compose = compose_text();
     Screen::draw_compose(display, layout, &compose, true);
     Screen::draw_keyboard(display, layout);
+    // The page badge rides ON the compose strip (owner's move, 2026-12-17), so it goes on
+    // after the strip's own paint — and only while scrolled.
+    if scroll > 0 {
+        cyd_ui::draw_scroll_hint(display, layout, scroll);
+    }
 
     if dropdown {
         ui_draw_dropdown(display, layout);
@@ -6794,6 +6797,9 @@ async fn ui_loop(
                 }
                 let compose = compose_text();
                 cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
+                if scroll > 0 {
+                    cyd_ui::draw_scroll_hint(&mut display, &layout, scroll);
+                }
             } else {
                 // Only the count and the mark moved (a status tick, a message in another
                 // conversation, a new group): refresh those two in place — wiping and
@@ -6875,6 +6881,10 @@ async fn ui_loop(
                         scroll_cap = scroll_cap.max(max);
                         scroll = scroll.min(max);
                         shown = (0, 0);
+                        // The badge lives on the compose strip: repaint the strip (which
+                        // erases a stale badge) and draw the current one on top.
+                        cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                        cyd_ui::draw_scroll_hint(&mut display, &layout, scroll);
                     }
                 }
                 if moved {
@@ -6894,8 +6904,19 @@ async fn ui_loop(
                         // UI_FULL so the next loop does not redraw the row again.
                         layout = cyd_ui::Layout::chat();
                         let t = Instant::now();
-                        shown = ui_draw_log(&mut display, &layout);
+                        if scroll > 0 {
+                            // The send landed while scrolled: repaint the scrolled window,
+                            // not the live tail — the echo sorts below the window (#79).
+                            let max = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                            scroll_cap = scroll_cap.max(max);
+                            scroll = scroll.min(max);
+                        } else {
+                            shown = ui_draw_log(&mut display, &layout);
+                        }
                         cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                        if scroll > 0 {
+                            cyd_ui::draw_scroll_hint(&mut display, &layout, scroll);
+                        }
                         UI_FULL.store(false, Ordering::SeqCst);
                         p5!(
                             "ui: send closed the keyboard in {} ms",
