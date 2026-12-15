@@ -1050,11 +1050,11 @@ static MSG_LOG: NonReentrantMutex<
 /// The RAM index of what the flash ring contains, for the scrollback to read history on
 /// demand (#79) instead of rescanning 64 KiB. One record is always 319 B (fixed 307-byte
 /// payload + header + CRC), so 16 sectors hold at most 192; 96 entries cap the scrollback
-/// ~8 screens deep and keep .bss at ~1.2 KiB — this board's DRAM shares .bss with the main
-/// stack, whose boot margin was ~2 KiB (the first boot with this tripped the guard, and
-/// the heap gave the stack 2 KiB back). `RecordLoc`s, ascending by seq; entries are never
-/// removed, and a wrapped-erased record simply refuses its point read.
-const MSG_INDEX_SLOTS: usize = 96;
+/// ~5 screens deep beyond the RAM ring and keep .bss at ~0.8 KiB — this board's DRAM shares .bss with the main
+/// stack, whose boot margin is razor-thin (the first boot with this tripped the guard,
+/// and the heap gave the stack 2 KiB back). `RecordLoc`s, ascending by seq; entries are
+/// never removed, and a wrapped-erased record simply refuses its point read.
+const MSG_INDEX_SLOTS: usize = 64;
 static MSG_INDEX: NonReentrantMutex<([cyd_board::msglog::RecordLoc; MSG_INDEX_SLOTS], usize)> =
     NonReentrantMutex::new((
         [cyd_board::msglog::RecordLoc {
@@ -5964,41 +5964,13 @@ fn ui_draw_log(
 }
 
 /// Repaint the log band showing the window that sits `back` messages above the live tail
-/// (#79). The RAM ring carries only the newest twelve lines; older messages are read from
-/// the flash log through the RAM index, one record per paint step (~520 B of buffer, one
-/// `read_at` per message — cheap next to the 10 MHz panel repaint). Returns the shown
-/// (count, extent) and whether the window hit the conversation's oldest message — the
-/// caller clamps its scroll bound there.
-/// The drag's history cache: the selected conversation's records older than the RAM ring,
-/// newest first, `(seq, flash offset)` pairs — 8 bytes each, stack-cheap to rebuild.
-///
-/// Built by walking the flash index and decoding each record's target (no heap: the decode
-/// lands in a caller buffer); rebuilt only when the UI generation moved (a message landed,
-/// a receipt bumped) or the conversation changed. The first drag OOM'd the heap (#117) by
-/// collecting `back + 24` heap `Talk`s per step — the cache plus window-only drawing (see
-/// [`ui_draw_log_scrolled`]) caps the per-step heap at one `Talk`.
-struct Hist {
-    generation: u32,
-    /// `None` = not built yet for any conversation.
-    selected: Option<Target>,
-    entries: [(u32, u32); MSG_INDEX_SLOTS],
-    n: usize,
-}
-
-static HIST: NonReentrantMutex<Hist> = NonReentrantMutex::new(Hist {
-    generation: 0,
-    selected: None,
-    entries: [(0, 0); MSG_INDEX_SLOTS],
-    n: 0,
-});
-
-/// Repaint the log band showing the window that sits `back` messages above the live tail
-/// (#79). Ranks the conversation newest-first — RAM matching lines first, then the flash
-/// history cache — and draws ONLY the visible window, decoding flash records straight from
-/// the stack one bubble at a time. Heap per step: `conversation()`'s RAM vec when the
-/// window reaches into the RAM ring, plus one `Talk` at a time for flash bubbles; nothing
-/// grows with the drag depth. Returns the deepest scroll that still shows one message —
-/// the caller clamps its scroll bound there.
+/// (#79). Ranks the conversation newest-first — the RAM ring's matching lines, then the
+/// flash log's older records for this conversation (walked via the RAM index, decoded into
+/// a stack buffer) — and draws ONLY the visible window, one bubble at a time. Nothing on
+/// the heap grows with the drag depth: the first draft collected `back + 24` heap `Talk`s
+/// per step and OOM'd the board at depth four (#117); now the per-step heap is
+/// `conversation()`'s RAM vec when the window reaches into the ring, plus one `Talk` at a
+/// time. Returns the deepest scroll that still shows one message — the caller clamps on it.
 fn ui_draw_log_scrolled(
     display: &mut cyd_board::display::Display<'_>,
     layout: &cyd_ui::Layout,
@@ -6011,7 +5983,6 @@ fn ui_draw_log_scrolled(
     }
     Screen::clear_log(display, layout);
     let selected = SELECTED.with(|s| *s);
-    let generation = ui_generation();
     // A flash record can duplicate a RAM line only if both show it: the RAM ring holds the
     // newest twelve records overall, so anything with a smaller seq is RAM-only history.
     let (ram_matching, oldest_overall) = UI_LOG.with(|log| {
@@ -6051,71 +6022,69 @@ fn ui_draw_log_scrolled(
             rank += 1;
         }
     }
-    // Flash part: rank `r` (>= ram_matching) is `HIST.entries[r - ram_matching]`, newest
-    // first. Decode into a stack buffer, build one Talk, draw it, drop it.
+    // Flash part: rank `r` (>= ram_matching) is the r - ram_matching-th newest record of
+    // this conversation in the flash log. The index of `(seq, offset)` pairs is rebuilt per
+    // repaint, on the stack — it is only needed while a drag runs, and .bss is the one
+    // currency this board does not stock (its growth tripped the boot guard twice). The
+    // walk decodes every record's target (stack-only); the step's band repaint dwarfs it.
     let mut buffer = [0u8; MSGREC_LEN];
-    HIST.with(|hist| -> usize {
-        if hist.generation != generation || hist.selected != Some(selected) {
-            hist.generation = generation;
-            hist.selected = Some(selected);
-            hist.n = MSG_INDEX.with(|ix| {
-                let mut n = 0usize;
-                for loc in ix.0[..ix.1].iter().rev() {
-                    if loc.seq >= oldest_overall {
-                        continue;
-                    }
-                    if n >= hist.entries.len() {
-                        break;
-                    }
-                    let Some(read) = MSG_LOG.with(|slot| {
-                        slot.as_mut()
-                            .and_then(|log| log.read_at(loc.at, &mut buffer[..]).ok())
-                    }) else {
-                        continue;
-                    };
-                    let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
-                        continue;
-                    };
-                    if line.target == selected {
-                        hist.entries[n] = (read.seq, read.at);
-                        n += 1;
-                    }
-                }
-                n
-            });
-        }
-        while rank < ram_matching + hist.n && y < band_bottom {
-            let (_seq, at) = hist.entries[rank - ram_matching];
+    let mut entries = [(0u32, 0u32); MSG_INDEX_SLOTS];
+    let hist_n = MSG_INDEX.with(|ix| {
+        let mut n = 0usize;
+        for loc in ix.0[..ix.1].iter().rev() {
+            if loc.seq >= oldest_overall {
+                continue;
+            }
+            if n >= entries.len() {
+                break;
+            }
             let Some(read) = MSG_LOG.with(|slot| {
                 slot.as_mut()
-                    .and_then(|log| log.read_at(at, &mut buffer[..]).ok())
+                    .and_then(|log| log.read_at(loc.at, &mut buffer[..]).ok())
             }) else {
-                // Erased or torn since the cache was built: skip the rank.
-                rank += 1;
                 continue;
             };
             let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
-                rank += 1;
                 continue;
             };
-            let talk = line_to_talk(&line, layout, selected, ours);
-            if y + talk.h() > band_bottom {
-                break;
+            if line.target == selected {
+                entries[n] = (read.seq, read.at);
+                n += 1;
             }
-            let lines: alloc::vec::Vec<&str> = talk
-                .lines
-                .iter()
-                .map(alloc::string::String::as_str)
-                .collect();
-            Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
-            y += talk.h();
-            rank += 1;
         }
-        // `ram_matching + hist.n` messages in total; the deepest scroll still shows one.
-        let max_back = (ram_matching + hist.n).saturating_sub(1);
-        cyd_ui::draw_scroll_hint(display, layout, back.min(max_back));
-        max_back
-    })
+        n
+    });
+    while rank < ram_matching + hist_n && y < band_bottom {
+        let (_seq, at) = entries[rank - ram_matching];
+        let Some(read) = MSG_LOG.with(|slot| {
+            slot.as_mut()
+                .and_then(|log| log.read_at(at, &mut buffer[..]).ok())
+        }) else {
+            // Erased or torn since the index was built: skip the rank.
+            rank += 1;
+            continue;
+        };
+        let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
+            rank += 1;
+            continue;
+        };
+        let talk = line_to_talk(&line, layout, selected, ours);
+        if y + talk.h() > band_bottom {
+            break;
+        }
+        let lines: alloc::vec::Vec<&str> = talk
+            .lines
+            .iter()
+            .map(alloc::string::String::as_str)
+            .collect();
+        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+        y += talk.h();
+        rank += 1;
+    }
+    // `ram_matching + hist_n` messages in total; the deepest scroll still shows one.
+    let max_back = (ram_matching + hist_n).saturating_sub(1);
+    cyd_ui::draw_scroll_hint(display, layout, back.min(max_back));
+    max_back
 }
 
 /// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
