@@ -1832,6 +1832,35 @@ path (`ui_wake_full`, PR #103) was already correct. Recorded so nobody re-invest
 the board side: **a board mark that never turns green against a phone is a phone Settings question
 first, a firmware question second.**
 
+## 6zu. The advertise stall: a free peripheral slot with nobody advertising into it (2026-12-16, #109)
+
+The owner toggled the phone's BT off and back on; c1 logged the disconnect (`Remote User Terminated
+Connection`) and then **never advertised again** while c2 held the other peripheral link — no
+`adv:` line, `adv_match` frozen, no reconnection, c1 offline in the app. Root cause was structural,
+not radio: the peripheral task served slot 1 *inside* the task that was supposed to notice slot 0
+dying, so once both slots were up, losing slot 0's peer buried the advertiser under slot 1's serve
+until slot 1's link also ended (on the mesh-only build: effectively never). The central role could
+not compensate — it dials only peers whose advertisement carries the service UUID, and a phone
+acting as central does not advertise. Fix: `supervise_slot1` + `readvertise_slot0` (PR for #109) —
+a serve is never dropped mid-link, and a free slot always has an advertiser.
+
+Two hardware notes from the fix's first flash (`logs/flash-109-c1-*.log`):
+
+- **The restructure tripped the stack guard on first boot** ("write to the stack guard value on
+  ProCpu"): the role future now holds up to three serve states (slot 0, slot 1,
+  `readvertise_slot0`'s slot 0), and three inline 1,360-byte buffer pairs exceeded the ~2 KiB the
+  executor stack had left. The lever the `serve_peripheral_link` stack note already named came out:
+  `frame`/`out` are heap boxes now (~3.4 KB off the stack, onto the heap; runtime use was
+  ~15–19 KiB of 28 KiB). Boot after that is clean.
+- **`espflash monitor` does not flash.** Resetting onto a stale binary reproduces old panics and
+  old build-flag warnings (an unflagged binary warns the dev-seed is not opted in); check the
+  flashed artefact's mtime against the newest commit before reading anything into a monitor run.
+
+Verified so far: c1 boots clean with the fix, resumes advertising after its central link comes up,
+and holds advertising while linked. The both-slots regression (phone on one slot, c2 on the other,
+drop the phone, expect `adv: advertising for peripheral slot 0` while c2 is still up) needs the
+phone on the bench.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
