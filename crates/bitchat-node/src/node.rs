@@ -143,6 +143,14 @@ pub enum Event {
         kind: u8,
         len: usize,
     },
+    /// A `requestSync` (0x21) arrived for us — the app's neighbourhood-resync request, which
+    /// asks "tell me who you are" (#108). Link-local by construction, so there is no relay
+    /// and no session needed; the payload is a `bitchat_proto::request_sync::RequestSync`
+    /// and sits in `out[..len]` for the caller to parse, name in one log line, and answer
+    /// per its own policy (throttled announce-RSR in p5). Previously these died as
+    /// `Ignored::UnknownType(33)` once the answer throttle kicked in, which threw away the
+    /// one recovery path a stock peer uses after a gap.
+    SyncRequest { from: [u8; PEER_ID_LEN], len: usize },
     /// A group state arrived inside a session and **passed verification**: an invite (`0x06`) or
     /// a key update (`0x07`) whose signer fingerprint matches the session peer, whose
     /// creator/admin signature verified (against the pinned key for a group we already held), and
@@ -921,6 +929,26 @@ impl Node {
                 }
             }
             Outcome::Relay { ttl } => Event::Relay { ttl, len: received },
+            Outcome::SyncRequest { sender } => {
+                // Hand the payload over the same way a public message travels: decoded once,
+                // copied to `out`, length reported — the caller never re-decodes a frame
+                // whose length it may not know.
+                let payload = match buf
+                    .get(..received)
+                    .and_then(|frame| frame::decode(frame).ok())
+                {
+                    Some(frame) => frame.payload,
+                    None => return Event::Unusable,
+                };
+                if out.len() < payload.len() {
+                    return Event::Unusable;
+                }
+                out[..payload.len()].copy_from_slice(payload);
+                Event::SyncRequest {
+                    from: sender,
+                    len: payload.len(),
+                }
+            }
             Outcome::Reassembled(complete) => {
                 self.on_reassembled(buf, complete, wall_ms, mono_ms, ephemeral, out)
             }

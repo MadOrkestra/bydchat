@@ -103,6 +103,7 @@ fn deliver_at(
         Event::Public { len, .. } => len,
         Event::Group { len, .. } => len,
         Event::GroupState { name_len, .. } => name_len,
+        Event::SyncRequest { len, .. } => len,
         _ => 0,
     };
     (event, out[..len].to_vec())
@@ -2399,4 +2400,62 @@ fn xx_reinitiation_is_allowed_once_the_window_passes() {
         retried.is_ok(),
         "re-initiation after the window: {retried:?}"
     );
+}
+
+/// A plaintext `requestSync` (0x21) reaches the caller as `Event::SyncRequest` — the known
+/// type it is (#108), with the payload handed over for a parse, not an `UnknownType(33)`.
+#[test]
+fn a_sync_request_is_a_known_event_whose_payload_travels_in_out() {
+    use bitchat_proto::frame::{self, Frame};
+    use bitchat_proto::request_sync;
+
+    let alice = node(0x41, "alice");
+    let mut bob = node(0x42, "bob");
+
+    let mut frame = [0u8; 128];
+    let frame_len = {
+        let mut payload = [0u8; 64];
+        let payload_len = request_sync::RequestSync {
+            p: 5,
+            m: 4096,
+            data: &[],
+            types: Some(&[0x07, 0x00]),
+            since_timestamp: None,
+            fragment_id_filter: None,
+        }
+        .encode(&mut payload)
+        .unwrap();
+        let f = Frame {
+            version: 1,
+            kind: bitchat_proto::request_sync::TYPE_REQUEST_SYNC,
+            ttl: 0,
+            timestamp: 1_766_000_000_000,
+            flags: bitchat_proto::Flags::HAS_RECIPIENT,
+            sender: &alice.peer_id(),
+            recipient: Some(&bob.peer_id()),
+            route: None,
+            payload: &payload[..payload_len],
+            signature: None,
+            consumed: 0,
+        };
+        frame::encode(&f, &mut frame).unwrap()
+    };
+
+    let mut out = [0u8; 256];
+    let (event, body) = deliver_at(
+        &mut bob,
+        &frame[..frame_len],
+        1_766_000_000_000,
+        7,
+        &mut out,
+    );
+    let Event::SyncRequest { from, len } = event else {
+        panic!("a link-local 0x21 is a SyncRequest, got {event:?}");
+    };
+    assert_eq!(from, alice.peer_id());
+    assert_eq!(body.len(), len, "the payload travels in out");
+    let parsed = request_sync::RequestSync::parse(&body).expect("the handed-over payload parses");
+    assert_eq!(parsed.p, 5);
+    assert_eq!(parsed.m, 4096);
+    assert_eq!(bob.stats().sync_requests, 1);
 }
