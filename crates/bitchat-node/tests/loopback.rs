@@ -2330,18 +2330,37 @@ fn no_second_xx_while_answering_one() {
     // The answered handshake survives the refused initiation: alice completes on message 2…
     let (event, msg3) = deliver_at(&mut alice, &msg2, NOW + 1_000, 0xA1, &mut out);
     assert!(
-        matches!(event, Event::Handshake { established: true, .. }),
+        matches!(
+            event,
+            Event::Handshake {
+                established: true,
+                ..
+            }
+        ),
         "alice finishes on the board's message 2: {event:?}"
     );
     // …and the board completes on her message 3 — no restart, no churn.
     let (event, _) = deliver_at(&mut board, &msg3, NOW + 1_000, 0xB2, &mut out);
     assert!(
-        matches!(event, Event::Handshake { established: true, .. }),
+        matches!(
+            event,
+            Event::Handshake {
+                established: true,
+                ..
+            }
+        ),
         "the board completes the answered handshake: {event:?}"
     );
     let dm = b"#100 converged";
     let n = alice
-        .send_private(&board_id, inner::TYPE_PRIVATE_MESSAGE, dm, 7, NOW + 2_000, &mut out)
+        .send_private(
+            &board_id,
+            inner::TYPE_PRIVATE_MESSAGE,
+            dm,
+            7,
+            NOW + 2_000,
+            &mut out,
+        )
         .expect("the session carries a DM");
     frame[..n].copy_from_slice(&out[..n]);
     let (event, _) = deliver_at(&mut board, &frame[..n], NOW + 2_000, 0xB2, &mut out);
@@ -2369,9 +2388,15 @@ fn xx_reinitiation_is_allowed_once_the_window_passes() {
 
     // Still in the window: refused.
     let attempted = board.begin_handshake(&alice_id, [0xA3; 32], NOW + 14_000, &mut frame);
-    assert!(matches!(attempted, Err(bitchat_node::Error::HandshakeInFlight)));
+    assert!(matches!(
+        attempted,
+        Err(bitchat_node::Error::HandshakeInFlight)
+    ));
 
     // Past the window: the dead state may be overwritten with a fresh initiation.
     let retried = board.begin_handshake(&alice_id, [0xA4; 32], NOW + 16_000, &mut frame);
-    assert!(retried.is_ok(), "re-initiation after the window: {retried:?}");
+    assert!(
+        retried.is_ok(),
+        "re-initiation after the window: {retried:?}"
+    );
 }

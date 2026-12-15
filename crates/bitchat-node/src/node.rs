@@ -261,6 +261,18 @@ impl Node {
     /// the next frame a `NoSession`, which is what the caller's re-handshake trigger keys on —
     /// the same recovery the stock app performs ("Failed to decrypt … clearing session and
     /// re-initiating handshake", `BLENoisePacketHandler.handleEncrypted`).
+    /// When the session with `peer` was established (`established_at`, #100): `None` when
+    /// no session exists or the adopter never stamped it. A decrypt failure on a *young*
+    /// session is an in-flight straggler from the previous epoch — the frame goes, the
+    /// session stays; on an old session the peer's epoch really changed.
+    pub fn session_established_at(&self, peer: &[u8; PEER_ID_LEN]) -> Option<u64> {
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|session| &session.peer_id() == peer)
+            .map(|session| session.established_at())
+    }
+
     pub fn drop_session(&mut self, peer: &[u8; PEER_ID_LEN]) -> bool {
         let mut dropped = false;
         for slot in self.sessions.iter_mut() {
@@ -1088,7 +1100,7 @@ impl Node {
                     && let Ok(len) = handshake.write_message(&[], &mut reply)
                 {
                     // XX ends here for the initiator: message 3 was just written.
-                    let established = self.adopt(handshake);
+                    let established = self.adopt(handshake, now_ms);
                     if let Ok(written) = self.encode_handshake(&sender, &reply[..len], now_ms, out)
                     {
                         return Event::Handshake {
@@ -1114,7 +1126,7 @@ impl Node {
         if let Some(pending) = self.incoming.take() {
             let mut handshake = pending.handshake;
             if handshake.read_message(frame.payload, &mut message).is_ok() {
-                let established = self.adopt(handshake);
+                let established = self.adopt(handshake, now_ms);
                 return Event::Handshake {
                     peer: Some(sender),
                     len: 0,
@@ -1355,7 +1367,7 @@ impl Node {
     }
 
     /// Finish an XX handshake and store the session, if it is finished.
-    fn adopt(&mut self, handshake: HandshakeState) -> bool {
+    fn adopt(&mut self, handshake: HandshakeState, now_ms: u64) -> bool {
         if !handshake.is_finished() {
             return false;
         }
@@ -1368,7 +1380,11 @@ impl Node {
         // produces with useExtractedNonce=true (upstream NoiseSession.swift:127).
         // The spec framing would decrypt nothing the app sends.
         match handshake.into_transport_bitchat() {
-            Ok(transport) => self.store(Session::new(remote, transport)),
+            Ok(transport) => {
+                let mut session = Session::new(remote, transport);
+                session.stamp_established(now_ms);
+                self.store(session)
+            }
             Err(_) => false,
         }
     }

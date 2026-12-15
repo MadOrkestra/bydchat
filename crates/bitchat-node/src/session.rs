@@ -56,6 +56,11 @@ pub struct Session {
     remote_static: [u8; 32],
     peer: [u8; PEER_ID_LEN],
     transport: Transport,
+    /// Wall clock when the handshake completed, stamped by the adopter (#100): a decrypt
+    /// failure on a *young* session is an in-flight straggler from the previous epoch —
+    /// the frame goes, the session stays. On an old session the same failure means the
+    /// peer's epoch really changed and the session must be dropped and re-handshaked.
+    established_at: u64,
 }
 
 impl Session {
@@ -65,7 +70,18 @@ impl Session {
             remote_static,
             peer: bitchat_proto::peer_id::peer_id(&remote_static),
             transport,
+            established_at: 0,
         }
+    }
+
+    /// Stamp when this session was established (#100); `0` = never (unknown age).
+    pub fn stamp_established(&mut self, now_ms: u64) {
+        self.established_at = now_ms;
+    }
+
+    /// When the handshake completed; `0` = unknown.
+    pub fn established_at(&self) -> u64 {
+        self.established_at
     }
 
     /// The peer's X25519 static public key, as authenticated by the handshake.

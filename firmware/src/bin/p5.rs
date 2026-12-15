@@ -3669,18 +3669,40 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                 } else if matches!(reason, bitchat_node::Ignored::DecryptFailed)
                     && let Some(peer) = sender
                 {
-                    let dropped = node(|n| n.drop_session(&peer)).unwrap_or(false);
-                    if dropped {
+                    // #100: a DecryptFailed on a session that *just* completed is an
+                    // in-flight straggler from before the handshake — the frame was
+                    // sealed under the previous epoch while the handshake was still
+                    // running. Dropping the session here killed it, re-armed the
+                    // re-handshake and fed the churn that lost every DM of the window.
+                    // The frame goes; a young session stays and the sender's
+                    // re-sealed retransmission lands on it. An old session failing is
+                    // the peer's epoch really changing (the phone rebooted): drop and
+                    // re-handshake, as before.
+                    const STALE_SESSION_GRACE_MS: u64 = 10_000;
+                    let young = node(|n| n.session_established_at(&peer))
+                        .flatten()
+                        .is_some_and(|established_at| {
+                            now_ms.saturating_sub(established_at) < STALE_SESSION_GRACE_MS
+                        });
+                    if young {
                         p5!(
-                            "noise: dropped stale session with {:02x?} after DecryptFailed",
+                            "noise: 0x11 from {:02x?} predates the fresh session — frame dropped, session kept (#100)",
                             peer
                         );
-                        // The session epoch changed: (sender, id) pairs from the old session
-                        // must not suppress retransmissions of the new one.
-                        SEEN_DM.with(|(slots, cursor)| {
-                            *slots = [([0u8; 8], [0u8; 16]); SEEN_DM_SLOTS];
-                            *cursor = 0;
-                        });
+                    } else {
+                        let dropped = node(|n| n.drop_session(&peer)).unwrap_or(false);
+                        if dropped {
+                            p5!(
+                                "noise: dropped stale session with {:02x?} after DecryptFailed",
+                                peer
+                            );
+                            // The session epoch changed: (sender, id) pairs from the old session
+                            // must not suppress retransmissions of the new one.
+                            SEEN_DM.with(|(slots, cursor)| {
+                                *slots = [([0u8; 8], [0u8; 16]); SEEN_DM_SLOTS];
+                                *cursor = 0;
+                            });
+                        }
                     }
                 }
                 let due = HANDSHAKE_RETRY.with(|last| match *last {
