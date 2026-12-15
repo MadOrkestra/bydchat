@@ -2494,38 +2494,53 @@ fn dial_pending() -> bool {
     DIAL_PENDING.load(Ordering::SeqCst)
 }
 
-/// A frame the console queued, waiting for the link loop that owns its link.
+/// A frame the console queued, waiting for the links that still have to send it.
 struct Outbound {
     bytes: [u8; OUT_BUF],
     len: usize,
-    link: LinkId,
+    /// Which links still owe this frame a send: the fan-out loop queues it once and
+    /// sets one bit per up link (#81 — the queue used to be a single slot, so the
+    /// second link's `queue_outbound` was refused and broadcasts left on one link only).
+    pending: [bool; ROLE_SLOTS],
     /// The peer this frame was sealed for; a link can change hands.
     peer: [u8; 8],
 }
 
 /// One queued frame at most: the console is a human typing, not a producer, and a deeper queue
-/// would need a policy about what to drop when it fills.
+/// would need a policy about what to drop when it fills. The frame itself is link-independent
+/// (its recipient field routes it) — the pending mask says which links still have to send it.
 static OUTBOUND: NonReentrantMutex<Option<alloc::boxed::Box<Outbound>>> =
     NonReentrantMutex::new(None);
 
-/// Hand `frame` to the link loop for `link`. False when one is already queued.
+/// Hand `frame` to the link loops for `link`: a new frame is queued for `link`; a frame already
+/// waiting **gains `link` as a sender** — that is how one sealed frame floods every live link
+/// without being sealed (or stored) twice. False only when this link already has the bit, so
+/// the caller's "queued on N link(s)" count is honest.
 fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
     if frame.len() > OUT_BUF {
         return false;
     }
-    OUTBOUND.with(|slot| {
-        if slot.is_some() {
-            return false;
+    OUTBOUND.with(|slot| match slot {
+        Some(outbound) => {
+            if outbound.pending[link.index()] {
+                return false;
+            }
+            outbound.pending[link.index()] = true;
+            true
         }
-        let mut outbound = alloc::boxed::Box::new(Outbound {
-            bytes: [0u8; OUT_BUF],
-            len: frame.len(),
-            link,
-            peer,
-        });
-        outbound.bytes[..frame.len()].copy_from_slice(frame);
-        *slot = Some(outbound);
-        true
+        None => {
+            let mut pending = [false; ROLE_SLOTS];
+            pending[link.index()] = true;
+            let mut outbound = alloc::boxed::Box::new(Outbound {
+                bytes: [0u8; OUT_BUF],
+                len: frame.len(),
+                pending,
+                peer,
+            });
+            outbound.bytes[..frame.len()].copy_from_slice(frame);
+            *slot = Some(outbound);
+            true
+        }
     })
 }
 
@@ -2547,44 +2562,62 @@ fn queue_outbound(link: LinkId, peer: [u8; 8], frame: &[u8]) -> bool {
 ///   table is the authority; see the match arms. Known limit: a *re-handshake* while a frame
 ///   waits leaves the seal stale — the phone's decrypt fails and its content is lost.
 ///   Re-sealing at send time is the thorough fix.
+/// * **2026-12-15, third attempt:** the queue used to be a single slot *per send*, so a
+///   broadcast's fan-out loop queued on the first link and was refused on the rest — public
+///   and group posts left on ONE link only, and a peer that existed only behind the other
+///   link (the mesh-only c2) never heard them at all (#81). The frame now carries a pending
+///   per-link bitmask: the fan-out loop widens it, each link loop consumes its own bit, and
+///   a DM is consumed whole by its first delivering send.
 ///
-/// The peer tag a broadcast frame (a public post) carries: no single recipient, so it is taken
-/// on whatever link it was queued for.
+/// The peer tag a broadcast frame (a public post) carries: no single recipient, so it is
+/// delivered on whichever links owe it a send.
 const BROADCAST_PEER: [u8; 8] = [0; 8];
 
 fn take_outbound(link: LinkId) -> Option<alloc::boxed::Box<Outbound>> {
-    let current = SESSION_PEERS.with(|slots| slots[link.index()]);
     let up = stats(|s| s.up(link));
-    OUTBOUND.with(|slot| match slot {
-        // A broadcast leaves on the link it was queued for, whatever that link carries.
-        Some(outbound) if outbound.peer == BROADCAST_PEER && outbound.link == link => slot.take(),
-        // Direct hit: this link's session slot names the frame's peer.
-        Some(outbound) if current == Some(outbound.peer) => slot.take(),
-        // The slot is not authoritative: it holds ONE peer per link, but one link can carry
-        // TWO sessions (a handshake relayed through this peer establishes the remote peer's
-        // session over it, and the slot ends up naming whichever handshake completed last —
-        // measured 2026-12-15 on the relay test, where the e0ab slot was overwritten by ed13
-        // and the frame for e0ab waited forever, jamming the one-frame queue behind it). The
-        // node's own session table is the authority: a frame whose peer has a session leaves
-        // on any up link — if this link is not the peer's own, the receiving peer relays the
-        // frame (directed frames are relayable; that is the mesh working). A frame whose peer
-        // has NO session anywhere can never be opened again — its seal died with the session —
-        // so it is dropped, loudly, to unblock the queue.
-        Some(outbound) if up => {
-            let has_session = node(|n| n.session(&outbound.peer).is_some()).unwrap_or(false);
-            if has_session {
-                slot.take()
-            } else {
-                let dead = slot.take();
-                p5!(
-                    "console: dropped a queued DM for {:02x?} — no session with that peer exists any more, the seal is undecryptable",
-                    dead.as_ref().map(|out| out.peer),
-                );
-                None
-            }
+    OUTBOUND.with(|slot| {
+        let outbound = slot.as_mut()?;
+        if !up {
+            return None;
         }
-        Some(_) => None,
-        None => None,
+        let peer = outbound.peer;
+        // Deliverable on this link: a broadcast still owing this link a send, a direct
+        // hit (this link's session slot names the frame's peer), or — the slot map being
+        // one-peer-per-link and lossy (one link carries TWO sessions once a handshake is
+        // relayed through the peer; the slot names whichever completed last, #81) — the
+        // node's own session table saying the peer's session exists. In that last case
+        // this link may not be the peer's own: the receiving peer relays the frame
+        // (directed frames are relayable — that is the mesh working). A frame whose peer
+        // has NO session anywhere can never be opened — its seal died with the session —
+        // so it is dropped loudly, which also unblocks the queue.
+        let deliverable = peer == BROADCAST_PEER
+            || outbound.pending[link.index()]
+            || node(|n| n.session(&peer).is_some()).unwrap_or(false);
+        if !deliverable {
+            let dead = slot.take();
+            p5!(
+                "console: dropped a queued DM for {:02x?} — no session with that peer exists any more, the seal is undecryptable",
+                dead.as_ref().map(|out| out.peer),
+            );
+            return None;
+        }
+        // Consume this link's bit. A broadcast keeps the other links' bits (each link loop
+        // sends its own copy; the last one empties the entry); a DM is delivered by this
+        // one send, so the whole entry leaves.
+        if peer != BROADCAST_PEER {
+            return slot.take();
+        }
+        let for_me = alloc::boxed::Box::new(Outbound {
+            bytes: outbound.bytes,
+            len: outbound.len,
+            pending: outbound.pending,
+            peer,
+        });
+        outbound.pending[link.index()] = false;
+        if !outbound.pending.iter().any(|p| *p) {
+            slot.take();
+        }
+        Some(for_me)
     })
 }
 
