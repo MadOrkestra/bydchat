@@ -5519,8 +5519,16 @@ fn conversation(layout: &cyd_ui::Layout) -> alloc::vec::Vec<Talk> {
             };
             // Word-wrap: a long message takes several rows inside ONE bubble (#30, #68
             // follow-up). A message with a stamp wraps inside the stamp's narrower budget
-            // on every line, so no bubble can reach across and overlap the stamp.
-            let limit = layout.wrap_limit(!ts.is_empty());
+            // on every line, so no bubble can reach across and overlap the stamp. A
+            // message that carries a receipt mark also reserves the mark's room (gap
+            // included) on every line, so the mark drawn after its last line never
+            // covers the text (#94).
+            let mark_w = if mine && status > 0 {
+                cyd_ui::receipt_mark_width(status) + cyd_ui::RECEIPT_MARK_GAP
+            } else {
+                0
+            };
+            let limit = (layout.wrap_limit(!ts.is_empty()) - mark_w).max(20);
             let lines = cyd_ui::wrap_text(&text, limit)
                 .into_iter()
                 .map(alloc::borrow::ToOwned::to_owned)
