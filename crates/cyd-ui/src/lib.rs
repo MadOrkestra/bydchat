@@ -784,6 +784,19 @@ pub fn draw_probe_text<D: DrawTarget<Color = Rgb565>>(d: &mut D, text: &str) {
     text_at(d, 10, 20, text, FG);
 }
 
+/// The scrolled page badge's numbers (#123) from the window's hidden-above count and the
+/// scroll cap: page 1 is the oldest message at the band's top, page `pages` the live
+/// tail. Both steps saturate and the page clamps to `pages`, so the pair is always a
+/// displayable `1..=pages` — the firmware's first version computed `cap + 1` on a
+/// `usize::MAX` "no cap yet" sentinel, which wrapped to zero pages in release and
+/// silenced the badge from the first drag step on, and had dropped the older
+/// `(above + 1).min(pages)` clamp, which could show `8/7` when the scrolled window fit
+/// fewer messages than the live tail.
+pub fn scroll_pages(above: usize, scroll_cap: usize) -> (usize, usize) {
+    let pages = scroll_cap.saturating_add(1);
+    (above.saturating_add(1).min(pages), pages)
+}
+
 /// The page indicator (#79): the window's page as `x/y`, where page `y` is the live tail
 /// and page 1 the conversation's oldest message at the band's top — a chat that opens on
 /// the live tail shows `y/y` immediately, so scrollability is visible before the first

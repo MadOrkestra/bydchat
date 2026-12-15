@@ -6841,9 +6841,14 @@ async fn ui_loop(
     // the panel read as a whole-screen flash). Reset whenever the frame is redrawn in full.
     let mut shown = (0usize, 0i32);
     // Scrollback (#79): how many messages the window sits above the live tail (0 = live),
-    // and the clamp the drag discovered by hitting the conversation's oldest message.
+    // and the deepest scroll a measurement has seen (0 = not yet measured — the first
+    // full frame's live-tail depth sets it, before any drag can start: the loop handles
+    // `dirty` before it reads the panel). It was usize::MAX once, a "no cap yet" sentinel
+    // that every update only raised — no measurement could ever replace it, and the
+    // badge's `cap + 1` wrapped it to zero pages, so the badge vanished on the first
+    // drag step and never came back (#123).
     let mut scroll = 0usize;
-    let mut scroll_cap = usize::MAX;
+    let mut scroll_cap = 0usize;
     let mut last_selected = SELECTED.with(|s| *s);
     loop {
         // A conversation switch snaps back to the live tail: the scroll belongs to the
@@ -6852,7 +6857,7 @@ async fn ui_loop(
         if selected != last_selected {
             last_selected = selected;
             scroll = 0;
-            scroll_cap = usize::MAX;
+            scroll_cap = 0;
         }
         // Anything the other tasks changed for the screen (a delivered message, an unread mark, a
         // group invite naming a room) bumps [`UI_GEN`]. Without this the chat only repainted on a
@@ -6888,7 +6893,8 @@ async fn ui_loop(
                     scroll = scroll.min(scroll_cap);
                     shown = (0, 0);
                     if !mode.typing {
-                        cyd_ui::draw_scroll_hint(&mut display, &layout, above + 1, scroll_cap + 1);
+                        let (page, pages) = cyd_ui::scroll_pages(above, scroll_cap);
+                        cyd_ui::draw_scroll_hint(&mut display, &layout, page, pages);
                     }
                     p5!("ui: scrolled repaint (new message in the open chat)");
                 } else if let (true, Some(talk)) = (appends, last) {
@@ -7018,7 +7024,15 @@ async fn ui_loop(
                         // The badge lives on the compose strip: repaint the strip (which
                         // erases a stale badge) and draw the current page on top.
                         cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
-                        cyd_ui::draw_scroll_hint(&mut display, &layout, above + 1, scroll_cap + 1);
+                        let (page, pages) = cyd_ui::scroll_pages(above, scroll_cap);
+                        p5!(
+                            "ui: badge page={} pages={} scroll={} cap={}",
+                            page,
+                            pages,
+                            scroll,
+                            scroll_cap
+                        );
+                        cyd_ui::draw_scroll_hint(&mut display, &layout, page, pages);
                     }
                 }
                 if moved {
