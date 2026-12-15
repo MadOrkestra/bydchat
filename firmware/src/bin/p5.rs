@@ -6451,6 +6451,13 @@ enum TapOutcome {
     /// bottom padding, the gap under a short conversation — as stale pixels, and the
     /// full band repaint costs the same as any band paint anyway.
     DropdownClosed,
+    /// A different conversation was selected: repaint the header's INSIDE and the log
+    /// band — nothing else (#121). The full-frame repaint flashed every pixel of the
+    /// panel three to four times in one frame (BG clear, green frame fill, blue inset,
+    /// text); the compose text is one global buffer and identical across conversations,
+    /// and the keyboard never moved. Only the header's inside (name, count, mark), the
+    /// band (which also erases the panel's rows) and the page badge change.
+    Selected,
 }
 
 fn ui_tap(
@@ -6558,11 +6565,17 @@ fn ui_tap(
         }
         let changed = SELECTED.with(|s| *s) != before || *settings;
         if changed {
-            // A different conversation: every band says something new, so repaint the frame.
             *dropdown = false;
             DROPDOWN_OPEN.store(false, Ordering::Relaxed);
             DRAWN_DROPDOWN.with(|d| *d = None);
-            return TapOutcome::Full;
+            if *settings {
+                // A mode change: every band says something new, the settings screen owns
+                // the panel — the full frame is the honest repaint here.
+                return TapOutcome::Full;
+            }
+            // A different conversation: the header's inside and the log band are all
+            // that changed (#121) — the full-frame repaint flashed the whole panel.
+            return TapOutcome::Selected;
         }
         // Same conversation (or no row at all): the panel comes down and the band it
         // covered is repainted in full by the caller (#122) — the per-row repair left
@@ -7016,6 +7029,37 @@ async fn ui_loop(
                         draw_page_badge(&mut display, &layout, scroll, scroll_cap);
                         p5!(
                             "ui: dropdown closed, band repainted in {} ms",
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    TapOutcome::Selected => {
+                        // A different conversation (#121): the header's inside and the log
+                        // band, nothing else — the full frame here was the flash the bench
+                        // complained about. The band repaint also erases the panel's rows
+                        // (the panel spans the log band, #73), and the compose strip goes
+                        // with it because the page badge's numbers belong to the
+                        // conversation just left.
+                        let t = Instant::now();
+                        // The scroll belonged to the conversation that was open — the same
+                        // rule the loop's conversation-switch check applies.
+                        scroll = 0;
+                        last_selected = SELECTED.with(|s| *s);
+                        let selected = last_selected;
+                        let (name, count) = header_parts(selected);
+                        cyd_ui::Screen::draw_header_inner(
+                            &mut display,
+                            &layout,
+                            &name,
+                            count,
+                            unread_any(),
+                        );
+                        HEADER_COUNT.with(|h| *h = count);
+                        shown = ui_draw_log(&mut display, &layout);
+                        scroll_cap = scroll_cap_exact(&layout);
+                        cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
+                        draw_page_badge(&mut display, &layout, scroll, scroll_cap);
+                        p5!(
+                            "ui: conversation selected, header+band in {} ms",
                             t.elapsed().as_millis()
                         );
                     }
