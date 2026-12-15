@@ -5963,6 +5963,77 @@ fn ui_draw_log(
     (talks.len() - start, _extent)
 }
 
+/// How many of this conversation's messages sit above the live tail: the RAM ring's
+/// overflow plus the flash log's older records (deduped by seq — receipt bumps re-append
+/// records, #79's bench round). The page badge's count at `scroll == 0`.
+fn msglog_hist_count() -> usize {
+    let selected = SELECTED.with(|s| *s);
+    let oldest_overall = UI_LOG.with(|log| {
+        log.lines
+            .iter()
+            .flatten()
+            .map(|slot| slot.seq)
+            .min()
+            .unwrap_or(u32::MAX)
+    });
+    let mut seen = [0u32; MSG_INDEX_SLOTS];
+    let mut buffer = [0u8; MSGREC_LEN];
+    MSG_INDEX.with(|ix| {
+        let mut n = 0usize;
+        for loc in ix.0[..ix.1].iter().rev() {
+            if loc.seq >= oldest_overall || seen[..n].contains(&loc.seq) {
+                continue;
+            }
+            let Some(read) = MSG_LOG.with(|slot| {
+                slot.as_mut()
+                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
+            }) else {
+                continue;
+            };
+            let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
+                continue;
+            };
+            if line.target == selected {
+                seen[n] = read.seq;
+                n += 1;
+            }
+        }
+        n
+    })
+}
+
+/// Draw the page badge when the keyboard is down and messages hide above the window —
+/// including on the live tail, so scrollability shows before the first scroll. `visible`
+/// is how many bubbles the last band paint showed (None: unknown, count RAM overflow
+/// conservatively as zero for the live tail... callers that know pass it).
+fn draw_page_badge(
+    display: &mut cyd_board::display::Display<'_>,
+    layout: &cyd_ui::Layout,
+    scroll: usize,
+    visible: Option<usize>,
+) {
+    // While the keyboard is up the strip belongs to typing — no badge on it.
+    if layout.keys.is_some() {
+        return;
+    }
+    let above = if scroll > 0 {
+        scroll
+    } else {
+        let ram_total = UI_LOG.with(|log| {
+            let selected = SELECTED.with(|s| *s);
+            log.lines
+                .iter()
+                .flatten()
+                .filter(|slot| slot.target == selected)
+                .count()
+        });
+        msglog_hist_count() + ram_total.saturating_sub(visible.unwrap_or(0))
+    };
+    if above > 0 {
+        cyd_ui::draw_scroll_hint(display, layout, above);
+    }
+}
+
 /// Repaint the log band showing the window that sits `back` messages above the live tail
 /// (#79). Ranks the conversation newest-first — the RAM ring's matching lines, then the
 /// flash log's older records for this conversation (walked via the RAM index, decoded into
@@ -5975,11 +6046,11 @@ fn ui_draw_log_scrolled(
     display: &mut cyd_board::display::Display<'_>,
     layout: &cyd_ui::Layout,
     back: usize,
-) -> usize {
+) -> (usize, usize) {
     use cyd_ui::Screen;
     if back == 0 {
-        ui_draw_log(display, layout);
-        return 0;
+        let (count, _extent) = ui_draw_log(display, layout);
+        return (0, count);
     }
     Screen::clear_log(display, layout);
     let selected = SELECTED.with(|s| *s);
@@ -6005,6 +6076,7 @@ fn ui_draw_log_scrolled(
     let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
     let band_bottom = layout.log.y + layout.log.h;
     let mut rank = back;
+    let mut visible = 0usize;
     if rank < ram_matching {
         // RAM part: draw the matching lines from rank `back` down to the ring's edge.
         let talks = conversation(layout);
@@ -6020,6 +6092,7 @@ fn ui_draw_log_scrolled(
             Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
             y += talk.h();
             rank += 1;
+            visible += 1;
         }
     }
     // Flash part: rank `r` (>= ram_matching) is the r - ram_matching-th newest record of
@@ -6090,9 +6163,10 @@ fn ui_draw_log_scrolled(
         Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
         y += talk.h();
         rank += 1;
+        visible += 1;
     }
     // `ram_matching + hist_n` messages in total; the deepest scroll still shows one.
-    (ram_matching + hist_n).saturating_sub(1)
+    ((ram_matching + hist_n).saturating_sub(1), visible)
 }
 
 /// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
@@ -6162,10 +6236,11 @@ fn ui_draw(
     let compose = compose_text();
     Screen::draw_compose(display, layout, &compose, true);
     Screen::draw_keyboard(display, layout);
-    // The page badge rides ON the compose strip (owner's move, 2026-12-17), so it goes on
-    // after the strip's own paint — and only while scrolled.
-    if scroll > 0 {
-        cyd_ui::draw_scroll_hint(display, layout, scroll);
+    // The page badge rides ON the compose strip's right side, so it goes on after the
+    // strip's own paint — on the live tail too when history hides above it (#79), never
+    // under the settings screen.
+    if !settings {
+        draw_page_badge(display, layout, scroll, Some(shown.0));
     }
 
     if dropdown {
@@ -6767,7 +6842,7 @@ async fn ui_loop(
                     // Scrolled back: the window is anchored to the tail, so the new message
                     // pushes it — repaint the scrolled window, no append fast path. The
                     // generation bump means one more message exists: the clamp grows.
-                    let max = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                    let (max, _) = ui_draw_log_scrolled(&mut display, &layout, scroll);
                     scroll_cap = scroll_cap.max(max);
                     scroll = scroll.min(max);
                     shown = (0, 0);
@@ -6804,9 +6879,7 @@ async fn ui_loop(
                 }
                 let compose = compose_text();
                 cyd_ui::Screen::draw_compose(&mut display, &layout, &compose, true);
-                if scroll > 0 {
-                    cyd_ui::draw_scroll_hint(&mut display, &layout, scroll);
-                }
+                draw_page_badge(&mut display, &layout, scroll, Some(shown.0));
             } else {
                 // Only the count and the mark moved (a status tick, a message in another
                 // conversation, a new group): refresh those two in place — wiping and
@@ -6884,14 +6957,14 @@ async fn ui_loop(
                     }
                     if changed {
                         moved = true;
-                        let max = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                        let (max, vis) = ui_draw_log_scrolled(&mut display, &layout, scroll);
                         scroll_cap = scroll_cap.max(max);
                         scroll = scroll.min(max);
                         shown = (0, 0);
                         // The badge lives on the compose strip: repaint the strip (which
                         // erases a stale badge) and draw the current one on top.
                         cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
-                        cyd_ui::draw_scroll_hint(&mut display, &layout, scroll);
+                        draw_page_badge(&mut display, &layout, scroll, Some(vis));
                     }
                 }
                 if moved {
@@ -6914,16 +6987,14 @@ async fn ui_loop(
                         if scroll > 0 {
                             // The send landed while scrolled: repaint the scrolled window,
                             // not the live tail — the echo sorts below the window (#79).
-                            let max = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                            let (max, _) = ui_draw_log_scrolled(&mut display, &layout, scroll);
                             scroll_cap = scroll_cap.max(max);
                             scroll = scroll.min(max);
                         } else {
                             shown = ui_draw_log(&mut display, &layout);
                         }
                         cyd_ui::Screen::draw_compose(&mut display, &layout, &compose_text(), true);
-                        if scroll > 0 {
-                            cyd_ui::draw_scroll_hint(&mut display, &layout, scroll);
-                        }
+                        draw_page_badge(&mut display, &layout, scroll, Some(shown.0));
                         UI_FULL.store(false, Ordering::SeqCst);
                         p5!(
                             "ui: send closed the keyboard in {} ms",
