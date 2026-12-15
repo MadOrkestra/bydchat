@@ -6150,11 +6150,21 @@ async fn peripheral_role(stack: &BtStack<'_>) {
     // two futures that this one `join` drives.
     //
     // Slot 0 is the peer the advertiser accepts first. Slot 1 is the peer accepted *while* slot 0 is
-    // being served. Slot 1's accept loop ends as soon as slot 0's link is gone, which hands control
-    // back to the outer loop so the next connection becomes slot 0 again — that keeps the slot
-    // numbers meaningful across reconnects instead of letting them mean "whoever was here first".
-    // The cost of that choice: a connection arriving in the instant between slot 0 dropping and the
-    // inner loop noticing is not accepted, and the peer retries a second later.
+    // being served. Slot numbers stay meaningful across reconnects: the supervisor hands control
+    // back to the outer loop only once both peripheral links are down, so the next connection
+    // becomes slot 0 again instead of meaning "whoever was here first". The cost of that choice: a
+    // connection arriving in the instant between a slot freeing and the loops noticing is not
+    // accepted, and the peer retries a second later.
+    //
+    // The #109 rule the nesting has to keep: **losing one slot's peer must never stop
+    // advertising while the other slot is occupied.** The old version served slot 1 inside the
+    // task that was supposed to notice slot 0 dying, so once both slots were up, the advertiser
+    // stayed buried under slot 1's serve: a free peripheral slot, an idle radio, and no `adv:`
+    // line until the *other* link died too — effectively never on the mesh-only build, whose
+    // link is long-lived (bench 2026-12-16: the phone's BT toggled off and back on, c1 never
+    // advertised again, and the phone saw a board that no longer existed). The supervisor and
+    // its `readvertise_slot0` (below) keep both truths: a serve is never dropped mid-link, and
+    // a free slot always has an advertiser.
     //
     // This build does NOT de-duplicate board-to-board links. Two boards dialling each other
     // (`central→` in both directions) is expected — BLE dialling is "first matching advertiser not
@@ -6169,22 +6179,7 @@ async fn peripheral_role(stack: &BtStack<'_>) {
         };
         join(
             serve_peripheral_link(stack, &server, LinkId::peripheral(0), first),
-            async {
-                loop {
-                    if !stats(|s| s.up(LinkId::peripheral(0))) {
-                        p5!(
-                            "periph: slot 0 is gone — slot 1 stops advertising so the next connection is accepted as slot 0 again"
-                        );
-                        break;
-                    }
-                    let Some(second) =
-                        accept_peripheral(&mut peripheral, &adv_data[..adv_len], 1).await
-                    else {
-                        continue;
-                    };
-                    serve_peripheral_link(stack, &server, LinkId::peripheral(1), second).await;
-                }
-            },
+            supervise_slot1(stack, &server, &mut peripheral, &adv_data[..adv_len]),
         )
         .await;
         p5!("periph: both peripheral links are down — advertising for a first peer again");
@@ -6319,6 +6314,63 @@ async fn accept_peripheral<'d>(
     Some(connection)
 }
 
+/// Own slot 1 for as long as slot 0's link is up: accept a peer into slot 1, serve it, repeat.
+///
+/// Runs beside slot 0's serve under the role task's `join`. The loop top is the only place a
+/// slot-0 death is noticed — and the only place this future can end — which is why the serve
+/// below runs beside [`readvertise_slot0`]: without it, this future would sit inside slot 1's
+/// serve while slot 0 lay free and unadvertised, and a reconnecting peer would find silence
+/// (#109) until slot 1's link ended too.
+async fn supervise_slot1<'d>(
+    stack: &'d BtStack<'_>,
+    server: &Server<'_>,
+    peripheral: &mut Peripheral<'d, Hci, DefaultPacketPool>,
+    adv_data: &[u8],
+) {
+    loop {
+        if !stats(|s| s.up(LinkId::peripheral(0))) {
+            p5!(
+                "periph: slot 0 is gone — the supervisor ends so the next connection is accepted as slot 0 again"
+            );
+            return;
+        }
+        let Some(second) = accept_peripheral(&mut *peripheral, adv_data, 1).await else {
+            continue;
+        };
+        join(
+            serve_peripheral_link(stack, server, LinkId::peripheral(1), second),
+            readvertise_slot0(stack, server, &mut *peripheral, adv_data),
+        )
+        .await;
+    }
+}
+
+/// #109: keep slot 0 offered while slot 1's serve holds the other future of the supervisor's
+/// `join`.
+///
+/// Slot 0's own serve has ended by the time this runs (that is the only way the supervisor
+/// reached its `join` with slot 1 occupied), so slot 0 is free and — if its peer wants back —
+/// somebody must advertise into it. This loop accepts into slot 0 and serves each connection to
+/// its end, repeating while slot 1 is still up. It returns only when slot 1 is down, which is
+/// the supervisor's signal that the role's outer loop (and its "slot 0 again" convention) can
+/// take over.
+async fn readvertise_slot0<'d>(
+    stack: &'d BtStack<'_>,
+    server: &Server<'_>,
+    peripheral: &mut Peripheral<'d, Hci, DefaultPacketPool>,
+    adv_data: &[u8],
+) {
+    loop {
+        if !stats(|s| s.up(LinkId::peripheral(1))) {
+            return;
+        }
+        let Some(connection) = accept_peripheral(&mut *peripheral, adv_data, 0).await else {
+            continue;
+        };
+        serve_peripheral_link(stack, server, LinkId::peripheral(0), connection).await;
+    }
+}
+
 /// Serve one accepted peripheral connection until it ends.
 ///
 /// This is the old inline body of `peripheral_role`, moved out so two of them can run at once.
@@ -6380,8 +6432,15 @@ async fn serve_peripheral_link(
     // "one frame per write" possible without a queue: the notify that answers a write is sent
     // from this task before the next write is looked at. Two links = two sets, which is the
     // stack cost documented on the function.
-    let mut frame = [0u8; FRAME_BUF];
-    let mut out = [0u8; OUT_BUF];
+    //
+    // #109: they are heap boxes, not stack arrays. The restructured role future holds up to
+    // three serve states (slot 0's, slot 1's, and `readvertise_slot0`'s slot 0), and three
+    // inline 1,360-byte buffer pairs blew the ~2 KiB the executor stack had left — first boot
+    // after the restructure panicked with "write to the stack guard value on ProCpu". Boxing
+    // moves ~3.4 KB to the heap (runtime use was ~15–19 KiB of 28 KiB), the lever the stack
+    // note on this function already named.
+    let mut frame = alloc::boxed::Box::new([0u8; FRAME_BUF]);
+    let mut out = alloc::boxed::Box::new([0u8; OUT_BUF]);
 
     // Our announce, built once per link (it carries a timestamp).
     let mut announce = [0u8; ANNOUNCE_BUF];
@@ -6455,7 +6514,7 @@ async fn serve_peripheral_link(
         // other *role*. It is taken into `frame` because the previous frame has already been fully
         // handled (this runs before the next `conn.next()`), which saves a second 528-byte buffer
         // in a future that is storage, not stack.
-        if let Some(len) = relay_take(link, &mut frame) {
+        if let Some(len) = relay_take(link, &mut frame[..]) {
             p5!(
                 "relay: sending {} bytes parked by the central link as a notification on {}",
                 len,
@@ -6581,7 +6640,7 @@ async fn serve_peripheral_link(
                     } else {
                         p5!("rx: {} bytes from {:?} ({})", len, peer, link.label());
                         stats(|s| s.frames_in += 1);
-                        match node_on_frame(&mut frame, len, &mut out, link) {
+                        match node_on_frame(&mut frame[..], len, &mut out[..], link) {
                             Action::Reply(n) => {
                                 send_peripheral(&conn, server, mtu, &out[..n]).await;
                             }
