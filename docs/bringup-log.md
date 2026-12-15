@@ -1897,6 +1897,53 @@ Region decision recorded in `05` §2.1 with the owner's step-2 budget (2026-12-1
 flash, ~100+ messages, coalesced through the ring — no per-message erase, the wrap erases
 the oldest sector only.
 
+## 6zw. The scrollback hardening arc: OOM, underflow, anchoring, and a page badge that tells the truth (2026-12-17, #117/#119/#123)
+
+Five bench rounds on c1, each fixed on `fix/117-drag-oom` (PR #118) and re-flashed before
+the next (`BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1`, espflash 4.7.0, both CYD2USB boards on the
+final build `51b3947`):
+
+- **#117 (drag OOM):** the scrolled repaint collected `back + 24` heap `Talk`s per drag
+  step → heap OOM → reboot at depth four. Fixed: window-only drawing, per-step heap is
+  the RAM vec plus one `Talk` at a time; the flash history cache went stack-transient and
+  the index shrank 96 → 64 slots.
+- **#119 (index underflow):** `entries[rank - ram_matching]` underflowed `usize` when the
+  band filled inside the RAM ring → index panic → reboot. Fixed with a `rank >=
+  ram_matching` guard.
+- **Over-scroll:** the window was anchored at its TOP, letting `back` run past the oldest
+  message ("10 where 4 would be enough"). Fixed: bottom-anchored — the newest visible
+  message sits `back` above the conversation's newest.
+- **Scroll-chasing:** the cap was recomputed from the shrinking partial window ("after
+  3/4 it goes to 1/3 then 1/4 then 1/5 and then up forever"). Fixed: the cap stopped
+  being grown from partial windows.
+- **#123 round 1 (badge vanishes):** after the first drag step the page badge disappeared
+  completely. Root cause found in the log, not on the bench: the scroll cap's "no cap
+  yet" state was a `usize::MAX` sentinel that every update only `max()`ed — no
+  measurement could ever replace it — and the scrolled badge's `pages = cap + 1` wrapped
+  to zero pages in release (no `overflow-checks`), which `draw_scroll_hint`'s
+  `pages <= 1` guard silently swallowed. The badge at rest kept working because
+  `draw_page_badge` computed its pages independently — hence "visible at rest, gone on
+  the first drag". Fixed: the cap starts at 0 and is re-measured per paint.
+- **#123 round 2 (page math):** the badge then skipped numbers — the bench saw 3/4 then
+  1/4 with no 2/4, and one scroll step past the oldest message. The page was derived
+  from the scrolled window's hidden-above count, which moves with the window's CONTENT
+  (a shorter old message let one step absorb two), and the cap came from the tail-fit
+  count, which underestimates the depth when the oldest messages are shorter than the
+  newest. Fixed: the page geometry is measured from the FIRST page (the oldest messages
+  that fill one band — same pixel budget, same whole-message rules as the scroll
+  window, one shared `rank_talk` fetch), the deepest scroll is `total - first_page`
+  computed fresh per paint, and the page counts POSITIONS (`pages - scroll`): the live
+  tail is `pages/pages`, the oldest message `1/pages`, every step in between shows the
+  next number.
+
+Verified on c1 with the flash log's restored history: the badge walks every page, no
+skips, and the drag clamps exactly at the oldest-message-at-top view. The page math is
+host-tested (`crates/cyd-ui/tests/scroll_pages.rs`: every page visited, no skip, wrapped
+inputs stay displayable). Operational notes from the session: two stale serial readers
+(`cat /dev/ttyUSB*` from an earlier session) held both ports and blocked flashing —
+`fuser /dev/ttyUSB*` before `espflash`; and a flash without `BITCHAT_UI=1` boots healthy
+with a dark glass, which reads as "the flash failed" from the bench.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
