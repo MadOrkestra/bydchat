@@ -124,6 +124,50 @@ impl core::fmt::Debug for Identity {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dev-seed identities (#23)
+// ---------------------------------------------------------------------------
+
+/// The domain string the firmware folds a generation into for the Noise static dev seed.
+/// Public by design: the point is that anyone holding this repo can derive the keys.
+pub const DEV_SEED_DOMAIN_NOISE: &[u8; 32] = b"p5/cyd-noise-static-dev-seed-32b";
+/// The domain string for the dev-seed Ed25519 signing seed. Public by design, as above.
+pub const DEV_SEED_DOMAIN_SIGNING: &[u8; 32] = b"p5/cyd-ed25519-signing-seed-32b!";
+
+/// The seed for one generation: the domain constant with the generation folded into its last
+/// byte.
+///
+/// **Keep the generation under 30.** The increment lands in the seed's last byte, and X25519
+/// clamping clears exactly that byte's top bit (`k[31] &= 127; k[31] |= 64`), so generations
+/// 0…29 (last byte `0x62`…`0x7F`) are distinct while generation 30 (`0x80`) clamps to a scalar
+/// another generation already uses — a silent key collision, verified by an independent
+/// computation of the peer IDs (2026-12-13).
+pub fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
+    let mut seed = seed;
+    seed[31] = seed[31].wrapping_add(generation);
+    seed
+}
+
+/// True when `(noise_static, signing_seed)` *are* the publicly derivable dev seeds for
+/// `generation`.
+///
+/// This — not a build flag — is what a session gate must test (#66): a dev seed is minted only
+/// under `ALLOW_DEV_IDENTITY=1`, but it is then persisted to NVS and survives a reflash, so a
+/// later build without the flag can still be running one. Detection by recomputing the seed
+/// and comparing also catches a restored backup, and needs no new NVS record. A plain
+/// equality compare is fine: the values compared against are public, so nothing about the
+/// secret leaks through the branch.
+pub fn is_dev_seed(noise_static: &[u8; 32], signing_seed: &[u8; 32], generation: u8) -> bool {
+    noise_static == &generation_seed(*DEV_SEED_DOMAIN_NOISE, generation)
+        && signing_seed == &generation_seed(*DEV_SEED_DOMAIN_SIGNING, generation)
+}
+
+/// The #23 session/DM gate: refuse when the running identity is a dev seed and the build did
+/// not opt in (`ALLOW_DEV_IDENTITY`).
+pub fn refuse_dev_seed_sessions(dev_seed_in_use: bool, allow: bool) -> bool {
+    dev_seed_in_use && !allow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +214,61 @@ mod tests {
         let nickname = Nickname::new("");
         assert!(nickname.is_empty());
         assert_eq!(nickname.as_bytes(), b"");
+    }
+
+    // --- dev-seed detection (#23, #66) ---
+
+    /// The two bench boards' generations (#6za in the bring-up log).
+    #[test]
+    fn a_minted_dev_seed_identity_is_detected_for_the_bench_generations() {
+        for generation in [3u8, 4u8] {
+            let noise = generation_seed(*DEV_SEED_DOMAIN_NOISE, generation);
+            let signing = generation_seed(*DEV_SEED_DOMAIN_SIGNING, generation);
+            assert!(is_dev_seed(&noise, &signing, generation));
+        }
+    }
+
+    #[test]
+    fn generations_give_distinct_seeds() {
+        let a = generation_seed(*DEV_SEED_DOMAIN_NOISE, 3);
+        let b = generation_seed(*DEV_SEED_DOMAIN_NOISE, 4);
+        assert_ne!(a, b);
+        // Generation 29 is the last safe one; 30 would clamp onto another scalar (see the
+        // doc comment on `generation_seed`), so it is merely documented here, not used.
+        assert_ne!(
+            generation_seed(*DEV_SEED_DOMAIN_NOISE, 28),
+            generation_seed(*DEV_SEED_DOMAIN_NOISE, 29)
+        );
+    }
+
+    #[test]
+    fn trng_or_other_keys_are_not_detected_as_dev_seeds() {
+        // Fresh random keys (what identity_init stores without the opt-in) must never trip
+        // the gate — and neither must one half of the pair being dev-seed and the other not.
+        assert!(!is_dev_seed(&[0x11; 32], &[0x22; 32], 3));
+        assert!(!is_dev_seed(
+            &generation_seed(*DEV_SEED_DOMAIN_NOISE, 3),
+            &[0x22; 32],
+            3
+        ));
+        assert!(!is_dev_seed(
+            &[0x11; 32],
+            &generation_seed(*DEV_SEED_DOMAIN_SIGNING, 3),
+            3
+        ));
+        // A dev seed for one generation is not one for another.
+        let noise = generation_seed(*DEV_SEED_DOMAIN_NOISE, 3);
+        let signing = generation_seed(*DEV_SEED_DOMAIN_SIGNING, 3);
+        assert!(!is_dev_seed(&noise, &signing, 4));
+    }
+
+    #[test]
+    fn the_gate_refuses_only_a_dev_seed_in_a_build_that_did_not_opt_in() {
+        // The #66 bug in one line: the refusal must key off the detected key material, not
+        // off the build flag, or it can never fire.
+        assert!(refuse_dev_seed_sessions(true, false));
+        assert!(!refuse_dev_seed_sessions(true, true));
+        assert!(!refuse_dev_seed_sessions(false, false));
+        assert!(!refuse_dev_seed_sessions(false, true));
     }
 }

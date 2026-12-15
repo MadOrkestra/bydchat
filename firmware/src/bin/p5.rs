@@ -101,7 +101,7 @@
 
 extern crate alloc;
 
-use bitchat_node::{Clock, Event, Identity, Node};
+use bitchat_node::{Clock, Event, Identity, Node, identity};
 use bitchat_proto::{fragment, frame, inner, private_message, signing};
 use bt_hci::param::FilterDuplicates;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -292,7 +292,9 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 /// X25519 static secret (Noise `s`) — **dev-seed material only**. Since #22 the real identity
 /// is loaded from NVS (`identity_init`); these constants are used only when the store is empty
 /// AND the build sets `ALLOW_DEV_IDENTITY=1`, and anyone holding the repo can derive them —
-/// such a binary refuses sessions/DMs (see [`dev_seed_identity`], #23). The historical reason
+/// such a binary refuses sessions/DMs (see [`dev_seed_identity`], #23) — and so does a build
+/// that merely *loads* one from NVS, because detection runs on the loaded keys (#66). The
+/// historical reason
 /// for a fixed seed was repeatable runs; a persisted identity now provides that, because NVS
 /// survives a reflash.
 /// Identity generation: bump this to present a **different peer**.
@@ -436,7 +438,7 @@ fn identity_generation() -> u8 {
     match board_entry() {
         Some(board) => board.generation,
         // Not in the table: spread the MAC over the usable range (0…29 — see the clamping note
-        // on [`generation_seed`]).
+        // on [`identity::generation_seed`]).
         None => mac()[5] % 29,
     }
 }
@@ -452,14 +454,11 @@ fn identity_generation() -> u8 {
 /// can compute both bench boards' Noise static keys and Ed25519 seeds, complete XX *as*
 /// the board and sign anything the board would sign (issue #23). Sessions are therefore
 /// refused at runtime unless the binary was built with `ALLOW_DEV_IDENTITY=1` (the bench
-/// flow sets it in `dev.sh`; CI and release builds do not).
+/// flow sets it in `dev.sh`; CI and release builds do not). The gate itself
+/// ([`dev_seed_identity`]) keys off the detected key material
+/// ([`identity::is_dev_seed`]), not this flag — a dev seed survives a reflash in NVS, so
+/// a build without the flag can still be running one (#66).
 const ALLOW_DEV_IDENTITY: bool = option_env!("ALLOW_DEV_IDENTITY").is_some();
-
-fn generation_seed(seed: [u8; 32], generation: u8) -> [u8; 32] {
-    let mut seed = seed;
-    seed[31] = seed[31].wrapping_add(generation);
-    seed
-}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1398,16 +1397,20 @@ static IDENTITY_SECRETS: NonReentrantMutex<([u8; 32], [u8; 32])> =
 /// A nickname read from NVS, applied to the node right after [`node_init`].
 static STORED_NICKNAME: NonReentrantMutex<([u8; cyd_board::store::MAX_NICKNAME], usize)> =
     NonReentrantMutex::new(([0u8; cyd_board::store::MAX_NICKNAME], 0));
-/// True when this boot's identity is the public dev seed — only possible with
-/// `ALLOW_DEV_IDENTITY=1` and an empty store. The #23 session gate keys off this, not off
-/// the build flag alone, so a persisted or TRNG identity is never refused.
+/// True when this boot's identity is the public dev seed — detected from the running key
+/// material ([`identity::is_dev_seed`]), not from a build flag: a dev seed is minted under
+/// `ALLOW_DEV_IDENTITY=1` but persists in NVS, so a later build without the flag can still
+/// be running one (#66). The #23 session gate keys off this, so a persisted or TRNG
+/// identity is never refused.
 static DEV_SEED_IN_USE: AtomicBool = AtomicBool::new(false);
 /// Set when the nickname changed since the last flash write; flushed on the status tick.
 static NICKNAME_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// The #23 gate: refuse sessions/DMs on a dev-seed identity in a build that did not opt in.
+/// The detection ([`DEV_SEED_IN_USE`]) is set by [`identity_init`] from the running keys,
+/// which is what makes the second conjunct reachable (#66).
 fn dev_seed_identity() -> bool {
-    DEV_SEED_IN_USE.load(Ordering::SeqCst) && !ALLOW_DEV_IDENTITY
+    identity::refuse_dev_seed_sessions(DEV_SEED_IN_USE.load(Ordering::SeqCst), ALLOW_DEV_IDENTITY)
 }
 
 /// Load the identity from NVS, or create and persist one on first boot (#22).
@@ -1459,9 +1462,8 @@ fn identity_init() {
         // a TRNG identity, which is the permanent fix for #23.
         if ALLOW_DEV_IDENTITY {
             let generation = identity_generation();
-            noise = generation_seed(*b"p5/cyd-noise-static-dev-seed-32b", generation);
-            signing = generation_seed(*b"p5/cyd-ed25519-signing-seed-32b!", generation);
-            DEV_SEED_IN_USE.store(true, Ordering::SeqCst);
+            noise = identity::generation_seed(*identity::DEV_SEED_DOMAIN_NOISE, generation);
+            signing = identity::generation_seed(*identity::DEV_SEED_DOMAIN_SIGNING, generation);
             p5!(
                 "nvs: empty store — dev-seed identity in use (ALLOW_DEV_IDENTITY=1), persisted (#23); \
                  the keys are derivable from this public repo"
@@ -1478,6 +1480,16 @@ fn identity_init() {
         if store.write(Key::SigningSeed, &signing).is_err() {
             p5!("nvs: could not persist the signing seed — the identity resets on reboot");
         }
+    }
+    // Detect a dev seed from the keys this boot will actually run, whatever path produced
+    // them — loaded from NVS (a dev seed persists across reflashes, so a build without
+    // ALLOW_DEV_IDENTITY can load one) or freshly minted (#66).
+    let dev_seed = identity::is_dev_seed(&noise, &signing, identity_generation());
+    DEV_SEED_IN_USE.store(dev_seed, Ordering::SeqCst);
+    if dev_seed && !ALLOW_DEV_IDENTITY {
+        p5!(
+            "nvs: WARNING — the loaded identity is a public dev seed but this build did not opt in; sessions/DMs will be refused (#23, #66)"
+        );
     }
     IDENTITY_SECRETS.with(|s| *s = (noise, signing));
     // Nickname: the stored value wins over the table/build default; persist the default if
