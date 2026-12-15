@@ -1,5 +1,14 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-16 (receipt arc done end to end on hardware; PRs #90–#104 merged into
+`main`, boards flashed with it). The checkmark system is final: ONE checkmark beside the HH:MM
+stamp, colour = state — dark grey sent, white delivered, green read; `screen_viewing()` decides
+receipts/arrival per #88's owner rule. **The phone → board read receipt works** once the phone's
+Settings → "Send Read Receipts" is on in Everyday Mode (Stealth Mode silently forces it off; the
+delivered ACK is not gated — see `docs/bringup-log.md` §6zt and issue #106, closed as
+phone-settings, and `docs/research/03` §8). #98 (failed send wipes compose) is the oldest open UI
+bug; #74 (USERS row) is next after it.
+
 # STATUS — read this first
 
 **Last updated:** 2026-12-15 (host session: three UI fixes PR'd, boards flashed UI-off for

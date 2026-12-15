@@ -1806,6 +1806,32 @@ With the fixes flashed (c1 normal build, c2 mesh-only build):
 
 Still unverified: three-hop relay (two relays) — no third board exists on the bench.
 
+## 6zt. The phone's read receipts are a privacy setting, not a given (2026-12-16, #106)
+
+**Symptom.** After the checkmark arc (§6zp, PRs #90–#104) a board's outgoing DM mark went
+dark grey (sent) → white (delivered ACK) on the phone but **never green (read)**, even though the
+chat was opened on the phone and the blue circled checkmarks in the other direction (board sends
+inner `0x02` READ when the message is viewed on the board) worked fine.
+
+**Wire evidence.** A continuous `cat /dev/ttyUSB0` capture across a `YO3` send-and-open shows the
+phone answering with exactly one receipt — the delivered ACK — and then only announces and `0x21`
+sync requests. Across the whole day no `0x02` frame from the phone appears on either board: not
+dropped, not decrypt-failed, never transmitted.
+
+**Upstream reading** (pinned `669d5ea`, 2026-12-11; `docs/research/03` §8 last bullet, S49/S50/S74/S75):
+the app *does* implement READ over BLE mesh for non-favourite peers — but only when the app is in
+the foreground, the conversation is selected, a Noise session can carry it, **and** the phone's
+Settings → **"Send Read Receipts"** toggle is on. That toggle defaults to on in **Everyday Mode**
+and is **silently always off in Stealth Mode** (reads are recorded as withheld so they are not sent
+retroactively either). The delivered ACK is not gated by the toggle — which is exactly the observed
+asymmetry: `0x11`/`0x03` flows, `0x02` never does.
+
+**Resolution.** The toggle was the cause: with "Send Read Receipts" on (Everyday Mode) on the phone,
+the owner's retest went white → green on the board. No firmware change; `note_receipt`'s repaint
+path (`ui_wake_full`, PR #103) was already correct. Recorded so nobody re-investigates this from
+the board side: **a board mark that never turns green against a phone is a phone Settings question
+first, a firmware question second.**
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
