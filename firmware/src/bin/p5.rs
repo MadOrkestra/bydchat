@@ -6440,6 +6440,7 @@ async fn central_role(stack: &BtStack<'_>) {
 
     // Continuous scan while advertising: the two together were `p3`'s question, and the answer
     // on this board was yes.
+    const SCAN_START_TIMEOUT_SECS: u64 = 30;
     let scan_config = ScanConfig {
         active: false,
         phys: PhySet::M1,
@@ -6452,11 +6453,28 @@ async fn central_role(stack: &BtStack<'_>) {
 
     loop {
         let mut scanner = Scanner::new(&mut central);
-        let session = match scanner.scan(&scan_config).await {
-            Ok(session) => session,
-            Err(e) => {
+        // The scan start is raced with a timer: after a *remote* disconnect the second
+        // `scan()` was measured to never return (2026-12-15, c2: the phone terminated the
+        // dialed link ~30 s in, the rescan parked forever, `adv_seen` froze and the board
+        // never saw the phone again — #16's "board goes mute until reboot"). The dropped
+        // future releases the scanner borrow; the next iteration builds a fresh one.
+        let scan_start = select(
+            scanner.scan(&scan_config),
+            Timer::after(Duration::from_secs(SCAN_START_TIMEOUT_SECS)),
+        )
+        .await;
+        let session = match scan_start {
+            Either::First(Ok(session)) => session,
+            Either::First(Err(e)) => {
                 p5!("scan: start failed: {:?}; retrying in 1s", e);
                 Timer::after(Duration::from_secs(1)).await;
+                continue;
+            }
+            Either::Second(()) => {
+                p5!(
+                    "scan: no scan session after {}s — the scanner wedged after the last disconnect; restarting it (#16)",
+                    SCAN_START_TIMEOUT_SECS
+                );
                 continue;
             }
         };
