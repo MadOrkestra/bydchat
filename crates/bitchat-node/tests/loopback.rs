@@ -2409,7 +2409,7 @@ fn a_sync_request_is_a_known_event_whose_payload_travels_in_out() {
     use bitchat_proto::frame::{self, Frame};
     use bitchat_proto::request_sync;
 
-    let mut alice = node(0x41, "alice");
+    let alice = node(0x41, "alice");
     let mut bob = node(0x42, "bob");
 
     let mut frame = [0u8; 128];
