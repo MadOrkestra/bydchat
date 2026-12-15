@@ -5969,93 +5969,153 @@ fn ui_draw_log(
 /// `read_at` per message — cheap next to the 10 MHz panel repaint). Returns the shown
 /// (count, extent) and whether the window hit the conversation's oldest message — the
 /// caller clamps its scroll bound there.
-fn ui_draw_log_at(
+/// The drag's history cache: the selected conversation's records older than the RAM ring,
+/// newest first, `(seq, flash offset)` pairs — 8 bytes each, stack-cheap to rebuild.
+///
+/// Built by walking the flash index and decoding each record's target (no heap: the decode
+/// lands in a caller buffer); rebuilt only when the UI generation moved (a message landed,
+/// a receipt bumped) or the conversation changed. The first drag OOM'd the heap (#117) by
+/// collecting `back + 24` heap `Talk`s per step — the cache plus window-only drawing (see
+/// [`ui_draw_log_scrolled`]) caps the per-step heap at one `Talk`.
+struct Hist {
+    generation: u32,
+    /// `None` = not built yet for any conversation.
+    selected: Option<Target>,
+    entries: [(u32, u32); MSG_INDEX_SLOTS],
+    n: usize,
+}
+
+static HIST: NonReentrantMutex<Hist> = NonReentrantMutex::new(Hist {
+    generation: 0,
+    selected: None,
+    entries: [(0, 0); MSG_INDEX_SLOTS],
+    n: 0,
+});
+
+/// Repaint the log band showing the window that sits `back` messages above the live tail
+/// (#79). Ranks the conversation newest-first — RAM matching lines first, then the flash
+/// history cache — and draws ONLY the visible window, decoding flash records straight from
+/// the stack one bubble at a time. Heap per step: `conversation()`'s RAM vec when the
+/// window reaches into the RAM ring, plus one `Talk` at a time for flash bubbles; nothing
+/// grows with the drag depth. Returns the deepest scroll that still shows one message —
+/// the caller clamps its scroll bound there.
+fn ui_draw_log_scrolled(
     display: &mut cyd_board::display::Display<'_>,
     layout: &cyd_ui::Layout,
     back: usize,
-) -> (usize, i32, bool) {
+) -> usize {
     use cyd_ui::Screen;
     if back == 0 {
-        let (count, extent) = ui_draw_log(display, layout);
-        return (count, extent, true);
+        ui_draw_log(display, layout);
+        return 0;
     }
     Screen::clear_log(display, layout);
-    let mut talks = conversation(layout);
+    let selected = SELECTED.with(|s| *s);
+    let generation = ui_generation();
     // A flash record can duplicate a RAM line only if both show it: the RAM ring holds the
     // newest twelve records overall, so anything with a smaller seq is RAM-only history.
-    let oldest_overall = UI_LOG.with(|log| {
-        log.lines
+    let (ram_matching, oldest_overall) = UI_LOG.with(|log| {
+        let m = log
+            .lines
+            .iter()
+            .flatten()
+            .filter(|slot| slot.target == selected)
+            .count();
+        let oldest = log
+            .lines
             .iter()
             .flatten()
             .map(|slot| slot.seq)
             .min()
-            .unwrap_or(u32::MAX)
+            .unwrap_or(u32::MAX);
+        (m, oldest)
     });
-    // Walk the index newest-first, fetch the selected conversation's older messages until
-    // the window (`back` + a screenful) is covered or the log's oldest record is reached.
-    let need = back + 24;
-    let selected = SELECTED.with(|s| *s);
     let ours = OUR_PEER.with(|p| *p);
-    let mut buffer = [0u8; cyd_board::msglog::MSG_PAYLOAD_MAX];
-    let mut fetched: alloc::vec::Vec<Talk> = alloc::vec::Vec::new();
-    let exhausted = MSG_INDEX.with(|ix| {
-        let mut remaining = need;
-        for loc in ix.0[..ix.1].iter().rev() {
-            if loc.seq >= oldest_overall {
-                continue;
+    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
+    let band_bottom = layout.log.y + layout.log.h;
+    let mut rank = back;
+    if rank < ram_matching {
+        // RAM part: draw the matching lines from rank `back` down to the ring's edge.
+        let talks = conversation(layout);
+        for talk in &talks[rank..] {
+            if y + talk.h() > band_bottom {
+                break;
             }
-            if remaining == 0 {
-                return false;
-            }
+            let lines: alloc::vec::Vec<&str> = talk
+                .lines
+                .iter()
+                .map(alloc::string::String::as_str)
+                .collect();
+            Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+            y += talk.h();
+            rank += 1;
+        }
+    }
+    // Flash part: rank `r` (>= ram_matching) is `HIST.entries[r - ram_matching]`, newest
+    // first. Decode into a stack buffer, build one Talk, draw it, drop it.
+    let mut buffer = [0u8; MSGREC_LEN];
+    HIST.with(|hist| -> usize {
+        if hist.generation != generation || hist.selected != Some(selected) {
+            hist.generation = generation;
+            hist.selected = Some(selected);
+            hist.n = MSG_INDEX.with(|ix| {
+                let mut n = 0usize;
+                for loc in ix.0[..ix.1].iter().rev() {
+                    if loc.seq >= oldest_overall {
+                        continue;
+                    }
+                    if n >= hist.entries.len() {
+                        break;
+                    }
+                    let Some(read) = MSG_LOG.with(|slot| {
+                        slot.as_mut()
+                            .and_then(|log| log.read_at(loc.at, &mut buffer[..]).ok())
+                    }) else {
+                        continue;
+                    };
+                    let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
+                        continue;
+                    };
+                    if line.target == selected {
+                        hist.entries[n] = (read.seq, read.at);
+                        n += 1;
+                    }
+                }
+                n
+            });
+        }
+        while rank < ram_matching + hist.n && y < band_bottom {
+            let (_seq, at) = hist.entries[rank - ram_matching];
             let Some(read) = MSG_LOG.with(|slot| {
                 slot.as_mut()
-                    .and_then(|log| log.read_at(loc.at, &mut buffer).ok())
+                    .and_then(|log| log.read_at(at, &mut buffer[..]).ok())
             }) else {
+                // Erased or torn since the cache was built: skip the rank.
+                rank += 1;
                 continue;
             };
             let Some((line, _, _)) = msgrec_decode(&buffer[..read.len as usize]) else {
+                rank += 1;
                 continue;
             };
-            if line.target != selected {
-                continue;
+            let talk = line_to_talk(&line, layout, selected, ours);
+            if y + talk.h() > band_bottom {
+                break;
             }
-            fetched.push(line_to_talk(&line, layout, selected, ours));
-            remaining -= 1;
+            let lines: alloc::vec::Vec<&str> = talk
+                .lines
+                .iter()
+                .map(alloc::string::String::as_str)
+                .collect();
+            Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+            y += talk.h();
+            rank += 1;
         }
-        true
-    });
-    for talk in fetched.into_iter().rev() {
-        talks.insert(0, talk);
-    }
-    // Window: skip `back` from the end, then take the newest whole messages that fit —
-    // the same whole-bubble rule `visible_tail` applies to the live tail.
-    let end = talks.len().saturating_sub(back);
-    let cap = layout.log.h - cyd_ui::BUBBLE_MARGIN;
-    let mut start = end;
-    let mut extent = 0i32;
-    for talk in talks[..end].iter().rev() {
-        extent += talk.h();
-        if extent > cap {
-            break;
-        }
-        start -= 1;
-    }
-    if start < end && extent > cap {
-        extent -= talks[start].h();
-    }
-    let mut y = layout.log.y + cyd_ui::BUBBLE_MARGIN;
-    for talk in &talks[start..end] {
-        let lines: alloc::vec::Vec<&str> = talk
-            .lines
-            .iter()
-            .map(alloc::string::String::as_str)
-            .collect();
-        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
-        y += talk.h();
-    }
-    cyd_ui::draw_scroll_hint(display, layout, back);
-    let top_reached = exhausted && start == 0;
-    (end - start, extent, top_reached)
+        // `ram_matching + hist.n` messages in total; the deepest scroll still shows one.
+        let max_back = (ram_matching + hist.n).saturating_sub(1);
+        cyd_ui::draw_scroll_hint(display, layout, back.min(max_back));
+        max_back
+    })
 }
 
 /// Which of `talks` are visible in the band, and how many pixels they occupy: the newest
@@ -6115,8 +6175,10 @@ fn ui_draw(
         if scroll == 0 {
             shown = ui_draw_log(display, layout);
         } else {
-            let (count, extent, _) = ui_draw_log_at(display, layout, scroll);
-            shown = (count, extent);
+            // Scrolled: the window repaint never leaves an appendable tail state behind.
+            // The clamp itself is re-measured on the next scrolled repaint in the loop.
+            let _ = ui_draw_log_scrolled(display, layout, scroll);
+            shown = (0, 0);
         }
     }
 
@@ -6721,11 +6783,11 @@ async fn ui_loop(
                 let appends = talks.len() == count + 1;
                 if scroll > 0 {
                     // Scrolled back: the window is anchored to the tail, so the new message
-                    // pushes it — repaint the scrolled window, no append fast path.
-                    let (_, _, top) = ui_draw_log_at(&mut display, &layout, scroll);
-                    if top {
-                        scroll_cap = scroll;
-                    }
+                    // pushes it — repaint the scrolled window, no append fast path. The
+                    // generation bump means one more message exists: the clamp grows.
+                    let max = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                    scroll_cap = scroll_cap.max(max);
+                    scroll = scroll.min(max);
                     shown = (0, 0);
                     p5!("ui: scrolled repaint (new message in the open chat)");
                 } else if let (true, Some(talk)) = (appends, last) {
@@ -6837,10 +6899,9 @@ async fn ui_loop(
                     }
                     if changed {
                         moved = true;
-                        let (_, _, top) = ui_draw_log_at(&mut display, &layout, scroll);
-                        if top {
-                            scroll_cap = scroll;
-                        }
+                        let max = ui_draw_log_scrolled(&mut display, &layout, scroll);
+                        scroll_cap = scroll_cap.max(max);
+                        scroll = scroll.min(max);
                         shown = (0, 0);
                     }
                 }
