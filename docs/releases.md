@@ -63,6 +63,11 @@ release notes do.
 
 **Rules that outlive the automation:**
 
+- **Prerequisite (one repo setting):** GITHUB_TOKEN-based PR creation needs
+  Settings → Actions → General → **"Allow GitHub Actions to create and approve pull
+  requests"**. Without it, `release-pr` builds and pushes `release/next` but cannot open
+  the PR (found on the flow's first live run, 2026-12-16); once on, the next merge to
+  `main` — or a rerun of the workflow — opens the pending release PR.
 - **A release is still a human decision.** Merge the `release: vX.Y.Z` PR when the
   unreleased work deserves a version — never let a bot merge it.
 - **Do not push to `release/next`** and do not open PRs onto it; the workflow rewrites
