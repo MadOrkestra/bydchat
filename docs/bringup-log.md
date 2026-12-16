@@ -2032,6 +2032,48 @@ advertiser stayed buried under slot 1's serve until that link died too, which on
 mesh-only build is effectively never. The phone then reconnects into the offered slot 0 and
 the cycle repeats without manual recovery. Logged in `logs/monitor-113a-c1.log`.
 
+## 6zz-2. #16 closed: the phone's link kills avoided by dial arbitration (2026-12-16)
+
+The issue's 25–30 s ceiling on board↔phone links is retired by PR #133
+(`fix/16-dial-arbitration-and-cadence`), built on three facts — two from upstream's source
+at the pinned commit, one from the bench:
+
+1. **CoreBluetooth's peripheral manager has no disconnect API.** The app cannot
+   programmatically end a link it serves; `cancelStaleConnection`
+   (`BLEConnectionScheduler.swift:138`) recycles only the app's own *central* connections
+   when its scanner re-discovers a peer it is already connected to. So a board-dialled
+   link (board central, phone peripheral) is killed by iOS itself or by the app's central
+   manager acting on a same-device connection — never by the peripheral-manager link
+   policy §6z blamed.
+2. **Upstream announces at least every 10 s when there is recent traffic**
+   (`BLEMaintenancePolicy.shouldSendAnnounce`); its connected bases are 15 s (sparse) and
+   30 s (dense), and its weak-link/redundant cooldowns are 30 s — the numbers the kill
+   rhythm matched. Our 30 s floor existed for a different reason (§6p: an announce can
+   make a *sessionless* app mint a handshake initiation and burn its 10/min rate budget)
+   — a sessioned announce mints nothing.
+3. **The bench's one-sided fact, every run**: links the phone opened (phone as central)
+   were never dropped; links we opened as central died in 15–30 s.
+
+The fixes, one per fact: (a) `should_dial`'s lower-peer-id rule — upstream's own
+handshake arbiter — now also gates the BLE dial (`dial_arbitrated_out`, applied in the
+adv handler and `pick_dialable`; counted as `dial_arb_skips`): a known peer ranking below
+us is theirs to dial, so the phone never sees a board-dialled link. Strangers and
+freshly rotated addresses still dial, so discovery keeps working;
+`remember_peer_addr` re-anchors on the next announce. (b) A sessioned link announces
+every 10 s (`announce_period_for`); the 30 s floor stays for sessionless peers.
+
+**Soak proof** (12 min, app in normal use, `logs/monitor-16-c*.log` — the filenames are
+port-labelled and the ports swapped: `-c1` holds the c2 board): 2 phone-initiated drops
+per board (1× Remote User Terminated, 1× Connection Timeout, 1× Connection Failed across
+the pair — the screen-off/BT moments), each reconnected within 10 s into the next
+peripheral slot; links=2 continuous otherwise; ~80 announces per board on the 10 s
+cadence; the phone's 0x21 resync requests decoded and answered throughout (#108's
+on-glass confirmation: `sync: request … p=7 m=640 data=6B`); a DM round trip with
+delivered and read receipts, each message shown once. Zero mute time; zero
+board-dialled phone links. `dial_arb_skips` stayed 0 — the phone's linked-state
+advertisement carries no service UUID (`match=no`, 18 B), so the gate is armed for the
+discoverable state but was not exercised; the soak closed on the symptom, not the gate.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
