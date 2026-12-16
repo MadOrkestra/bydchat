@@ -5568,7 +5568,11 @@ async fn main(_spawner: Spawner) {
         use esp_hal::spi::master::{Config as SpiConfig, Spi};
         use esp_hal::time::Rate;
 
-        let _bl = Output::new(peripherals.GPIO21, Level::High, OutputConfig::default());
+        // Backlight LOW through init: the panel's RAM holds garbage until the first
+        // clear, and the backlight pin used to come up here — a boot showed white noise
+        // before the UI's first frame (#160 bench). It goes high only after the panel
+        // has been cleared below.
+        let mut bl = Output::new(peripherals.GPIO21, Level::Low, OutputConfig::default());
         let dc = Output::new(peripherals.GPIO2, Level::Low, OutputConfig::default());
         let cs = Output::new(peripherals.GPIO15, Level::High, OutputConfig::default());
         let lcd_spi = Spi::new(
@@ -5598,6 +5602,13 @@ async fn main(_spawner: Spawner) {
             panel,
             ..DisplayConfig::default()
         });
+        // Clear the whole panel BEFORE the backlight comes up (#160 bench): the splash
+        // only repaints its own band, and every pixel outside it keeps the panel RAM's
+        // garbage until the first full frame — with the backlight already on, boot read
+        // as a broken screen. Black first, then light. Dropping the pin keeps its level.
+        cyd_ui::Screen::clear(&mut display);
+        bl.set_high();
+        let _ = bl;
         let t_cs = Output::new(peripherals.GPIO33, Level::High, OutputConfig::default());
         let t_irq = Input::new(
             peripherals.GPIO36,
