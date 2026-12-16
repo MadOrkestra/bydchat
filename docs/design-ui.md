@@ -274,15 +274,16 @@ checked on the host, not on the glass.
 | the name row is one line pitch and the flow height follows | `message_height_adds_the_name_row` (#159) |
 | named bubbles wrap at the full width | `named_bubbles_wrap_wider_than_stamp_capped_ones` (#159) |
 | long sender names elide clear of the stamp | `long_sender_names_elide_clear_of_the_stamp` (#159) |
-| the name row centres its glyph, bubble below | `the_name_row_fits_above_the_bubble` (#159) |
+| the name row centres its glyph, bubble a gap below | `the_name_row_fits_above_the_bubble` (#159) |
+| the splash's region stays inside the log band | `the_splash_lives_inside_the_log_band` (#160) |
+| the splash is short and its frames bounded | `the_splash_is_short_and_every_frame_is_bounded` (#160) |
 
 ---
 
 ## 10. The settings screen
 
 Added 2026-12-14 (#21). The conversation dropdown's last row is `SETTINGS` — not a
-conversation — and tapping it opens the settings screen in the chat layout: the header
-shows `< SETTINGS` and is the way back, and the log band carries three full-width 22 px
+conversation — and tapping it opens the settings screen in the chat layout: the headershows `< SETTINGS` and is the way back, and the log band carries three full-width 22 px
 rows, the same pitch as dropdown rows:
 
 ```
@@ -306,7 +307,24 @@ Rules, same as everywhere else:
   that mode applies the name (and re-announces) instead of sending.
 * Settings are runtime-only for now; NVS persistence is #22.
 
-## 11. Deliberate non-goals
+## 11. The boot splash (#160)
+
+Added 2026-12-16. The first ~1.2 s after panel init: a centred band (`splash_rect`, a
+120×56 rect inside the log band) carries a hand-drawn speech-bubble mark whose arcs
+pulse out of its corner and back (the Boutique face has no logo/arrow glyphs — the
+glyph-probe test measured that — so the mark is drawn, like the scroll hint's pyramid),
+over the wordmark `bydchat` in the title face. The firmware plays `SPLASH_FRAMES` (8)
+frames ~150 ms apart while the radio comes up in the other task; **a tap ends it**, and
+the normal loop's first full frame repaints the panel over it (`dirty` starts true —
+the final state is byte-identical to a no-splash boot).
+
+Rules: one region repaint per frame, never the panel (§7); no heap, no statics,
+integer-only maths (the arcs are the midpoint-circle recursion) — it runs in the
+boot-adjacent stack budget #140's restore chain already pushed to the guard;
+`BITCHAT_SPLASH=0` skips it for fast bench boots; the dwell is capped so a boot that
+spends 3 s on a cartoon is a regression. Tests: §9's splash rows.
+
+## 12. Deliberate non-goals
 
 * **No framebuffer** and therefore no scrolling animation: the log redraws, it does not slide.
 * **No word-wrap yet** — a message longer than the panel is elided. Real chat wants wrapping;

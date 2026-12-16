@@ -711,6 +711,14 @@ const UI_ENABLED: bool = match option_env!("BITCHAT_UI") {
     None => false,
 };
 
+/// The boot splash (#160): on unless the build says otherwise — `BITCHAT_SPLASH=0`
+/// skips the animation for fast bench boots. Meaningful only with `BITCHAT_UI=1`
+/// (no panel, no splash).
+const SPLASH: bool = match option_env!("BITCHAT_SPLASH") {
+    Some(v) => !matches!(v.as_bytes(), b"0" | b"no" | b"false" | b"off"),
+    None => true,
+};
+
 /// Which panel controller init to use. Build-time, like the identity: the classic yellow
 /// board is an ILI9341, the black/green "CYD2USB" boards (2.8" + resistive + micro-USB and
 /// USB-C) are ST7789s that need the CYD2USB start-up or they stay white (bringup-log §2).
@@ -7954,6 +7962,20 @@ async fn ui_loop(
         editing_nick: false,
     };
     let mut layout = cyd_ui::Layout::chat();
+    // The splash (#160): the identity animation plays while the radio comes up in the
+    // other task — every frame is one region repaint (cyd_ui::splash_rect), a tap ends
+    // it early, and the loop below starts with `dirty` set, so the first chat frame
+    // repaints the whole panel over it. `BITCHAT_SPLASH=0` skips it for fast bench
+    // boots; the cap is cyd_ui::SPLASH_FRAMES × SPLASH_FRAME_MS ≈ 1.2 s.
+    if SPLASH {
+        for frame in 0..cyd_ui::SPLASH_FRAMES {
+            cyd_ui::draw_splash_frame(&mut display, &layout, frame);
+            if touch.pressed() {
+                break;
+            }
+            Timer::after(Duration::from_millis(cyd_ui::SPLASH_FRAME_MS)).await;
+        }
+    }
     let mut dirty = true;
     let mut was_pressed = false;
     let mut caret_on = true;
