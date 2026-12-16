@@ -16,6 +16,17 @@ version is the version of the flashed image, recorded in the boot banner and in 
 
 ## [Unreleased]
 
+### Documentation
+
+- Repository split for two audiences (issue #83): the public flash/usage guide is the new
+  root `USAGE.md` (hardware requirements, flashing a release, building from source, build
+  flags, first-run identity, usage, troubleshooting) and `docs/` is marked
+  development-internal in `docs/README.md`; the release flow (`CHANGELOG.md` +
+  `docs/releases.md`) is wired into the public docs.
+- Root `LICENSE` notice added: the repository is dual-licensed `MIT OR Apache-2.0` (the
+  two full texts and the per-crate `license` keys have been in place since PR #46); the
+  README's "license files still missing" claim is corrected.
+
 ### Fixed
 
 - Boot halt on both bench boards: `group_store_load()` no longer runs inside `node_init()`
