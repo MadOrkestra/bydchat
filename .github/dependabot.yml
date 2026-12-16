@@ -1,0 +1,43 @@
+# Dependabot: dependency-update PRs.
+#
+# cargo      — the workspace at the root covers all seven crates plus `firmware`; a
+#              manifest or lock bump lands as one PR per dependency group. Mind the
+#              toolchain: `rust-toolchain.toml` pins channel "esp", so a bumped crate
+#              must still build for `xtensa-esp32-none-elf` — the firmware job in
+#              ci.yml is the gate that proves it (a bump that only host-builds goes red
+#              there and must not be merged). Dependabot also keeps Cargo.lock in the
+#              PR, so `--locked` everywhere keeps working.
+# gh-actions — the pinned actions in .github/workflows (checkout, rust-toolchain,
+#              rust-cache) get their own PRs.
+#
+# Minor+patch are grouped so a quiet week is one PR, not fifteen; majors stay separate
+# because a major bump is a real interop risk (the wire format's dependencies —
+# chacha20poly1305, ed25519-dalek, x25519-dalek — gate the upstream conformance
+# vectors, and a major there needs a bench round, not just green CI).
+
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    labels:
+      - "dependencies"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    labels:
+      - "dependencies"

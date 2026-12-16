@@ -193,6 +193,29 @@ from a stale target directory. Do not repeat either.
   Do not close them at PR-open time: if the PR is reworked or not merged, the issue was
   never resolved.
 
+## 7b. Releases and dependencies are automated (2026-12-16)
+
+- **Releases are prepared automatically, cut by a human.** Every push to `main` makes
+  `release-pr` (`.github/workflows/release-pr.yml`) open or update the `release/next`
+  PR containing **all** changes since the last `v` tag: a new `CHANGELOG.md` section, a
+  `firmware/Cargo.toml` + `Cargo.lock` version bump (beta semver — any `feat` PR is a
+  MINOR bump, everything else PATCH). Merging that PR makes `release-publish`
+  (`.github/workflows/release-publish.yml`) tag `vX.Y.Z`, build
+  `BITCHAT_UI=1 cargo +esp build --release --locked`, and publish the GitHub release
+  with the changelog section as notes and the `.bin`/`.elf` as assets. Full detail and
+  the bench-verification caveat: `docs/releases.md`.
+- **Therefore: PR titles are the changelog.** Write them as conventional one-liners
+  (`feat: …`, `fix: …`, `docs: …`); `release-pr.sh` turns them into the section bullets
+  verbatim.
+- **Never push to `release/next`** or open PRs onto it — the next merge to `main`
+  force-updates that branch and would discard anything hand-placed there.
+- **Dependabot** (`.github/dependabot.yml`) opens weekly `cargo` and `github-actions`
+  update PRs (minor+patch grouped). Treat them like any PR: CI decides, and a bump that
+  the firmware job fails must not be merged (`channel = "esp"` means a crate can be
+  host-green and Xtensa-red). A major bump in a wire-format-adjacent crate
+  (`chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `sha2`) also needs a bench round
+  before its release PR is merged, because those gate the upstream conformance vectors.
+
 
 ## 8. Definition of done for a task
 

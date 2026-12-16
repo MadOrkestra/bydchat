@@ -1,0 +1,65 @@
+# Publish a release when the release PR merges. See .github/scripts/release-publish.sh
+# and docs/releases.md.
+#
+# Fires on every push to main, but the ~1 GB esp toolchain is only installed after a
+# cheap gate proves the pushed HEAD is an untagged `release:` commit — i.e. exactly
+# when a human merged the `release/next` PR opened by release-pr.yml. Every other push
+# (including the merge of the release PR's own predecessor) exits in the gate.
+#
+# The concurrency group is shared with release-pr.yml so the two workflows that fire
+# on the same push to main queue instead of interleaving.
+
+name: release-publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TARGET_DIR: /tmp/target
+
+jobs:
+  release-publish:
+    name: tag, build and publish the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: is this a release push?
+        id: gate
+        run: |
+          case "$(git log -1 --format='%s' HEAD)" in
+            release:*) echo "release=true" >> "$GITHUB_OUTPUT" ;;
+            *)         echo "release=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.gate.outputs.release == 'true'
+        with:
+          components: rustfmt, clippy
+
+      - name: install the esp toolchain
+        if: steps.gate.outputs.release == 'true'
+        run: |
+          cargo +stable install espup --locked
+          espup install
+          test -f "$HOME/export-esp.sh" || (echo "espup did not write export-esp.sh" && exit 1)
+
+      - name: tag, build and publish
+        if: steps.gate.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-publish.sh
