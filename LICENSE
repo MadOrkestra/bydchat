@@ -1,0 +1,27 @@
+# License notice
+
+This repository — all source code, firmware binaries and documentation — is
+dual-licensed under the terms of the **MIT license** and the **Apache License,
+Version 2.0** (SPDX: `MIT OR Apache-2.0`).
+
+    Copyright (c) 2026 MadOrkestra
+
+You may use, modify and distribute this software under the terms of **either** of
+the two licenses, at your choice:
+
+- [`LICENSE-MIT`](LICENSE-MIT) — the MIT License
+- [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0) — the Apache License, Version 2.0
+
+Every crate manifest in the workspace declares the same choice
+(`license = "MIT OR Apache-2.0"`). The full license texts live in the two files
+above; this notice applies to the repository as a whole, and individual source
+files intentionally carry no separate SPDX header.
+
+## Relationship to other projects
+
+- [bitchat](https://github.com/permissionlesstech/bitchat) — the protocol this
+  project reimplements — is released into the public domain (Unlicense). This is
+  a from-scratch port: it inherits no license obligation from upstream, only
+  attribution.
+- The ESP32-C6 reference firmware (`hackerhouse-opensource/bitchat-esp32`,
+  BSD-3-Clause) was used for reconnaissance only; no code was copied from it.

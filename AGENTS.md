@@ -20,11 +20,14 @@ hardware (two peripheral slots, §6zc), so a relay test with our own nodes is no
 but there is still no third board, so three-hop relays stay untestable; do not write acceptance
 criteria that assume one.
 
-Five crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
+Seven crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-noise`
 the XX handshake, `bitchat-mesh` the mesh rules above them, `bitchat-node` the glue that
-makes them a conversation, `cyd-board` display and touch); the firmware bins under `firmware/src/bin/` are the per-phase acceptance
-demos. Phases P0, P0.5, P1 and P2 have passed on hardware; P3 (BLE dual role) is
-the current work; P4's codec is done except the compressed-payload decision.
+makes them a conversation, `cyd-board` display and touch, `cyd-ui` the P7 chat UI,
+`cyd-sd` bit-banged SD access); the firmware bins under `firmware/src/bin/` are the
+per-phase acceptance demos plus `p5`, the node the boards actually run. P0–P7 are
+implemented and hardware-verified (the last bench proof is the #76 lazy-session chain);
+the compressed-payload decision is closed (decode yes, emit no). Current open work lives
+in `docs/STATUS.md` §5 — read it, do not assume this file is current.
 
 **Read `docs/STATUS.md` first** — it carries the current state (what is proven,
 what is assumed, the next actions) and is rewritten at the end of every session.

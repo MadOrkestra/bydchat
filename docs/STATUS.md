@@ -1,5 +1,20 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-17 (**#83 in progress**: the docs split, on branch
+`docs/83-split-docs-license`). The repository now has two audiences: the public path is
+the root `README.md` → `USAGE.md` (hardware requirements, flash-a-release and
+build-from-source, build flags, first-run identity, usage, troubleshooting — wired to the
+release flow in `docs/releases.md`/`CHANGELOG.md`), while `docs/` is marked
+development-internal in its README and keeps `STATUS.md`, the plan of record, the
+bring-up log and the research notes. Root `LICENSE` added (dual MIT OR Apache-2.0
+notice, copyright MadOrkestra to match `LICENSE-MIT`, no per-file SPDX headers — a
+deliberate choice recorded in the notice); README's stale "license files missing" claim
+and its stale stack/test tables are corrected (host counts re-measured today: proto 131,
+mesh 53, noise 25, node 80, cyd-board 67, cyd-ui 35, cyd-sd 12; CI green at the #149
+merge). NOTE for the next session: no git tag and no GitHub release exists yet —
+`USAGE.md`'s "flash a release" section says so honestly; cutting `v0.1.0`/`v0.2.0` per
+`docs/releases.md` is the step that makes that section real.
+
 **Last updated:** 2026-12-16 (**#76 closed** by `feat/76-lazy-sessions`, PR #135, merged
 `713e7d1`; the known-limitations sweep is `docs/KNOWN-LIMITATIONS.md`, PR #136). Sessions
 are now lazy: the board no longer opens XX with every peer it meets (`INITIATE_XX = false`

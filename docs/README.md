@@ -1,4 +1,11 @@
-# Docs
+# Docs — development-internal notes
+
+**This tree is for the people developing the firmware, not for its users.** If you want to
+flash and run bitchat on a CYD, start at the root: [`../USAGE.md`](../USAGE.md) (flash and
+usage), [`../README.md`](../README.md) (project overview) and
+[`../CHANGELOG.md`](../CHANGELOG.md) (versions). Everything below is bench and research
+material — bring-up logs, plans, status rewrites — kept in the open because the project is
+public, but written for the two of us hacking on the hardware.
 
 Research, design and bring-up notes for a from-scratch Rust port of **bitchat** to the
 board on the desk: a **classic ESP32** "Cheap Yellow Display" (2.8" 240×320 SPI TFT +
@@ -61,18 +68,20 @@ There is no other document here. A new file means a new row in the table above
 
 ## Where the code lives
 
-The code is not in this directory. `firmware/` and three of the four crates have a README
-with what the code does and what its tests gate; `crates/cyd-board` does not, so its row
-describes the crate instead.
+The code is not in this directory. `firmware/` and five of the seven crates have a README
+with what the code does and what its tests gate; `crates/cyd-ui` and `crates/cyd-sd` do
+not, so their rows describe the crates instead.
 
 | Path | State |
 |---|---|
-| [`firmware/`](../firmware/README.md) | binary crate with one binary per phase: `main` (P0 skeleton), `probe` (P0.5), `p1` (display), `p2` (touch), `p4` (on-target codec self-test), `p3` (BLE dual-role spike: written, built by default, never run on a board) |
-| [`crates/cyd-board`](../crates/cyd-board/) | board support: the confirmed pin map as constants, `geom` (clipping, pixel packing), `font` (5×7, const-evaluated), `display` and `xpt2046` behind the `hardware` feature, `touch` (rail filter, median, calibration anchored to the tapped pixels). 23 host tests cover the pure parts |
-| [`crates/bitchat-proto`](../crates/bitchat-proto/README.md) | `no_std` wire format: `frame`, `padding`, `tlv`, `peer_id`, `fragment`, `inner`, `private_message`, `file`, `peer_state`, `signing`, `ed25519`, `selftest`; 80 host tests including the upstream conformance gate |
-| [`crates/bitchat-node`](../crates/bitchat-node/README.md) | the glue: `identity`, `session`, `node` — handshake driving, session table, frame routing, rebuilt fragment sets routed like whole frames; 20 host tests including two nodes chatting on the host |
-| [`crates/bitchat-mesh`](../crates/bitchat-mesh/README.md) | `no_std`, allocator-free mesh behaviour: `dedup`, `reassembly`, `peer`, `node` (signature enforcement); 45 host tests |
-| [`crates/bitchat-noise`](../crates/bitchat-noise/README.md) | `no_std` Noise `XX_25519_ChaChaPoly_SHA256` handshake and transport; 17 host tests, including the cacophony and snow transcripts byte for byte |
+| [`firmware/`](../firmware/README.md) | binary crate with one binary per phase plus the node the boards run: `p5` (a real bitchat peer — UI, NVS identity, outbox, flash message log, scrollback), `main` (P0 skeleton), `probe` (P0.5), `p1` (display), `p2` (touch), `p4` (on-target codec self-test), `p3` (BLE dual-role spike, proven on the board), plus the `ui_demo`/`fontdemo`/`sdtest` bench demos |
+| [`crates/cyd-board`](../crates/cyd-board/README.md) | board support: the confirmed pin map as constants, `geom` (clipping, pixel packing), `font` (5×7, const-evaluated), `display` and `xpt2046` behind the `hardware` feature, `touch` (rail filter, median, calibration anchored to the tapped pixels), `store` (the append-only NVS log behind identity, clock, groups, favourites). 67 host tests cover the pure parts |
+| [`crates/cyd-ui`](../crates/cyd-ui/) | the P7 chat UI: layout table, hit-testing, region-based drawing on proportional U8g2 fonts through an `embedded-graphics` compatibility layer; scroll window and page math. 35 host tests |
+| [`crates/cyd-sd`](../crates/cyd-sd/) | SD-card access for the classic ESP32 (no free SPI controller for SDMMC): bit-banged SPI core, block device, scripted mock card. Host-tested against the SPI-mode protocol; 12 tests (`--features mock`) |
+| [`crates/bitchat-proto`](../crates/bitchat-proto/README.md) | `no_std` wire format: `frame`, `padding`, `tlv`, `peer_id`, `fragment`, `inner`, `private_message`, `file`, `board`, `courier`, `request_sync`, `peer_state`, `signing`, `ed25519`, `sha256`, `selftest`; 131 host tests including the upstream conformance gate and the fuzz-lite sweeps |
+| [`crates/bitchat-node`](../crates/bitchat-node/README.md) | the glue: `identity`, `session`, `node` — handshake driving, lazy sessions, the at-least-once outbox, group verification, frame routing, rebuilt fragment sets routed like whole frames; 80 host tests including two nodes chatting on the host |
+| [`crates/bitchat-mesh`](../crates/bitchat-mesh/README.md) | `no_std`, allocator-free mesh behaviour: `dedup`, `reassembly`, `peer`, `node` (signature enforcement); 53 host tests |
+| [`crates/bitchat-noise`](../crates/bitchat-noise/README.md) | `no_std` Noise `XX_25519_ChaChaPoly_SHA256` handshake and both transport framings (spec + bitchat's extracted nonce); 25 host tests, including the cacophony and snow transcripts byte for byte |
 
 The workspace root `Cargo.toml` lists those five members and defaults to `firmware`;
 `rust-toolchain.toml` pins `channel = "esp"` and `.cargo/config.toml` pins

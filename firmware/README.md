@@ -344,6 +344,11 @@ All seven binaries, each with the command that flashes it:
 | `p4` | P4: the board's codec equals the host's | `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh` |
 | `p5` | P5: a real bitchat peer — 512-byte GATT value, signed announce, fragmented transport, node events on the log | `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh` |
 
+Beyond the phase-acceptance set above, the tree carries the bench bins the later phases
+added — `ui_demo` (panel-init/font checks), `fontdemo` (the eight-font sheet),
+`sdtest` (on-target SD acceptance) and the `probe19`–`probe21` SD SPI probes — documented
+where they were used (`docs/bringup-log.md` §6, `docs/research/10`), not here.
+
 The build happens in the dev container; flashing happens on the host, because Docker on macOS
 cannot pass the USB serial device into a container:
 
