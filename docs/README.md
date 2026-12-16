@@ -287,6 +287,7 @@ their own dates.
 | [`research/09-threat-model.md`](research/09-threat-model.md) | Dev-seed bench identities are publicly derivable (#23): the attack, the `ALLOW_DEV_IDENTITY` runtime gate, and the NVS fix plan |
 | [`research/10-sd-card.md`](research/10-sd-card.md) | Adding the microSD slot: why (history, courier, capture), the controller-budget problem (no free SPI; native SDMMC impossible on classic ESP32), the bit-bang vs touch-refactor options, FAT vs raw-block stacks, and the security rules the feature inherits. Written 2026-12-16. |
 | [`research/11-images-and-voice.md`](research/11-images-and-voice.md) | Pictures and voice, researched not planned: the file-packet and voice-burst wire formats (codecs already exist in `bitchat-proto`), upstream's downsample/validation policy, and the port's caveats — no audio hardware, no PSRAM (stream to SD), radio time, and the public-emissions rule. Written 2026-12-16. |
+| [`research/12-wifi-and-internet.md`](research/12-wifi-and-internet.md) | WiFi and bitchat over the internet, researched not planned: what upstream's Nostr/courier transports are, what the classic ESP32's WiFi + `coex` feature can and cannot do against the DRAM budget, the three transport options ranked (Nostr / courier envelopes / SNTP-only), the rules the feature inherits, and a P9a–P9c phase sketch. Written 2026-12-16. |
 
 There is no other document here. A new file means a new row in the table above
 (`AGENTS.md` §5).
