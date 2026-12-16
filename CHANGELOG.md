@@ -16,6 +16,30 @@ version is the version of the flashed image, recorded in the boot banner and in 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- automated release flow + dependabot (#153)
+- boot splash — a short bydchat identity animation (#160) (#165)
+- rename the firmware binary to bydchat (#152) (#158)
+- sender name above every group/public bubble, stamp on the name row (#159) (#161)
+
+### Fixed
+
+- release-pr must not resolve Cargo.lock offline (#155)
+
+### Changed
+
+- STATUS session entry; releases.md prerequisite (#156)
+- air between the sender-name row and its bubble (#159) (#162)
+- build(deps): Bump actions/checkout from 4 to 7 (#154)
+- clear the panel black before the backlight comes up (#160) (#166)
+- research/12 — WiFi and internet transports (#163) (#164)
+- splash dwell to 5 s (#160) (#168)
+- tools: bench-mon.py — serial console driver that survives the CH340 reset traps (#167)
+- verify USB before assuming no hardware; claim issues in progress (#157)
+
 ## [0.2.0] - 2026-12-17
 
 The first tagged release: everything from the 0.1.0 node plus the persistence, UI and
@@ -123,6 +147,7 @@ completes Noise XX, exchanges encrypted DMs with delivered receipts, relays anno
 public digests, group chats (0x25) board-to-board, and the P7 touch UI on the CYD2USB boards.
 Hardware-verified on `ec:64:c9:90:f9:28` (c1) and `c0:cd:d6:85:75:9c` (c2).
 
-[Unreleased]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/MadOrkestra/bydchat/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/MadOrkestra/bydchat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MadOrkestra/bitchat-cyd/releases/tag/v0.1.0
