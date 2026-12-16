@@ -39,8 +39,8 @@ tracking issue: [`docs/KNOWN-LIMITATIONS.md`](docs/KNOWN-LIMITATIONS.md).
 ## Flash it
 
 ```bash
-# from a release (when one is published — the changelog starts at 0.1.0):
-espflash flash --port /dev/ttyUSB0 --flash-size 4mb p5
+# from a release: download p5-vX.Y.Z.bin from the Releases page, then
+espflash flash --port /dev/ttyUSB0 --flash-size 4mb p5-v0.2.0.bin
 espflash monitor --port /dev/ttyUSB0
 
 # or build from source (Docker container with the full toolchain):
