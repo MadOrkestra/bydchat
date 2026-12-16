@@ -1,5 +1,22 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-16 (**#76 closed** by `feat/76-lazy-sessions`, PR #135, merged
+`713e7d1`; the known-limitations sweep is `docs/KNOWN-LIMITATIONS.md`, PR #136). Sessions
+are now lazy: the board no longer opens XX with every peer it meets (`INITIATE_XX = false`
+— `sessions=0` held for a whole boot window on both boards), the first DM to a sessionless
+peer parks in the outbox and fires `maybe_begin_xx` (retry-gapped, dev-seed-refusing,
+clock-gated), and the session-just-up flush sends the parked text. `MAX_SESSIONS = 4`
+stays by owner decision; `store()` now evicts the **stalest** session, not the first slot.
+Bench round also caught and fixed a real bug (777ce4a): a *relayed* announce (c1's announce
+riding the phone's link) overwrote the direct last-heard entry in `PEER_LINK`, so when the
+phone hung up, `link_carrying` returned None for a peer still connected on its own link and
+the first lazy DM parked forever — `PEER_LINK` now keeps two grades (direct, any) and tries
+each candidate. Bench: `logs/monitor-76fix-c{1,2}.log` (**port-labelled, correct this
+time**: ttyUSB0 = c2, ttyUSB1 = c1; the MAC check is the only truth — `espflash` reports
+`c0:cd:d6:85:75:9c` on USB0 = c2's gen-4 identity). Full lazy chain verified live: park →
+XX msg1 on the direct link → established → parked DM sent → delivered receipt retired it →
+c1 displayed it once.
+
 **Last updated:** 2026-12-16 (soak done: **#16 closed** by `fix/16-dial-arbitration-and-cadence`,
 PR #133, merged `4276ad2`). The old regime — the phone killing board-dialled links every
 15–30 s, continuously, sometimes leaving the board mute — is gone: the dial arbitration
