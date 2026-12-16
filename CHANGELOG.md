@@ -16,74 +16,105 @@ version is the version of the flashed image, recorded in the boot banner and in 
 
 ## [Unreleased]
 
-### Documentation
+## [0.2.0] - 2026-12-17
 
-- Repository split for two audiences (issue #83): the public flash/usage guide is the new
-  root `USAGE.md` (hardware requirements, flashing a release, building from source, build
-  flags, first-run identity, usage, troubleshooting) and `docs/` is marked
-  development-internal in `docs/README.md`; the release flow (`CHANGELOG.md` +
-  `docs/releases.md`) is wired into the public docs.
-- Root `LICENSE` notice added: the repository is dual-licensed `MIT OR Apache-2.0` (the
-  two full texts and the per-crate `license` keys have been in place since PR #46); the
-  README's "license files still missing" claim is corrected.
-
-### Fixed
-
-- Boot halt on both bench boards: `group_store_load()` no longer runs inside `node_init()`
-  (that frame holds the 12 KiB `Node` temporary), and the group-store buffer is sized to its
-  used prefix (324 B, word-aligned, `read_nor`/`write_nor` direct path) instead of a 4 KiB
-  static that shrank the main stack to 30,688 bytes and overflowed it inside `Node::new`.
-- c2 never completing Noise XX with the phone ("reachable on mesh" but unverified): a
-  *relayed* announce (c1's, riding the phone's link) no longer condemns the link it arrived
-  on — duplicate-link detection now requires the announce sender to be the link's own
-  authenticated session peer.
-- Incoming message in the open chat repainted the whole log band (~84% of the panel); it now
-  draws only the new bottom row when the log does not scroll.
-- A message sent from the touchscreen was displayed twice in the sender's log (double local
-  echo: `ui_send` pushed to `UI_LOG` and the `console_*` send path echoed again).
+The first tagged release: everything from the 0.1.0 node plus the persistence, UI and
+link-stability arcs, hardware-verified on the two bench boards (c1/c2) against the stock
+app. Release image (`p5`, `BITCHAT_UI=1`, release profile): **843,216 / 4,128,768 bytes of
+the 4 MB app partition (20.42 %)**. The boot banner now prints the firmware version
+(`board: mac=… nickname=… generation=… firmware=v0.2.0`).
 
 ### Added
 
-- Group-store persistence across reflash uses a word-aligned sector buffer sized
-  `GROUP_STORE_USED` = 324 bytes.
-
-### Fixed
-
-- Audit fixes that need no hardware (commit 5a19045): `UI_LOG` is read in insertion order
-  (messages no longer scramble after the 12-line ring wraps), peer expiry uses the same
-  wall clock as the rest of the node, `SEEN_DM` is cleared when a stale session is dropped,
-  and the flash group-store validates the stored `name_len` before slicing (a torn sector
-  can no longer panic boot).
-
-### Documentation
-
-- This changelog and the release process in `docs/releases.md` (beta versioning: `0.x.y`,
-  MINOR covers wire changes until 1.0.0).
-- 39 audit issues filed on GitHub and labelled by category (ui/p5/node/mesh/proto/noise/
-  security/performance/size/docs/release).
+- **NVS persistence**: the identity (Noise static key, Ed25519 seed, nickname) is
+  generated from the TRNG on first boot and persisted to the flash's NVS partition — it
+  survives reboot *and* reflash; the compiled-in dev seeds are refused unless
+  `ALLOW_DEV_IDENTITY` is set (#22, #23). The clock offset (#28), the group store (#24)
+  and favourites (#22) persist on the same append-only, CRC'd log.
+- **The P7 touch UI** (`crates/cyd-ui`, behind `BITCHAT_UI=1`): bubbles on proportional
+  U8g2 fonts, the conversation dropdown with per-room unread counts (#29), a settings
+  screen, word wrap (#30), drag scrollback (#79) and region-based repainting.
+- **Flash message history**: every shown line is appended to a CRC'd two-phase-commit
+  ring in the flash's last 64 KiB and the newest twelve lines are restored at boot (#80).
+- **An at-least-once outbox**: a DM queued while a peer is offline parks, is re-sealed
+  fresh on every retry and retires on the delivered receipt (#114, #120); offline
+  favourites and the newest DM partners stay in the room list.
+- **Lazy session establishment** (#76): the board no longer opens XX with every peer it
+  meets — the first DM to a sessionless peer parks and triggers the handshake, and the
+  session table (4 entries) evicts the stalest session, not an arbitrary one.
+- **Group invites are verified, not just decoded**: creator-pinned signing keys,
+  stored-admin rules, epoch non-regression and Ed25519 signatures over the v1/v2/v3
+  content before any group key is stored; `0x25` senders are checked against the stored
+  roster (#17, #18).
+- **Ed25519 signature verification** (`crates/bitchat-proto/src/ed25519.rs`) and announce
+  signature enforcement in the mesh layer — a forgery is dropped and not relayed.
+- **All SHA-256 on the ESP32's hardware SHA accelerator** (dedup tags, peer IDs, public
+  digests, Noise HKDF), with a known-answer self-test at boot (PR #52, #35).
+- **SD-card groundwork** (`crates/cyd-sd` + the `sdtest`/`probe19`–`probe21` bins): a
+  host-tested bit-banged SPI-mode core and block device, accepted on both bench boards
+  (#138–#140).
+- **Fuzz-lite sweeps**: every truncation, single-byte flip and seeded mutation across all
+  codec readers — 2,390 cases, no panic, run in CI (#20).
+- The docs split (#83, PR #150): a user guide at the root (`USAGE.md`), a developer
+  handbook under `docs/`, and the dual MIT OR Apache-2.0 license notice (`LICENSE`,
+  tying #69's license files to the whole repo).
 
 ### Changed
 
-- Mesh relay: incomplete fragment envelopes and valid announces that only fail with a full
-  peer table are now relayed onward; directed Noise frames addressed to a third peer relay
-  instead of being consumed; duplicate group (0x25) frames are deduped (PR #43).
+- Dial arbitration extended to the BLE dial (the lower-peer-id rule) plus the 10 s
+  sessioned announce cadence: the phone no longer tears down board links every 15–30 s
+  (#16, PR #133).
+- Display SPI bus 26 → 40 MHz: measured full repaint 168 → 106 ms (PR #49).
+- Mesh relay: incomplete fragment envelopes and valid announces that only fail with a
+  full peer table are relayed onward; directed Noise frames addressed to a third peer
+  relay instead of being consumed; duplicate group (0x25) frames are deduped (PR #43).
 - Security hardening: inbound frames more than ±120 s from our wall clock are dropped as
-  stale, leaves require a valid signature, and XX message-1 floods from a different sender
-  within 2 s are refused (PR #44).
+  stale, leaves require a valid signature, and XX message-1 floods from a different
+  sender within 2 s are refused (PR #44).
 - Release profile strips debug info: the `p5` ELF drops from ~11.1 MB to ~0.9 MB (PR #46).
 - Group-store flash writes are debounced to one per 10 s status tick (PR #45).
-- Added LICENSE-MIT / LICENSE-APACHE-2.0 and `license = "MIT OR Apache-2.0"` in all manifests
-  (PR #46).
-- Chat log word-wraps long messages instead of eliding them (PR #48).
-- Display SPI bus 26 -> 40 MHz: full repaint 168 -> 106 ms measured on hardware (PR #49).
-- The boot log now prints the panel RDDID (PR #50).
-- Every SHA-256 in the firmware (dedup tags, peer IDs, public digests, Noise
-  HKDF) now runs on the ESP32's hardware SHA accelerator; the software `sha2`
-  code is no longer linked (ELF −11 KB). A NIST known-answer self-test runs at
-  boot before the radio starts (PR #52, #35).
-- Per-link task stacks right-sized: `OUT_BUF`/`FRAME_BUF` 1088 -> 680 (worst-case
-  frame is 673 bytes, pinned by a proto test) and the group-message payload is
-  borrowed instead of copied to a 1280 B stack scratch (PR #51, #37).
+- Per-link task stacks right-sized: `OUT_BUF`/`FRAME_BUF` 1088 → 680 (the worst-case
+  frame is 673 bytes, pinned by a proto test) and the group-message payload is borrowed
+  instead of copied to a 1280 B stack scratch (PR #51, #37).
+- The `p5` boot banner prints the firmware version (`firmware=v…` on the identity line),
+  as `docs/releases.md` requires for identifying a flashed image.
+
+### Fixed
+
+- The phone↔board handshake regression (#65): the hardware-SHA wrapper discarded
+  `ShaDigest::update`'s remainder, so every hash crossing the engine's 64-byte chunk lost
+  its tail and message 2 of the XX handshake verified against a broken transcript; proven
+  by replaying all 22 captured transmissions on the host and fixed by feeding the
+  remainder back, with a known-answer boot test for the failing shape.
+- Boot halt on both bench boards: `group_store_load()` no longer runs inside
+  `node_init()` (that frame holds the 12 KiB `Node` temporary), and the group-store
+  buffer is sized to its used prefix (324 B, word-aligned, direct read/write path)
+  instead of a 4 KiB static that shrank the main stack to 30,688 bytes.
+- c2 never completing Noise XX with the phone ("reachable on mesh" but unverified): a
+  *relayed* announce (c1's, riding the phone's link) no longer condemns the link it
+  arrived on — duplicate-link detection now requires the announce sender to be the link's
+  own authenticated session peer.
+- An incoming message in the open chat repainted the whole log band (~84 % of the panel);
+  it now draws only the new bottom row when the log does not scroll.
+- A message sent from the touchscreen was displayed twice in the sender's log (double
+  local echo: `ui_send` pushed to `UI_LOG` and the `console_*` send path echoed again).
+- The scrollback arc (PR #118, #117/#119/#123): drag OOM fixed by window-only drawing, a
+  rank underflow guard, the scroll window re-anchored to its bottom, and the page badge
+  math corrected so no page is skipped and the scroll stops exactly at the oldest
+  message.
+- Audit fixes that need no hardware (commit 5a19045): `UI_LOG` is read in insertion order
+  (messages no longer scramble after the 12-line ring wraps), peer expiry uses the same
+  wall clock as the rest of the node, `SEEN_DM` is cleared when a stale session is
+  dropped, and the flash group-store validates the stored `name_len` before slicing (a
+  torn sector can no longer panic boot).
+
+### Known issues carried into this release
+
+- Keys at rest are plaintext flash (no ESP32 flash encryption yet — #24's
+  deployment-day half); the outbox is RAM-only, so rebooting the *sender* drops parked
+  DMs; long soaks can exhaust the esp-radio 1.0.0-rc.0 BLE heap (a resource leak outside
+  this repo) until reflash. All accepted caveats with their tracking issues:
+  [`docs/KNOWN-LIMITATIONS.md`](docs/KNOWN-LIMITATIONS.md).
 
 ## [0.1.0] - 2026-12-13
 
@@ -92,5 +123,6 @@ completes Noise XX, exchanges encrypted DMs with delivered receipts, relays anno
 public digests, group chats (0x25) board-to-board, and the P7 touch UI on the CYD2USB boards.
 Hardware-verified on `ec:64:c9:90:f9:28` (c1) and `c0:cd:d6:85:75:9c` (c2).
 
-[Unreleased]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MadOrkestra/bitchat-cyd/releases/tag/v0.1.0

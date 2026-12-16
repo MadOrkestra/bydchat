@@ -15,9 +15,15 @@ layout) moved there, nothing was dropped. Root `LICENSE` added (dual MIT OR Apac
 notice, copyright MadOrkestra to match `LICENSE-MIT`, no per-file SPDX headers — a
 deliberate choice recorded in the notice). Host counts re-measured 2026-12-17 (proto 131,
 mesh 53, noise 25, node 80, cyd-board 67, cyd-ui 35, cyd-sd 12); CI green at the #149
-merge. NOTE for the next session: no git tag and no GitHub release exists yet —
-`USAGE.md`'s "flash a release" section says so honestly; cutting `v0.1.0`/`v0.2.0` per
-`docs/releases.md` is the step that makes that section real.
+merge. **The release flow is now exercised end to end: `v0.2.0` is tagged** (first tagged
+release; `CHANGELOG.md` carries the full 0.2.0 section, the release image is 843,216 /
+4,128,768 bytes = 20.42 % of the app partition, built `BITCHAT_UI=1 --release --locked`,
+all gates green locally), `p5`'s banner prints `firmware=v…` (the last open item in
+`docs/releases.md`), and the GitHub release carries the flashable `.bin` + the ELF.
+Residual: the release was **not flashed to the bench boards** — no board is attached to
+the sandbox, so the per-board boot-log verification step of `docs/releases.md` §5 is the
+owner's; flash the tagged image and confirm the banner + radio before announcing it
+anywhere.
 
 **Last updated:** 2026-12-16 (**#76 closed** by `feat/76-lazy-sessions`, PR #135, merged
 `713e7d1`; the known-limitations sweep is `docs/KNOWN-LIMITATIONS.md`, PR #136). Sessions

@@ -5496,10 +5496,11 @@ async fn main(_spawner: Spawner) {
     //    could see a frame. Logged with the MAC and the generation it derived, because that is
     //    the only way to tell from a log whether two boards ended up with one identity.
     p5!(
-        "board: mac={:02x?} nickname=\"{}\" generation={} (identity derived from the MAC; NVS is the next step)",
+        "board: mac={:02x?} nickname=\"{}\" generation={} firmware=v{}",
         mac.as_bytes(),
         nickname(),
-        identity_generation()
+        identity_generation(),
+        env!("CARGO_PKG_VERSION")
     );
     match node(|n| n.peer_id()) {
         Some(peer_id) => p5!("node: peer_id={:02x?}", peer_id),

@@ -47,18 +47,16 @@ An unknown board variant may need `BITCHAT_PANEL` (panel init) and `BITCHAT_CAL`
 
 Releases are cut per [`docs/releases.md`](docs/releases.md) and published on the GitHub
 [Releases](https://github.com/MadOrkestra/bitchat-cyd/releases) page, with the changes in
-[`CHANGELOG.md`](CHANGELOG.md). A release asset is a prebuilt `p5` ELF for the
-`xtensa-esp32-none-elf` target; the firmware version is in the boot banner, so the banner
-tells you which release you are running.
+[`CHANGELOG.md`](CHANGELOG.md). A release carries two assets for the `p5` node: the
+flashable image (`p5-vX.Y.Z.bin`, for `esptool` or `espflash`) and the ELF
+(`p5-vX.Y.Z.elf`, which `espflash` converts on the fly). The firmware version is in the
+boot banner, so the banner tells you which release you are running.
 
 ```bash
-espflash flash --port /dev/ttyUSB0 --flash-size 4mb p5        # flash the downloaded ELF
-espflash monitor --port /dev/ttyUSB0                          # watch the boot log
+# from a release: download p5-vX.Y.Z.bin (or the .elf) from the Releases page, then
+espflash flash --port /dev/ttyUSB0 --flash-size 4mb p5-v0.2.0.bin
+espflash monitor --port /dev/ttyUSB0        # watch the boot log; the banner names the version
 ```
-
-> **No release has been published yet** (the changelog starts at 0.1.0, 2026-12-13, but
-> the first tagged release is still pending). Until then, build from source — it is one
-> command.
 
 ## 4. Building from source
 
