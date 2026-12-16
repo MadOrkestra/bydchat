@@ -68,6 +68,18 @@ host. Do not start UI work before the wire format passes conformance.
   is readable from the sandbox exactly like any other file in the working
   directory. When the owner reports "it printed X", the first move is to read
   the newest file in `logs/`.
+- **Drive the boards' console with `./bench-mon.py`, not raw serial code.**
+  `espflash monitor` needs a TTY this sandbox does not have; `bench-mon.py` is
+  the stdlib-only replacement (monitor, scheduled commands, log tee — see its
+  header for usage). The serial rules it encodes were measured on hardware
+  (2026-12-17): a pyserial-style open asserts RTS/ DTR and **resets the
+  board**, so open once and hold the port for the whole session — a second
+  opener resets it again; bytes written before the `console: ready` banner are
+  **lost silently** (a `help` sent 1 s after open gets no answer and only
+  looks like a broken console) — never send into the boot sequence; a raw
+  termios open that clears RTS immediately does **not** reset the board; and
+  deliberate reboots are `--reset` (RTS asserted ≥0.3 s then released — a
+  0.1 s pulse is lost in the EN capacitor and the board never reboots).
 - The toolchain image is `docker/Dockerfile` + `compose.yaml`; credentials persist
   in the `vibe-secrets` volume. `compose.yaml` masks repo `.env` files with
   `/dev/null`, so reading a `.env` inside the container yields nothing — by design.

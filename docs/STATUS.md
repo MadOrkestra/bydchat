@@ -1,5 +1,23 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-17 (session: **#159 bench round attempted, on-glass check
+still open**; the console tooling it forced into existence is now permanent:
+`./bench-mon.py`, AGENTS.md §2). Both boards were reflashed with current `main`
+(`394b47c`, `BITCHAT_UI=1 ALLOW_DEV_IDENTITY=1`, image 845,888 B = 20.49 %): c1 (USB1,
+`ec:…`) and c2 (USB0, `c0:…` — ports swapped again, MAC check done). The #159 code
+itself is merged (PR #161 + follow-up #162); what the round was for is the on-glass
+name-row proof. Result: the c1↔c2 link came up and c1 accepted three console `pub`
+messages (digest-only, per the public-emissions rule), but the link then churned
+(dial retries, `links=0` stretches — the two-board-only dance, no phone) and no
+received-message render is captured in the logs; **#159 stays open** until a session
+with the phone (or a stable c1↔c2 link) shows a received multi-party message on the
+glass. The bench's serial lessons are the session's real yield and they are written
+down: a pyserial-style open resets the board (RTS is EN), bytes sent before
+`console: ready` vanish silently (three console sends read as a dead board before this was root-caused), raw termios
++ immediate RTS-clear does not reset, and a deliberate reboot needs RTS held ≥0.3 s.
+All of it is encoded in `./bench-mon.py` (monitor, `--send "SECONDS:CMD"`, `--reset`,
+log tee to `logs/`).
+
 **Last updated:** 2026-12-16 (session: rule fixes, v0.2.0 bench-verified, **the
 firmware is `bydchat`** — #152, PR in flight). **Rules:** `AGENTS.md` §2 now says
 **verify the USB ports, never assume no hardware** — both boards are attached to the

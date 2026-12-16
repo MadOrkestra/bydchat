@@ -38,9 +38,16 @@ the repo (`./dev.sh secrets` lists names, `./dev.sh forget-creds` deletes).
 ./dev.sh build      # cargo build --release (channel "esp" via rust-toolchain.toml)
 ./dev.sh flash      # espflash flash --monitor
 ./dev.sh board      # espflash board-info
-./dev.sh monitor    # espflash monitor
+./dev.sh monitor    # espflash monitor (needs a TTY; use ./bench-mon.py from the sandbox)
 ./dev.sh test       # host tests for the host-testable crates
 ```
+
+`./bench-mon.py` drives a bench board's console from the sandbox (where `espflash
+monitor` has no TTY): it holds the serial port for the whole session, waits for the
+`console: ready` banner before sending anything (bytes sent into the boot sequence
+are lost silently), schedules commands as `--send "SECONDS:COMMAND"`, tees everything
+to a `logs/` file, and `--reset` reboots the board cleanly over RTS. See its header
+for the serial rules and why each one exists. Written 2026-12-17.
 
 On a host where the container cannot see the USB device (Docker Desktop on macOS),
 `./flash-host.sh` builds in the container, copies the ELF out and flashes from the host;
