@@ -68,10 +68,12 @@ than the default. Setup detail, udev rules and failure modes:
 
 - In this sandbox (`vb`), `target/` is root-owned: always set `CARGO_TARGET_DIR=/tmp/<something>`.
   The container sets it to `/target` outside the bind mount for the same reason.
-- The sandbox has no Docker daemon and no board: `cargo +esp build`, `cargo +esp clippy`,
-  host tests and dependency fetches work here; building images, flashing and monitoring
-  happen on the owner's host via `./dev.sh` / `./flash-host.sh`. Board output arrives as
-  log files under `logs/` (git-ignored) — ask for a log path, not a paste.
+- **Hardware: check the ports, never assume.** The sandbox has no Docker daemon (no
+  image builds, no containers), but the bench boards are usually **attached** — verify
+  with `ls /dev/ttyUSB* /dev/ttyACM*` and `espflash board-info` before claiming you
+  cannot flash or test on hardware (`AGENTS.md` §2). `cargo +esp build`,
+  `cargo +esp clippy`, host tests and dependency fetches always work here. Board output
+  arrives as log files under `logs/` (git-ignored) — ask for a log path, not a paste.
 
 ### 1.2 Where things live
 
