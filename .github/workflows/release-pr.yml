@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # `git describe --tags` needs the tags, and the changelog summarises whole
           # ranges: a shallow clone would silently cut the range short.
