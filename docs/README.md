@@ -15,6 +15,7 @@ their own dates.
 | File | What it answers |
 |---|---|
 | [`STATUS.md`](STATUS.md) | **Start here.** The handoff: what exists, what is proven on hardware versus assumed, the open decisions, and the next actions. Rewritten at the end of each session. |
+| [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md) | Every accepted caveat, ceiling and trade-off in one place — session cap, RAM-only outbox, BLE stack bugs, plaintext flash, toolchain pins — each with its tracking issue. Check here before "fixing" anything that was deliberate. |
 | [`releases.md`](releases.md) | Firmware versioning (semver) and the release process: changelog, tag, build flags, flash, verify. Pairs with [`../CHANGELOG.md`](../CHANGELOG.md) at the repo root. |
 | [`HANDOFF.md`](HANDOFF.md) | The P5 private-messaging handoff (2026-12-13): what works on hardware, the still-open offline-queue bug and its evidence, and the next steps to try. |
 | [`bringup-log.md`](bringup-log.md) | The board: identity and MACs, verified pin map (§4b), display and touch measurements (§2, §3), the phase sequence log (§6). **The only authority for pin numbers.** |
