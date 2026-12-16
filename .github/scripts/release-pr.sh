@@ -156,7 +156,10 @@ sed -i "/^\[Unreleased\]: /a ${cmp_link}" CHANGELOG.md
 
 sed -i "0,/^version = /s/^version = \"[^\"]*\"/version = \"$new\"/" "$MANIFEST"
 export RUSTUP_TOOLCHAIN=stable
-cargo update -w --offline
+# No --offline: a runner has no registry cache, and offline resolution then fails on
+# any indirect dependency it has never seen. `update -w` only re-locks the workspace
+# members' own versions; the dependency versions in Cargo.lock are untouched.
+cargo update -w
 
 # --- 7. Commit, push, open or update the PR -------------------------------------------
 git add CHANGELOG.md "$MANIFEST" Cargo.lock
