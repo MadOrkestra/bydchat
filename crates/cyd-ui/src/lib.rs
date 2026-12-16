@@ -133,11 +133,17 @@ pub const TS_GAP: i32 = 6;
 /// bubble's rows any more.
 pub const NAME_ROW_H: i32 = LINE_IN;
 
+/// Air between the sender-name row and the bubble under it (#159, bench: the name/stamp
+/// sat flush on the bubble and read as one slab — the same complaint as the page badge
+/// on the strip frame). One `BUBBLE_GAP`, so the row breathes like everything else.
+pub const NAME_ROW_GAP: i32 = BUBBLE_GAP;
+
 /// Height one message occupies in the log's flow: the bubble plus, when the message
-/// carries a sender-name row (#159), that row. Air below is the caller's (`BUBBLE_GAP`
-/// is added by the flow, not here) — same convention as [`bubble_height`].
+/// carries a sender-name row (#159), that row and its air below it. Air between
+/// messages is the caller's (`BUBBLE_GAP` is added by the flow, not here) — same
+/// convention as [`bubble_height`].
 pub const fn message_height(lines: usize, named: bool) -> i32 {
-    bubble_height(lines) + if named { NAME_ROW_H } else { 0 }
+    bubble_height(lines) + if named { NAME_ROW_H + NAME_ROW_GAP } else { 0 }
 }
 
 /// Pitch of the text inside a bubble. The old grid pitch (21 px) read as double-spaced
@@ -1324,7 +1330,11 @@ impl Screen {
         } = msg;
         let named = !name.is_empty();
         let name_row_top = top;
-        let bubble_top = if named { top + NAME_ROW_H } else { top };
+        let bubble_top = if named {
+            top + NAME_ROW_H + NAME_ROW_GAP
+        } else {
+            top
+        };
         let bubble = message_rect(layout, bubble_top, lines, mine, !ts.is_empty() && !named);
         Self::bubble(d, bubble, if mine { BUBBLE_ME } else { BUBBLE_THEM });
         let mut baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
@@ -2344,7 +2354,7 @@ mod tests {
             );
             assert_eq!(
                 message_height(lines, true),
-                bubble_height(lines) + NAME_ROW_H,
+                bubble_height(lines) + NAME_ROW_H + NAME_ROW_GAP,
                 "named height (lines={lines})"
             );
         }
@@ -2393,28 +2403,34 @@ mod tests {
 
     /// The name row's baseline centres the 9 px glyph box in the 12 px row — the same
     /// centring rule the header and dropdown rows use — and the row sits entirely inside
-    /// the message's flow height, above the bubble.
+    /// the message's flow height, above the bubble, with a bubble gap of air between
+    /// them (bench: flush read as one slab).
     #[test]
     fn the_name_row_fits_above_the_bubble() {
+        assert_eq!(
+            NAME_ROW_GAP, BUBBLE_GAP,
+            "the row breathes like the bubbles"
+        );
         let top = CHAT.log.y + BUBBLE_MARGIN;
         let baseline = top + (NAME_ROW_H - BODY_H) / 2 + BODY_ASCENT;
         // The glyph's ink spans baseline-7..baseline (BODY_ASCENT = 7 of the 9 px box);
         // both ends must stay inside the name row.
         assert!(baseline - BODY_ASCENT >= top, "ink above the name row");
         assert!(baseline <= top + NAME_ROW_H, "ink below the name row");
-        // The bubble starts below the row and ends exactly at the message's flow height
-        // (the air below is the flow's `BUBBLE_GAP`, added by the caller — Talk::h()).
+        // The bubble starts a gap below the row and ends exactly at the message's flow
+        // height (the air between messages is the flow's `BUBBLE_GAP`, added by the
+        // caller — Talk::h()).
         let lines = wrap_text("ok", CHAT.wrap_limit(false));
-        let bubble = message_rect(&CHAT, top + NAME_ROW_H, &lines, false, false);
+        let bubble = message_rect(&CHAT, top + NAME_ROW_H + NAME_ROW_GAP, &lines, false, false);
         assert_eq!(
             bubble.y,
-            top + NAME_ROW_H,
+            top + NAME_ROW_H + NAME_ROW_GAP,
             "bubble does not start below the row"
         );
         assert_eq!(
             bubble.bottom(),
             top + message_height(lines.len(), true),
-            "the flow height does not match name row + bubble"
+            "the flow height does not match name row + gap + bubble"
         );
     }
 }
