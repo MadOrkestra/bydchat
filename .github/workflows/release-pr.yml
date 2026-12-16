@@ -1,0 +1,46 @@
+# The release PR: opened and kept current by every push to main, released only by a
+# human merge. See .github/scripts/release-pr.sh and docs/releases.md.
+#
+# Not automatic-cutting on purpose: this workflow only ever writes to `release/next`
+# and its PR. The actual tag, image build and GitHub release happen in
+# release-publish.yml when that PR is merged.
+#
+# The concurrency group is shared with release-publish.yml so the two workflows that
+# fire on the same push to main queue instead of interleaving.
+
+name: release-pr
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # `rust-toolchain.toml` pins channel "esp", which a runner does not have; `cargo
+  # update -w --offline` below must run on stable (see ci.yml for the same trap).
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  release-pr:
+    name: open or update the release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `git describe --tags` needs the tags, and the changelog summarises whole
+          # ranges: a shallow clone would silently cut the range short.
+          fetch-depth: 0
+
+      - name: open or update the release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-pr.sh
