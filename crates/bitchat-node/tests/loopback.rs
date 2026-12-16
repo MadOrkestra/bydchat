@@ -2459,3 +2459,67 @@ fn a_sync_request_is_a_known_event_whose_payload_travels_in_out() {
     assert_eq!(parsed.m, 4096);
     assert_eq!(bob.stats().sync_requests, 1);
 }
+
+/// The USERS list builder (#74): a tabled peer is a user, ourselves never is, and the
+/// online/seen verdict follows the same 30 s window the header count uses. `order_users`
+/// puts online users first, then nicknames ascending.
+#[test]
+fn users_lists_discovered_peers_with_presence_and_order_users_sorts_them() {
+    use bitchat_node::{User, order_users};
+
+    let mut alice = node(0x91, "carol");
+    let mut bob = node(0x92, "bob");
+    let mut carol = node(0x93, "alice");
+
+    // alice and carol announce; bob tables them. alice's announce is fresh, carol's is stale.
+    let mut frame = [0u8; 256];
+    let mut preimage = [0u8; bitchat_proto::signing::MAX_PREIMAGE_LEN];
+    let n = alice
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    let mut out = [0u8; 256];
+    deliver(&mut bob, &frame[..n], 0xB2, &mut out);
+    let n = carol
+        .announce(1_000, &mut preimage, &mut frame)
+        .expect("announce");
+    deliver_at(&mut bob, &frame[..n], 1_000, 0xB2, &mut out);
+
+    let users: std::vec::Vec<User> = bob.users(1_000 + 31_000).collect();
+    assert_eq!(users.len(), 2, "both tabled peers are users");
+    assert!(
+        users.iter().all(|u| u.id != bob.peer_id()),
+        "bob never lists himself"
+    );
+    // At 31 s past, carol("alice") announced at t=1000 → stale; alice("carol") too.
+    // A fresh round of announces for one of them flips just that one back to online.
+    let n = alice
+        .announce(1_000 + 31_000, &mut preimage, &mut frame)
+        .expect("announce");
+    deliver_at(&mut bob, &frame[..n], 1_000 + 31_000, 0xB2, &mut out);
+    let mut users: std::vec::Vec<User> = bob.users(1_000 + 31_000).collect();
+    let carol_online = users
+        .iter()
+        .find(|u| u.nickname == b"carol")
+        .unwrap()
+        .online;
+    let alice_online = users
+        .iter()
+        .find(|u| u.nickname == b"alice")
+        .unwrap()
+        .online;
+    assert!(
+        carol_online,
+        "alice's node, nicknamed carol, just announced"
+    );
+    assert!(
+        !alice_online,
+        "carol's node, nicknamed alice, last announced 31 s ago"
+    );
+
+    order_users(&mut users);
+    assert_eq!(users[0].nickname, b"carol", "online first");
+    assert_eq!(
+        users[1].nickname, b"alice",
+        "then the seen ones, by nickname"
+    );
+}
