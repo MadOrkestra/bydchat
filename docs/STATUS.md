@@ -1,5 +1,26 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-16 (session: releases automated, Dependabot on, #83 closed,
+v0.2.0 cut). **#83 closed** by PR #150: root `README.md` is the user front page, root
+`USAGE.md` is the public flash/usage guide, `docs/README.md` is the developer handbook
+(getting started / hardware and pins / bins / crates / testing / protocol), root
+`LICENSE` = MIT OR Apache-2.0. **v0.2.0, the first tagged release, is cut** (PR #151,
+tag on `e8e3119`, GitHub release with `.bin` + `.elf`, image 843,216 / 4,128,768 =
+20.42 %; the banner prints `firmware=v…` now) — **not yet bench-verified on the tagged
+build; flash it and confirm banner + radio before announcing.** **The release flow is
+automated** (PR #153 + the #155 fix): every push to `main` opens/updates the
+`release/next` PR (changelog from PR titles, beta semver bump), merging it tags and
+publishes — full detail in `docs/releases.md`. **One owner step pending:** the first
+live `release-pr` run built and pushed `release/next` correctly but could not create the
+PR — GitHub blocks GITHUB_TOKEN PR creation until Settings → Actions → General →
+"Allow GitHub Actions to create and approve pull requests" is on (the sandbox token
+cannot flip it); the next merge to `main` (or a `release-pr` rerun) will then open the
+0.3.0 PR, whose content is already proven on the pushed branch. **Dependabot** is live
+(cargo + github-actions, weekly, minor+patch grouped) and already opened #154
+(actions/checkout 4 → 7 — a major, needs the firmware job green). **#152** tracks the
+product rename to **bydchat** (repo, `p5` → `bydchat` binary, banner, docs; the
+`bitchat-*` protocol crates keep their names).
+
 **Last updated:** 2026-12-17 (**#83 in progress**: the docs split, on branch
 `docs/83-split-docs-license`). The repository now has two audiences, restructured after
 owner feedback the same day: the root `README.md` is **the end user's front page** (what
