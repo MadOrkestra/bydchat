@@ -3379,7 +3379,16 @@ static SYNC_ANSWERED_AT: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new
 /// handshake is in flight it ignores our message 1 and we answer its message 1 instead —
 /// both paths converge on one session. The NoSession/DecryptFailed trigger in the `0x11`
 /// handler remains as the backstop (`docs/bringup-log.md` §6v).
-const INITIATE_XX: bool = true;
+/// Lazy session establishment (#76, owner decision 2026-12-16): **false** by default —
+/// the board no longer opens XX with every peer it meets, only with peers it has private
+/// traffic for (the send path and the outbox sweep request it through
+/// [`maybe_begin_xx`]). Upstream does the same (`sendOrQueueNoisePayload`: no session →
+/// enqueue + initiate), and the pro-active dial burned the phone's shared handshake rate
+/// budget (10/min per peer, 30/min global) on bystanders the user never messages. A
+/// session with a peer who never sends and never receives from us never exists — that is
+/// the point. Flipped to `true` only for a bench experiment; the peer-id tie-break below
+/// still applies when it is.
+const INITIATE_XX: bool = false;
 
 /// Whether *we* dial `peer`, or wait to be dialled.
 ///
@@ -5941,6 +5950,14 @@ fn outbox_sweep() {
         };
         let fresh = sent_id == [0u8; 16];
         let id = if fresh { next_message_id() } else { sent_id };
+        // Lazy sessions (#76): a parked DM that has never left and whose peer has no
+        // session IS the private traffic that justifies a handshake — ask for one before
+        // the seal attempt (which would just fail NoSession again). The retry gap and the
+        // session-just-up flush make this a once-per-5 s nudge, not a flood; the DM
+        // itself leaves when `established` fires.
+        if fresh {
+            maybe_begin_xx(peer, link);
+        }
         if outbox_try_one(peer, &text[..len], &id, link) {
             outbox_with(|slots| {
                 if let Some(entry) = slots[at].as_mut().filter(|e| e.peer == peer) {
@@ -5949,6 +5966,61 @@ fn outbox_sweep() {
                 }
             });
         }
+    }
+}
+
+/// Lazy session establishment's engine (#76): open XX to `peer` on `link` when the send
+/// path (or the sweep) first has traffic for a peer we hold no session with. The same
+/// gates as the 0x11-triggered dial: the dev-seed refusal (#23), a synced clock (an
+/// uptime-stamped message 1 is dropped by a stock peer), and the shared handshake retry
+/// gap — so a lazy dial cannot flood a peer that is not answering. The message-1 frame
+/// leaves through the ordinary outbound queue on `link`; when the session completes, the
+/// session-just-up path flushes the parked DM that asked for it. Returns true when a
+/// handshake was actually started.
+fn maybe_begin_xx(peer: [u8; 8], link: LinkId) -> bool {
+    if node(|n| n.session(&peer).is_some()).unwrap_or(true) {
+        return false;
+    }
+    if dev_seed_identity() {
+        return false;
+    }
+    if !CLOCK.with(|c| c.synced()) {
+        return false;
+    }
+    let due = HANDSHAKE_RETRY.with(|last| match *last {
+        None => true,
+        Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
+    });
+    if !due {
+        return false;
+    }
+    let mut ephemeral = [0u8; 32];
+    Rng::new().read(&mut ephemeral);
+    let mut frame = [0u8; OUT_BUF];
+    match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), &mut frame)) {
+        Some(Ok(len)) => {
+            HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
+            if queue_outbound(link, peer, &frame[..len]) {
+                p5!(
+                    "lazy: no session with {:02x?} — XX message 1 queued on the {} link (#76)",
+                    peer,
+                    link.label()
+                );
+                true
+            } else {
+                p5!("lazy: the outbound slot is busy — the XX waits for the sweep");
+                false
+            }
+        }
+        Some(Err(e)) => {
+            p5!(
+                "lazy: could not start XX with {:02x?}: {:?} — the sweep retries",
+                peer,
+                e
+            );
+            false
+        }
+        None => false,
     }
 }
 
@@ -5996,11 +6068,14 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
             }
         }
         Err(e) => {
-            // A link without a session: park (#80) — the session-up flush or the sweep
-            // re-seals and sends once the session exists.
+            // A link without a session: park (#80) — and, lazy sessions (#76), START the
+            // handshake now: the link is up, this DM is the private traffic that justifies
+            // it, and the session-just-up flush sends the parked text the moment the XX
+            // completes. Upstream's sendOrQueueNoisePayload is exactly this shape.
             outbox_park(peer, text, [0u8; 16], 0);
+            maybe_begin_xx(peer, link);
             p5!(
-                "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox (#80)",
+                "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox, XX requested (#76)",
                 peer,
                 e
             );

@@ -61,6 +61,9 @@ pub struct Session {
     /// the frame goes, the session stays. On an old session the same failure means the
     /// peer's epoch really changed and the session must be dropped and re-handshaked.
     established_at: u64,
+    /// Monotonic clock of the last successful seal or open — what "stalest" means for the
+    /// session table's eviction (#76). `0` until the first use after establishment.
+    last_used_ms: u64,
 }
 
 impl Session {
@@ -71,6 +74,7 @@ impl Session {
             peer: bitchat_proto::peer_id::peer_id(&remote_static),
             transport,
             established_at: 0,
+            last_used_ms: 0,
         }
     }
 
@@ -111,6 +115,23 @@ impl Session {
     /// it because a desynchronised counter would silently drop every later message.
     pub fn open(&mut self, ciphertext: &[u8], ad: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         Ok(self.transport.decrypt(ciphertext, ad, out)?)
+    }
+
+    /// Stamp the session as used at monotonic `now_ms` (#76) — the node calls this after
+    /// every successful seal/open it knows the clock for; the session itself cannot (its
+    /// caller owns the clock). `stamp_established` seeds the floor so a session that has
+    /// never carried traffic still has an eviction age.
+    pub fn stamp_used(&mut self, now_ms: u64) {
+        self.last_used_ms = now_ms.max(self.last_used_ms);
+    }
+
+    /// The monotonic clock of the last use, or establishment when never used (#76).
+    pub fn last_used(&self) -> u64 {
+        if self.last_used_ms != 0 {
+            self.last_used_ms
+        } else {
+            self.established_at
+        }
     }
 
     /// Next nonce each way. Diagnostics and tests only.

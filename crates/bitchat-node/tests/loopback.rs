@@ -2523,3 +2523,88 @@ fn users_lists_discovered_peers_with_presence_and_order_users_sorts_them() {
         "then the seen ones, by nickname"
     );
 }
+
+/// Session-table overflow evicts the STALEST session, never an arbitrary live one (#76).
+/// Four peers fill the table; peers 1–3 stay in use; a fifth handshake must evict peer 0
+/// (unused since establishment) and keep 1–3.
+#[test]
+fn overflow_evicts_the_stalest_session_not_the_first_slot() {
+    let mut bob = node(0xA0, "bob");
+    let mut peers = [
+        node(0xA1, "p1"),
+        node(0xA2, "p2"),
+        node(0xA3, "p3"),
+        node(0xA4, "p4"),
+        node(0xA5, "p5"),
+    ];
+    for (i, peer) in peers.iter_mut().enumerate() {
+        handshake(peer, &mut bob);
+        assert!(
+            bob.session(&peer.peer_id()).is_some(),
+            "peer {} handshaked",
+            i
+        );
+    }
+    assert_eq!(bob.session_count(), 4, "the table is full");
+
+    // Peers 1-3 carry traffic; peer 0 (p1) stays silent since its handshake.
+    let mut out = [0u8; 256];
+    for peer in peers.iter().skip(1).take(3) {
+        bob.send_private(
+            &peer.peer_id(),
+            inner::TYPE_PRIVATE_MESSAGE,
+            b"still talking",
+            7,
+            1_766_000_000_000,
+            &mut out,
+        )
+        .expect("seal");
+    }
+
+    // The fifth handshake evicts p1 — the only peer never used.
+    let p1 = peers[0].peer_id();
+    handshake(&mut peers[4], &mut bob);
+    assert!(
+        bob.session(&p1).is_none(),
+        "the stalest session (p1, never used) was evicted"
+    );
+    for peer in peers.iter().skip(1).take(3) {
+        assert!(
+            bob.session(&peer.peer_id()).is_some(),
+            "a live session survived the eviction"
+        );
+    }
+    assert!(
+        bob.session(&peers[4].peer_id()).is_some(),
+        "the newcomer is in"
+    );
+}
+
+/// A re-handshake with a peer WE already hold must replace that peer's session — never
+/// evict anyone else's, however full the table is (#76's "re-handshake doesn't evict
+/// active" case, which the old first-slot rule broke when the re-handshaking peer was
+/// not in slot 0).
+#[test]
+fn a_rehandshake_replaces_its_own_session_and_evicts_nobody() {
+    let mut bob = node(0xB0, "bob");
+    let mut peers = [
+        node(0xB1, "p1"),
+        node(0xB2, "p2"),
+        node(0xB3, "p3"),
+        node(0xB4, "p4"),
+    ];
+    for peer in peers.iter_mut() {
+        handshake(peer, &mut bob);
+    }
+    // p3 re-handshakes (its session went stale on ITS side, say): the replacement must
+    // take p3's own slot — the table is full, but nothing else may be evicted.
+    handshake(&mut peers[2], &mut bob);
+    assert_eq!(bob.session_count(), 4, "still full, still four peers");
+    assert!(bob.session(&peers[0].peer_id()).is_some());
+    assert!(bob.session(&peers[1].peer_id()).is_some());
+    assert!(
+        bob.session(&peers[2].peer_id()).is_some(),
+        "p3's replacement is in"
+    );
+    assert!(bob.session(&peers[3].peer_id()).is_some());
+}
