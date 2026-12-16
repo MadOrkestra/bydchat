@@ -2278,6 +2278,30 @@ fn peer_display_label(id: [u8; 8]) -> alloc::string::String {
     }
 }
 
+/// The bare display name of a peer, for the sender row above a bubble (#159): the name
+/// cache, then the live peer table, then a short id form — the same `=XXXX` shape the
+/// room list uses for an unnamed group, never an empty string and never "[c0, …]"
+/// array debug output. Callers that want the `@`-prefixed label use
+/// [`peer_display_label`].
+fn peer_display_name(id: [u8; 8]) -> alloc::string::String {
+    let cached = KNOWN_PEERS.with(|slots| {
+        slots.iter().flatten().find(|p| p.id == id).and_then(|p| {
+            (p.nick_len > 0)
+                .then(|| alloc::string::String::from_utf8_lossy(&p.nick[..p.nick_len]).into_owned())
+        })
+    });
+    let nick = cached.or_else(|| {
+        node(|n| {
+            n.peers().find(|(pid, _)| *pid == id).and_then(|(_, nick)| {
+                (!nick.is_empty())
+                    .then(|| alloc::string::String::from_utf8_lossy(nick).into_owned())
+            })
+        })
+        .flatten()
+    });
+    nick.unwrap_or_else(|| alloc::format!("={:02X}{:02X}", id[0], id[1]))
+}
+
 /// Is this DM already a row of the conversation list? (Live peers and offline favourites
 /// are listed before the recents walk, which must not repeat them.)
 fn dm_listed(out: &[(Target, alloc::string::String, alloc::string::String)], id: &[u8; 8]) -> bool {
@@ -4633,6 +4657,12 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             // A decrypted private group message (frame 0x25): the content is in `out[..len]`.
             let mut text = [0u8; TEXT_LOG];
             let n = sanitise(&out[..len], &mut text);
+            // The inner payload names its author (#159): the signature over it is verified,
+            // and the name cache is display-only — so the self-reported nickname is kept
+            // against the frame's sender id and survives in the NVS log like any announce.
+            // This is what lets a two-hop group sender's name row resolve even when we
+            // have never received that peer's announce.
+            peer_name_note(from, &nickname[..nickname_len]);
             ui_push(Target::Group(group_id), from, &text[..n]);
             p5!(
                 "group: from={:02x?} group={:02x?} nick=\"{}\" text=\"{}\"",
@@ -6912,7 +6942,18 @@ fn ui_draw_log(
             .iter()
             .map(alloc::string::String::as_str)
             .collect();
-        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+        Screen::draw_log_message(
+            display,
+            layout,
+            y,
+            cyd_ui::LogMessage {
+                lines: &lines,
+                mine: talk.mine,
+                status: talk.status,
+                ts: &talk.ts,
+                name: &talk.name,
+            },
+        );
         y += talk.h();
     }
     (talks.len() - start, _extent)
@@ -7018,6 +7059,7 @@ fn rank_talk(
             status: talk.status,
             ts: alloc::string::String::clone(&talk.ts),
             lines: talk.lines.clone(),
+            name: alloc::string::String::clone(&talk.name),
         })
     }
 }
@@ -7150,7 +7192,18 @@ fn ui_draw_log_scrolled(
             .iter()
             .map(alloc::string::String::as_str)
             .collect();
-        Screen::draw_log_message(display, layout, y, &lines, talk.mine, talk.status, &talk.ts);
+        Screen::draw_log_message(
+            display,
+            layout,
+            y,
+            cyd_ui::LogMessage {
+                lines: &lines,
+                mine: talk.mine,
+                status: talk.status,
+                ts: &talk.ts,
+                name: &talk.name,
+            },
+        );
         y += talk.h();
     }
     // The deepest scroll is the window anchored at the OLDEST message — the first page's
@@ -7391,12 +7444,20 @@ struct Talk {
     status: u8,
     ts: alloc::string::String,
     lines: alloc::vec::Vec<alloc::string::String>,
+    /// The sender's display name for the name row above the bubble (#159): resolved once
+    /// per line at build time (peer-name cache → live table → short id form), empty for
+    /// DMs — the conversation header already names that peer. Set here rather than at
+    /// draw time so every painter (full tail, scrolled window, one-row append) shows the
+    /// same attribution from the same build, and so heights are a pure function of one
+    /// line — no adjacency, no window-boundary cases.
+    name: alloc::string::String,
 }
 
 impl Talk {
-    /// Height the message occupies in the log's flow: the bubble plus the air below it.
+    /// Height the message occupies in the log's flow: the bubble plus the air below it,
+    /// plus the name row when the message carries one (#159).
     fn h(&self) -> i32 {
-        cyd_ui::bubble_height(self.lines.len()) + cyd_ui::BUBBLE_GAP
+        cyd_ui::message_height(self.lines.len(), !self.name.is_empty()) + cyd_ui::BUBBLE_GAP
     }
 }
 
@@ -7418,12 +7479,18 @@ fn line_to_talk(slot: &UiLine, layout: &cyd_ui::Layout, selected: Target, ours: 
     };
     let raw = alloc::string::String::from_utf8_lossy(&slot.text[..slot.len]).into_owned();
     // #62: public bubbles carry the sender's name; the HH:MM stamp moved out of the
-    // bubble to the opposite screen edge (#68 follow-up).
+    // bubble to the opposite screen edge (#68 follow-up). #159 replaces the in-text
+    // `@name` prefix with a name row above the bubble in every multi-party conversation
+    // (public, channel, group): the name is resolved once here, the stamp moves onto
+    // that row, and the bubble wraps at the full width.
     let mine = slot.peer == ours;
-    let mut text = raw;
-    if selected == Target::Public && !mine {
-        text = alloc::format!("@{} {}", peer_label(slot.peer), text);
-    }
+    let multi = !matches!(selected, Target::Dm(_));
+    let name = if multi {
+        peer_display_name(slot.peer)
+    } else {
+        alloc::string::String::new()
+    };
+    let text = raw;
     let ts = if slot.ts > 0 {
         let secs = slot.ts as u64;
         alloc::format!("{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60)
@@ -7439,13 +7506,16 @@ fn line_to_talk(slot: &UiLine, layout: &cyd_ui::Layout, selected: Target, ours: 
     // on every line, so no bubble can reach across and overlap the stamp. A
     // message of ours that carries a receipt mark reserves the checkmark's room
     // too: the mark sits beside the stamp at the screen edge (#96), so the
-    // stamp+check block and the right-aligned bubble can never overlap.
-    let mark_w = if mine && status > 0 {
+    // stamp+check block and the right-aligned bubble can never overlap. A named
+    // message (#159) carries neither stamp nor mark beside its bubble — both live
+    // on the name row — so it wraps at the full width.
+    let named = !name.is_empty();
+    let mark_w = if mine && status > 0 && !named {
         cyd_ui::RECEIPT_CHECK_W + cyd_ui::RECEIPT_MARK_GAP
     } else {
         0
     };
-    let limit = (layout.wrap_limit(!ts.is_empty()) - mark_w).max(20);
+    let limit = (layout.wrap_limit(!ts.is_empty() && !named) - mark_w).max(20);
     let lines = cyd_ui::wrap_text(&text, limit)
         .into_iter()
         .map(alloc::borrow::ToOwned::to_owned)
@@ -7455,6 +7525,7 @@ fn line_to_talk(slot: &UiLine, layout: &cyd_ui::Layout, selected: Target, ours: 
         status,
         ts,
         lines,
+        name,
     }
 }
 
@@ -7965,10 +8036,13 @@ async fn ui_loop(
                             &mut display,
                             &layout,
                             top,
-                            &lines,
-                            talk.mine,
-                            talk.status,
-                            &talk.ts,
+                            cyd_ui::LogMessage {
+                                lines: &lines,
+                                mine: talk.mine,
+                                status: talk.status,
+                                ts: &talk.ts,
+                                name: &talk.name,
+                            },
                         );
                         shown = (count + 1, ext);
                         p5!("ui: one-message append repaint (new message in the open chat)");

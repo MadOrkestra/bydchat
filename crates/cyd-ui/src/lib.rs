@@ -126,6 +126,20 @@ pub const BUBBLE_INSET: i32 = BUBBLE_GAP / 2;
 /// stamps live outside the bubbles, aligned to the screen edge opposite the bubble).
 pub const TS_GAP: i32 = 6;
 
+/// Height of the sender-name row above a bubble in a multi-party conversation (#159):
+/// the body face's in-bubble line pitch (11 px). The row carries the name at the
+/// bubble's edge and the `HH:MM` stamp + receipt check at the opposite edge, which is
+/// why a named message's bubble itself wraps at the full width — nothing shares the
+/// bubble's rows any more.
+pub const NAME_ROW_H: i32 = LINE_IN;
+
+/// Height one message occupies in the log's flow: the bubble plus, when the message
+/// carries a sender-name row (#159), that row. Air below is the caller's (`BUBBLE_GAP`
+/// is added by the flow, not here) — same convention as [`bubble_height`].
+pub const fn message_height(lines: usize, named: bool) -> i32 {
+    bubble_height(lines) + if named { NAME_ROW_H } else { 0 }
+}
+
 /// Pitch of the text inside a bubble. The old grid pitch (21 px) read as double-spaced
 /// (bench, #68 follow-up); 13 px was better but still loose on the glass (bench, second
 /// pass: "line height is still pretty high"). 11 px = 7 px ink + 4 px air, 1.2×.
@@ -949,6 +963,23 @@ fn text_right<D: DrawTarget<Color = Rgb565>>(
 // ---------------------------------------------------------------- drawing
 /// Draws regions of the chat screen into any `embedded-graphics` target. Every method paints
 /// exactly its own rect, so the caller only has to decide *which* rects changed.
+/// One message's draw inputs ([`Screen::draw_log_message`]). A struct, not eight
+/// arguments: the sender-name row (#159) pushed the function past clippy's argument
+/// ceiling — the same shape `SealInput` solved in `bitchat-node`.
+pub struct LogMessage<'a> {
+    /// The message's text, already wrapped by the caller at the budget the caller chose
+    /// (full width when named — see [`NAME_ROW_H`] — stamp-capped otherwise).
+    pub lines: &'a [&'a str],
+    /// Ours (right-hung) or theirs (left-hung).
+    pub mine: bool,
+    /// Receipt state 0–3 (#96); only our own DMs carry one.
+    pub status: u8,
+    /// The `HH:MM` stamp, empty when the clock was unsynced at arrival (#62).
+    pub ts: &'a str,
+    /// The sender's display name; **empty in DMs** — the header names that peer (#159).
+    pub name: &'a str,
+}
+
 pub struct Screen;
 
 impl Screen {
@@ -1276,31 +1307,48 @@ impl Screen {
         d: &mut D,
         layout: &Layout,
         top: i32,
-        lines: &[&str],
-        mine: bool,
-        status: u8,
-        ts: &str,
+        msg: LogMessage<'_>,
     ) {
-        let bubble = message_rect(layout, top, lines, mine, !ts.is_empty());
+        // A named message (#159) carries a sender row above its bubble: the name at the
+        // bubble's own edge, the stamp and the receipt check at the opposite edge, both
+        // on the name row's baseline. The bubble starts below the row and wraps at the
+        // full width — nothing shares its rows any more. An unnamed message (a DM: the
+        // conversation header already names the peer) renders exactly as before, stamp
+        // and mark beside the bubble's first text line.
+        let LogMessage {
+            lines,
+            mine,
+            status,
+            ts,
+            name,
+        } = msg;
+        let named = !name.is_empty();
+        let name_row_top = top;
+        let bubble_top = if named { top + NAME_ROW_H } else { top };
+        let bubble = message_rect(layout, bubble_top, lines, mine, !ts.is_empty() && !named);
         Self::bubble(d, bubble, if mine { BUBBLE_ME } else { BUBBLE_THEM });
         let mut baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
         for line in lines {
             text_at(d, bubble.x + BUBBLE_PAD, baseline, line, FG);
             baseline += LINE_IN;
         }
+        // The stamp's baseline: the name row's when the message is named (the stamp and
+        // the check live there, not beside the bubble), the first text line's otherwise.
+        let stamp_baseline = if named {
+            name_row_top + (NAME_ROW_H - BODY_H) / 2 + BODY_ASCENT
+        } else {
+            bubble.y + BUBBLE_PAD + BODY_ASCENT
+        };
         if !ts.is_empty() {
-            // The stamp shares the message's first text line's baseline — so its top
-            // margin equals the text's (BUBBLE_PAD, bench: "the margin above the stamp
-            // should be the same as the bubble's top margin") — at the screen edge
-            // opposite the bubble.
-            let line_baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
+            // The stamp sits at the screen edge opposite the bubble, on the same
+            // baseline as the text it belongs to (or the name row's, above).
             if mine {
-                text_at(d, layout.log.x + BUBBLE_MARGIN, line_baseline, ts, DIM);
+                text_at(d, layout.log.x + BUBBLE_MARGIN, stamp_baseline, ts, DIM);
             } else {
                 text_right(
                     d,
                     layout.log.right() - BUBBLE_MARGIN,
-                    line_baseline,
+                    stamp_baseline,
                     ts,
                     DIM,
                 );
@@ -1309,15 +1357,44 @@ impl Screen {
         // The receipt mark lives next to the timestamp, outside the bubble (#96): one
         // checkmark, the colour carrying the state — dark grey sent, white delivered,
         // green read. It sits where the stamp is, even when the stamp itself is absent
-        // (unsynced clock): same edge, same first-line baseline.
+        // (unsynced clock): same edge, same baseline.
         if mine && status > 0 {
-            let mark_baseline = bubble.y + BUBBLE_PAD + BODY_ASCENT;
             let mark_x = if ts.is_empty() {
                 layout.log.x + BUBBLE_MARGIN
             } else {
                 layout.log.x + BUBBLE_MARGIN + measure(ts) + RECEIPT_MARK_GAP
             };
-            Self::draw_receipt(d, mark_x, mark_baseline, status);
+            Self::draw_receipt(d, mark_x, stamp_baseline, status);
+        }
+        if named {
+            // The name takes what the opposite-edge stamp block leaves: name and stamp
+            // share the 12 px row, so the name elides by measurement into the room
+            // between the bubble's edge and the stamp's — never under it (§3: elide by
+            // measurement, not by index).
+            let stamp_w = if ts.is_empty() {
+                0
+            } else {
+                measure(ts)
+                    + if mine && status > 0 {
+                        RECEIPT_MARK_GAP + RECEIPT_CHECK_W
+                    } else {
+                        0
+                    }
+                    + TS_GAP
+            };
+            let avail = layout.log.w - 2 * BUBBLE_MARGIN - stamp_w;
+            let (shown, _) = elide(name, avail.max(20));
+            if mine {
+                text_right(
+                    d,
+                    layout.log.right() - BUBBLE_MARGIN,
+                    stamp_baseline,
+                    shown,
+                    DIM,
+                );
+            } else {
+                text_at(d, layout.log.x + BUBBLE_MARGIN, stamp_baseline, shown, DIM);
+            }
         }
     }
 
@@ -2250,5 +2327,94 @@ mod tests {
             "the header is the way back, not a row"
         );
         assert_eq!(settings_hit(120, PANEL_H - 2), None, "below the last row");
+    }
+
+    // ------------------------------------------------------------------ #159
+
+    /// A named message's flow height is the bubble plus exactly one name row; an
+    /// unnamed message's height is the bubble alone — the DM path's geometry must not
+    /// move because group/public conversations grew a row (#159).
+    #[test]
+    fn message_height_adds_the_name_row() {
+        for lines in 1..4 {
+            assert_eq!(
+                message_height(lines, false),
+                bubble_height(lines),
+                "unnamed height changed (lines={lines})"
+            );
+            assert_eq!(
+                message_height(lines, true),
+                bubble_height(lines) + NAME_ROW_H,
+                "named height (lines={lines})"
+            );
+        }
+        assert_eq!(NAME_ROW_H, LINE_IN, "the name row is one body line pitch");
+    }
+
+    /// A named message's bubble wraps at the full width — the stamp and the receipt
+    /// check live on the name row, so the bubble's width cap is the unnamed budget, and
+    /// strictly wider than the stamp-capped one a DM message of the same text gets.
+    #[test]
+    fn named_bubbles_wrap_wider_than_stamp_capped_ones() {
+        let text = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        let full = wrap_text(text, CHAT.wrap_limit(false));
+        let stamped = wrap_text(text, CHAT.wrap_limit(true));
+        let named_bubble = message_rect(&CHAT, 0, &full, false, false);
+        let dm_bubble = message_rect(&CHAT, 0, &stamped, false, true);
+        assert!(
+            named_bubble.w >= dm_bubble.w,
+            "a named bubble must not be narrower than a stamp-capped one"
+        );
+        assert!(named_bubble.right() <= CHAT.log.right());
+        assert!(named_bubble.x >= CHAT.log.x);
+    }
+
+    /// The name row's budget: a name as long as the row elides by measurement into the
+    /// room between the bubble's edge and the opposite-edge stamp block — it never runs
+    /// under the stamp, and the elided form never empties out.
+    #[test]
+    fn long_sender_names_elide_clear_of_the_stamp() {
+        let ts = "14:03";
+        let stamp_w = measure(ts) + TS_GAP;
+        let avail = CHAT.log.w - 2 * BUBBLE_MARGIN - stamp_w;
+        assert!(avail > 20, "no room left for a name at all: {avail}");
+        for name in ["c1", "anon3095", "a-very-long-nickname-indeed-yes"] {
+            let (shown, elided) = elide(name, avail);
+            assert!(!shown.is_empty(), "elision emptied the name");
+            assert!(
+                measure(shown) <= avail,
+                "name runs under the stamp: {shown}"
+            );
+            if !elided {
+                assert_eq!(shown, name);
+            }
+        }
+    }
+
+    /// The name row's baseline centres the 9 px glyph box in the 12 px row — the same
+    /// centring rule the header and dropdown rows use — and the row sits entirely inside
+    /// the message's flow height, above the bubble.
+    #[test]
+    fn the_name_row_fits_above_the_bubble() {
+        let top = CHAT.log.y + BUBBLE_MARGIN;
+        let baseline = top + (NAME_ROW_H - BODY_H) / 2 + BODY_ASCENT;
+        // The glyph's ink spans baseline-7..baseline (BODY_ASCENT = 7 of the 9 px box);
+        // both ends must stay inside the name row.
+        assert!(baseline - BODY_ASCENT >= top, "ink above the name row");
+        assert!(baseline <= top + NAME_ROW_H, "ink below the name row");
+        // The bubble starts below the row and ends exactly at the message's flow height
+        // (the air below is the flow's `BUBBLE_GAP`, added by the caller — Talk::h()).
+        let lines = wrap_text("ok", CHAT.wrap_limit(false));
+        let bubble = message_rect(&CHAT, top + NAME_ROW_H, &lines, false, false);
+        assert_eq!(
+            bubble.y,
+            top + NAME_ROW_H,
+            "bubble does not start below the row"
+        );
+        assert_eq!(
+            bubble.bottom(),
+            top + message_height(lines.len(), true),
+            "the flow height does not match name row + bubble"
+        );
     }
 }

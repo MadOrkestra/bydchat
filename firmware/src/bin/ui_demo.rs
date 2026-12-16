@@ -220,7 +220,18 @@ fn paint_all(
         // Every demo message carries its stamp so both placements (ours: left edge,
         // theirs: right edge) are visible on the glass. One message per bubble: the demo
         // log does not wrap.
-        Screen::draw_log_message(display, layout, y, &[line], log.mine[i], 0, "12:34");
+        Screen::draw_log_message(
+            display,
+            layout,
+            y,
+            cyd_ui::LogMessage {
+                lines: &[line],
+                mine: log.mine[i],
+                status: 0,
+                ts: "12:34",
+                name: "",
+            },
+        );
         y += bubble_height(1) + BUBBLE_GAP;
     }
     // The caret blinks in both modes: it is the only cue that the strip is an input.
