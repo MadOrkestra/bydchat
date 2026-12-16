@@ -817,6 +817,11 @@ static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 /// user is browsing, not reading the chat underneath — an arrival there is not a read.
 static DROPDOWN_OPEN: AtomicBool = AtomicBool::new(false);
 
+/// Whether the open dropdown panel is the USERS list (#74) rather than the rooms list.
+/// Purely a draw/hit-test discriminator — the arrival path's presence rule is
+/// [`DROPDOWN_OPEN`]'s job either way.
+static USERS_OPEN: AtomicBool = AtomicBool::new(false);
+
 /// Whether `target`'s conversation is on screen right now, with nothing covering it
 /// (#75, #88): selected, no settings screen, no dropdown. This is the whole presence
 /// condition — no touch-latch, no time window (#88): the #85 latch ("any tap anywhere
@@ -837,6 +842,11 @@ fn screen_viewing(target: Target) -> bool {
 struct DrawnDropdown {
     items: usize,
     band: core::ops::Range<i32>,
+    /// Which panel this is: the rooms list (false) or the USERS list (#74). The hit test's
+    /// row semantics differ (BACK + users vs rooms + USERS + SETTINGS), and they must come
+    /// from the drawn panel, not the current flag — the flag can flip between draw and tap,
+    /// and #73's lesson is that the drawn geometry is the authority.
+    users: bool,
 }
 
 static DRAWN_DROPDOWN: NonReentrantMutex<Option<DrawnDropdown>> = NonReentrantMutex::new(None);
@@ -6655,6 +6665,10 @@ fn ui_draw(
 /// by construction (#73).
 fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
     use cyd_ui::{Item, Screen};
+    if USERS_OPEN.load(Ordering::Relaxed) {
+        ui_draw_users_panel(display, layout);
+        return;
+    }
     let selected = SELECTED.with(|s| *s);
     let list = rooms();
     let mut items: alloc::vec::Vec<Item> = list
@@ -6663,7 +6677,9 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_
             Item::new(label.as_str(), detail.as_str()).with_unread(unread_for(*target))
         })
         .collect();
-    // The last row is the way into the settings screen (#21), not a conversation.
+    // The two rows that are never a conversation (#74): USERS (the discovery surface — who
+    // is on the mesh, second to last) and SETTINGS (the way into the settings screen, #21).
+    items.push(Item::new("USERS", "users"));
     items.push(Item::new("SETTINGS", "ui"));
     // Only what fits above the input line in this layout (#73): the restore and the hit
     // test derive their geometry from the same recorded count, so the three cannot
@@ -6692,9 +6708,93 @@ fn ui_draw_dropdown(display: &mut cyd_board::display::Display<'_>, layout: &cyd_
         *d = Some(DrawnDropdown {
             items: drawn,
             band: band.start..band.end.max(prev_end),
+            users: false,
         });
     });
 }
+
+/// The USERS panel (#74): the board's discovered peers as tappable DM starts. Row 0 is the
+/// way back to the rooms dropdown (level 1); every other row selects `Target::Dm(peer)` —
+/// the same target type the send path already takes, so a conversation opens even when it
+/// has never had a message (the send parks in the outbox until the session comes up).
+fn ui_draw_users_panel(display: &mut cyd_board::display::Display<'_>, layout: &cyd_ui::Layout) {
+    use cyd_ui::{Item, Screen};
+    let mono = boot_ms();
+    let mut users: alloc::vec::Vec<([u8; 8], alloc::string::String, bool)> = node(|n| {
+        // Sorted inside the node borrow: `order_users` runs on the borrowed `User`s before
+        // they are copied out (#74's pure ordering logic, host-tested in bitchat-node).
+        let mut collected: alloc::vec::Vec<bitchat_node::User> = n.users(mono).collect();
+        bitchat_node::order_users(&mut collected);
+        collected
+            .into_iter()
+            .map(|u| {
+                (
+                    u.id,
+                    alloc::string::String::from_utf8_lossy(u.nickname).into_owned(),
+                    u.online,
+                )
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    let mut items: alloc::vec::Vec<Item> = alloc::vec::Vec::new();
+    items.push(Item::new("< USERS", "back"));
+    // The labels outlive the `Item`s (which borrow their text): build the rows first, then
+    // view them — a `label` built in the loop body would drop before the draw reads it.
+    let mut rows: alloc::vec::Vec<(alloc::string::String, &'static str)> = alloc::vec::Vec::new();
+    for (id, nick, online) in &users {
+        let label = if nick.is_empty() {
+            alloc::format!("@{:02X?}", id)
+        } else {
+            alloc::format!("@{}", nick)
+        };
+        let detail = if is_favourite(*id) {
+            "favourite"
+        } else if *online {
+            "online"
+        } else {
+            "seen"
+        };
+        rows.push((label, detail));
+    }
+    for (label, detail) in &rows {
+        items.push(Item::new(label.as_str(), detail));
+    }
+    // The users list reuses the rooms panel's geometry, cap and stale-row clear (#73): one
+    // authoritative computation per draw, recorded for the hit test.
+    let drawn = cyd_ui::dropdown_draw_items(items.len(), layout);
+    let band = cyd_ui::dropdown_covered_band(items.len(), layout);
+    let prev_end = DRAWN_DROPDOWN.with(|d| d.as_ref().map_or(0, |prev| prev.band.end));
+    if prev_end > band.end {
+        Screen::fill_rect(
+            display,
+            cyd_ui::R::new(0, band.end, cyd_ui::PANEL_W, prev_end - band.end),
+            cyd_ui::BG,
+        );
+    }
+    items.truncate(drawn);
+    users.truncate(drawn.saturating_sub(1));
+    Screen::draw_dropdown(display, &items, -1);
+    DRAWN_DROPDOWN.with(|d| {
+        *d = Some(DrawnDropdown {
+            items: drawn,
+            band: band.start..band.end.max(prev_end),
+            users: true,
+        });
+    });
+    // `users` is drained to the drawn rows so the tap handler's indexing matches exactly
+    // what is on the glass — a row the panel never painted cannot be selected.
+    USERS_DRAWN.with(|d| *d = Some(alloc::boxed::Box::new(users)));
+}
+
+/// The users rows actually on the glass (#74): (peer id, nickname, online) truncated to the
+/// drawn count. The tap handler indexes THIS, never the live table — a peer that arrives or
+/// expires between draw and tap would otherwise shift the rows under the user's finger
+/// (the same phantom-row bug #73 fixed for the rooms panel).
+type DrawnUsers = alloc::vec::Vec<([u8; 8], alloc::string::String, bool)>;
+
+static USERS_DRAWN: NonReentrantMutex<Option<alloc::boxed::Box<DrawnUsers>>> =
+    NonReentrantMutex::new(None);
 
 /// One rendered message: whose it is, its receipt state, its `HH:MM` stamp (empty = none),
 /// and its text pre-wrapped into the lines the bubble will show. One message = one bubble
@@ -6918,17 +7018,63 @@ fn ui_tap(
     // the last row opens settings, anything else closes it, and nothing leaks through to
     // the keys underneath.
     if *dropdown {
+        // Which panel is on the glass decides the row semantics (#74): the USERS list
+        // (BACK + users) or the rooms list (rooms + USERS + SETTINGS). The drawn record is
+        // the authority, not the live flag (#73).
+        if DRAWN_DROPDOWN.with(|d| d.as_ref().is_some_and(|drawn| drawn.users)) {
+            let rows = DRAWN_DROPDOWN
+                .with(|d| d.as_ref().map(|drawn| drawn.items))
+                .unwrap_or(1);
+            if let Some(i) = dropdown_hit(rows, x, y) {
+                if i == 0 {
+                    // BACK: level 1 comes back — the rooms dropdown is redrawn over the
+                    // users panel's pixels, its own restore path (#74).
+                    USERS_OPEN.store(false, Ordering::Relaxed);
+                    ui_draw_dropdown(display, layout);
+                    return TapOutcome::None;
+                }
+                // A user row: the peer list actually drawn is what is indexed — a peer
+                // that arrived or expired between draw and tap must not shift the rows
+                // under the finger (the phantom-row lesson, #73).
+                let picked = USERS_DRAWN
+                    .with(|d| d.as_ref().and_then(|users| users.get(i - 1).map(|u| u.0)));
+                if let Some(peer) = picked {
+                    let target = Target::Dm(peer);
+                    SELECTED.with(|s| *s = target);
+                    unread_clear(target);
+                    send_read_receipts_for(peer);
+                    *dropdown = false;
+                    DROPDOWN_OPEN.store(false, Ordering::Relaxed);
+                    USERS_OPEN.store(false, Ordering::Relaxed);
+                    DRAWN_DROPDOWN.with(|d| *d = None);
+                    p5!("ui: user selected: dm to {:02x?}", peer);
+                    return TapOutcome::Selected;
+                }
+            }
+            // No row (the header, the frame's edge): back to the rooms panel — the users
+            // list is a level over it, not a screen (#74).
+            USERS_OPEN.store(false, Ordering::Relaxed);
+            ui_draw_dropdown(display, layout);
+            return TapOutcome::None;
+        }
         let list = rooms();
         // Hit test against the rows actually drawn (#73), not the current room list: a
         // row the panel never painted must close it, not select a phantom conversation.
-        // When the list outgrew the panel the SETTINGS row was cut off and is unreachable
-        // — `i == list.len()` cannot occur because `i < drawn <= list.len()`.
+        // When the list outgrew the panel the fixed rows were cut off and are unreachable
+        // — `i >= list.len()` cannot occur because `i < drawn <= list.len() + 2`.
         let rows = DRAWN_DROPDOWN
             .with(|d| d.as_ref().map(|drawn| drawn.items))
-            .unwrap_or(list.len() + 1);
+            .unwrap_or(list.len() + 2);
         let before = SELECTED.with(|s| *s);
         if let Some(i) = dropdown_hit(rows, x, y) {
             if i == list.len() {
+                // USERS (#74): the discovery surface opens as a level over this panel.
+                USERS_OPEN.store(true, Ordering::Relaxed);
+                ui_draw_users_panel(display, layout);
+                p5!("ui: users opened");
+                return TapOutcome::None;
+            }
+            if i == list.len() + 1 {
                 *settings = true;
                 SETTINGS_OPEN.store(true, Ordering::Relaxed);
                 p5!("ui: settings opened");
@@ -6946,6 +7092,7 @@ fn ui_tap(
         if changed {
             *dropdown = false;
             DROPDOWN_OPEN.store(false, Ordering::Relaxed);
+            USERS_OPEN.store(false, Ordering::Relaxed);
             DRAWN_DROPDOWN.with(|d| *d = None);
             if *settings {
                 // A mode change: every band says something new, the settings screen owns
@@ -6961,6 +7108,7 @@ fn ui_tap(
         // every pixel the panel touched that no message slot owned as stale pixels.
         *dropdown = false;
         DROPDOWN_OPEN.store(false, Ordering::Relaxed);
+        USERS_OPEN.store(false, Ordering::Relaxed);
         DRAWN_DROPDOWN.with(|d| *d = None);
         return TapOutcome::DropdownClosed;
     }
@@ -6971,6 +7119,9 @@ fn ui_tap(
             // with the keyboard down; the layout change is handled by the caller.
             *dropdown = true;
             DROPDOWN_OPEN.store(true, Ordering::Relaxed);
+            // A fresh open is the rooms list, even if the users panel was what a previous
+            // open had up when it closed mid-level (#74).
+            USERS_OPEN.store(false, Ordering::Relaxed);
             *typing = false;
             let t = Instant::now();
             ui_draw_dropdown(display, layout);

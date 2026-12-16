@@ -54,8 +54,31 @@ const HANDSHAKE_MIN_GAP_MS: u64 = 2_000;
 /// TTL on the frames this node originates. Upstream's default is 7.
 pub const DEFAULT_TTL: u8 = 7;
 
+/// One discovered user, as a USERS list row wants it (#74): the peer id (the DM target),
+/// the nickname bytes the announce carried, and the presence verdict at the caller's clock.
+pub struct User<'a> {
+    pub id: [u8; PEER_ID_LEN],
+    pub nickname: &'a [u8],
+    /// Announced within [`mesh::PEER_TIMEOUT_MS`] — online, not merely seen.
+    pub online: bool,
+}
+
 /// Largest inner plaintext this node will encrypt or accept in one call.
 pub const MAX_INNER: usize = 512;
+
+/// Order a USERS list in place: online first, then nickname ascending (byte-wise on
+/// nicknames a peer chose — the same order the peer table itself uses; a case-fold here
+/// would disagree with it for no user benefit). Unstable, and equal (online, nickname) rows
+/// may reorder — the list holds one row per peer id, so ties are nickname-ties between
+/// different users and either order is honest. The pure half of the USERS decision logic —
+/// the firmware only draws what this ordered (#74).
+pub fn order_users(users: &mut [User]) {
+    users.sort_unstable_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| a.nickname.cmp(b.nickname))
+    });
+}
 /// How many private groups (shared keys) a node holds.
 pub const MAX_GROUPS: usize = 4;
 /// Group IDs remembered from traffic we saw but could not open. The id travels in the clear in
@@ -664,6 +687,22 @@ impl Node {
             }
         }
         (active, total)
+    }
+
+    /// One discovered user for a USERS list (#74): peer id, nickname bytes, and whether they
+    /// are online (announced within [`mesh::PEER_TIMEOUT_MS`]) or only "seen" (tabled, stale).
+    /// Ourselves is never listed, same rule as [`Node::peers`].
+    pub fn users(&self, mono_ms: u64) -> impl Iterator<Item = User<'_>> {
+        let own = self.identity.peer_id();
+        self.mesh
+            .peers
+            .iter()
+            .filter(move |p| p.id != own)
+            .map(move |p| User {
+                id: p.id,
+                nickname: p.nickname(),
+                online: mono_ms.saturating_sub(p.last_seen_ms) <= mesh::PEER_TIMEOUT_MS,
+            })
     }
 
     /// Is this peer active at `now_ms` (announced within the timeout)?
