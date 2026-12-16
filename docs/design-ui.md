@@ -119,6 +119,30 @@ horizontal padding cannot drift apart; `bubble_padding_is_symmetric` asserts all
 Order matters: **newest at the bottom**, and the log shows the tail that fits. A message longer
 than the panel is trimmed (`bubble_shown`) rather than drawn past its own bubble edge.
 
+### The sender-name row (#159, 2026-12-16)
+
+In every **multi-party conversation** — public, channel, group — a message carries a **name
+row** above its bubble: one body line pitch (`NAME_ROW_H = LINE_IN`, 11 px), the sender's
+display name at the bubble's own edge in `DIM`, and the `HH:MM` stamp + receipt check on that
+same line at the opposite edge. A DM has no name row: the conversation header already names the
+peer, and the stamp stays beside the bubble's first line exactly as before.
+
+Consequences, each owned by a test (§9):
+
+* **The flow height is per-message and adjacency-free**: `message_height(lines, named)`. Every
+  message in a multi-party room carries the row (no consecutive-sender grouping for now) —
+  heights never depend on the neighbours, which keeps the scrolled window's height arithmetic
+  (#123's fragile part) a pure function of one line. Grouping is a future optimisation.
+* **A named bubble wraps at the full width** — stamp and check live on the name row, nothing
+  shares the bubble's rows; a DM bubble keeps the stamp-capped budget (`wrap_limit(ts)`).
+* **The name is resolved once per line at build time** (firmware: peer-name cache → live table
+  → `=XXXX` short id form, the room list's shape for unnamed ids) and carried on the `Talk` —
+  so the full paint, the scrolled window and the one-row append all show the same attribution
+  from the same build. A group message's self-reported nickname (inner payload, signature
+  verified) feeds the peer-name cache, so a two-hop sender resolves without its announce.
+* **Capacity**: the 276 px chat band fits ~11 single-line named messages (was 13 in DMs).
+  Accepted in #159.
+
 ### How a new message becomes visible
 
 | situation | what you see |
@@ -247,6 +271,10 @@ checked on the host, not on the glass.
 | the marker slot is fixed, dot never over the name | `the_header_marker_is_a_fixed_slot` |
 | unread rows leave room for `*` and the detail | `unread_rows_leave_room_for_the_marker` |
 | rows are read unless marked | `items_are_read_unless_marked` |
+| the name row is one line pitch and the flow height follows | `message_height_adds_the_name_row` (#159) |
+| named bubbles wrap at the full width | `named_bubbles_wrap_wider_than_stamp_capped_ones` (#159) |
+| long sender names elide clear of the stamp | `long_sender_names_elide_clear_of_the_stamp` (#159) |
+| the name row centres its glyph, bubble below | `the_name_row_fits_above_the_bubble` (#159) |
 
 ---
 
