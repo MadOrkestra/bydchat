@@ -31,6 +31,7 @@ their own dates.
 | [`research/08-classic-esp32-retarget.md`](research/08-classic-esp32-retarget.md) | **The board is a classic ESP32, not an S3**: what that retires, the no-PSRAM memory budget, BLE 4.2 dual-role risk, toolchain deltas, phase-by-phase changes |
 | [`research/09-threat-model.md`](research/09-threat-model.md) | Dev-seed bench identities are publicly derivable (#23): the attack, the `ALLOW_DEV_IDENTITY` runtime gate, and the NVS fix plan |
 | [`research/10-sd-card.md`](research/10-sd-card.md) | Adding the microSD slot: why (history, courier, capture), the controller-budget problem (no free SPI; native SDMMC impossible on classic ESP32), the bit-bang vs touch-refactor options, FAT vs raw-block stacks, and the security rules the feature inherits. Written 2026-12-16. |
+| [`research/11-images-and-voice.md`](research/11-images-and-voice.md) | Pictures and voice, researched not planned: the file-packet and voice-burst wire formats (codecs already exist in `bitchat-proto`), upstream's downsample/validation policy, and the port's caveats — no audio hardware, no PSRAM (stream to SD), radio time, and the public-emissions rule. Written 2026-12-16. |
 
 There is no other document here. A new file means a new row in the table above
 (`AGENTS.md` §5).
