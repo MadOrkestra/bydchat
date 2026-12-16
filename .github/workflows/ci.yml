@@ -78,6 +78,14 @@ jobs:
           --target "$(rustc -vV | sed -n 's/^host: //p')"
           -- -D warnings
 
+      # The SD storage layer: protocol core against the mock card (the `mock` feature
+      # is what makes the core testable at all — see crates/cyd-sd/src/mock.rs).
+      - name: clippy (sd storage)
+        run: >
+          cargo clippy --locked -p cyd-sd --all-targets --features mock
+          --target "$(rustc -vV | sed -n 's/^host: //p')"
+          -- -D warnings
+
       # Noise XX: the handshake both the board and the host run.
       - name: clippy (noise)
         run: >
@@ -106,6 +114,7 @@ jobs:
         run: |
           host_target="$(rustc -vV | sed -n 's/^host: //p')"
           cargo test --locked -p bitchat-proto --target "$host_target" --features selftest
+          cargo test --locked -p cyd-sd --target "$host_target" --features mock
           cargo test --locked -p cyd-board --target "$host_target"
           cargo test --locked -p bitchat-mesh --target "$host_target"
           cargo test --locked -p bitchat-noise --target "$host_target"

@@ -41,6 +41,9 @@ esp-println = { version = "0.18.0", default-features = false, features = [
 # Board support: pin map, display driver, touch decode. The hardware feature pulls in
 # esp-hal; without it the crate's pure parts build and test on the host.
 cyd-board = { path = "../crates/cyd-board", features = ["hardware"] }
+# The SD storage layer (issue #139): the card core + bit-bang bus behind `hardware`,
+# pure and host-tested without it. `sdtest` is its first on-target user.
+cyd-sd = { path = "../crates/cyd-sd", features = ["hardware"] }
 # P7 UI drawing: real primitives + real text layout, pure Rust (no C toolchain, no
 # allocator). Chosen over LVGL — see `docs/bringup-log.md` §2.
 embedded-graphics = "0.8.2"

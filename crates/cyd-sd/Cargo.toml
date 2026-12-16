@@ -1,0 +1,22 @@
+[package]
+name = "cyd-sd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "SD-card access for the classic-ESP32 CYD: bit-banged SPI core and block device, protocol host-tested"
+
+[dependencies]
+# The bit-bang GPIO implementation (`spi.rs`) needs esp-hal pins; the protocol core
+# (`sd.rs`) and everything it is parameterised over are pure `no_std` and build+test on
+# the host with no dependencies at all — same pattern as `cyd-board`.
+esp-hal = { version = "1.3.0", optional = true, features = ["esp32"] }
+
+[features]
+default = []
+hardware = ["dep:esp-hal"]
+# The scripted mock card (`src/mock.rs`): a small honest implementation of the SPI-mode
+# protocol the tests assert the core against. Off by default; `cyd-board`'s dev-deps
+# turn it on for the Flash-adapter tests.
+mock = []
