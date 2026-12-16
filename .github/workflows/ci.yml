@@ -152,20 +152,20 @@ jobs:
           cargo +esp build --release --locked
           # Every bin is part of the acceptance story (skeleton, probe, P1, P2, P3, P4, P5);
           # naming them makes a missing one fail loudly instead of vanishing silently.
-          ls -l /tmp/target/xtensa-esp32-none-elf/release/{bitchat-cyd,probe,p1,p2,p3,p4,p5}
+          ls -l /tmp/target/xtensa-esp32-none-elf/release/{p0,probe,p1,p2,p3,p4,bydchat}
 
       # DRAM is the tight resource (dram_seg holds .data + .bss + the main stack + the
       # 32 KiB heap) and the stack guard has been hit in the field twice, so the firmware
-      # job gates on it: the p5 image must fit the 4 MB app partition with room to spare
+      # job gates on it: the bydchat image must fit the 4 MB app partition with room to spare
       # and the main stack must keep at least 4 KiB of headroom (#34).
       - name: image and stack budget gate
         run: |
           . "$HOME/export-esp.sh"
-          ELF=/tmp/target/xtensa-esp32-none-elf/release/p5
+          ELF=/tmp/target/xtensa-esp32-none-elf/release/bydchat
           # App partition is 0x3f0000 bytes (see the boot log's partition table).
           size=$(stat -c %s "$ELF")
-          echo "p5 image: $size bytes of 4128768"
-          [ "$size" -lt 1572864 ] || (echo "p5 image over 1.5 MiB" && exit 1)
+          echo "bydchat image: $size bytes of 4128768"
+          [ "$size" -lt 1572864 ] || (echo "bydchat image over 1.5 MiB" && exit 1)
           start=$(nm "$ELF" | awk '$3=="_stack_start_cpu0" {print $1}')
           end=$(nm "$ELF" | awk '$3=="_stack_end_cpu0" {print $1}')
           stack=$(( 0x$start - 0x$end ))

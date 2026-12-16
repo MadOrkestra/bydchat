@@ -90,7 +90,7 @@ mkdir -p .vb/.vibe
 
 # --- 7. build once (cached after the first run) -----------------------------
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    if ! docker image inspect bitchat-cyd-dev:local >/dev/null 2>&1; then
+    if ! docker image inspect bydchat-dev:local >/dev/null 2>&1; then
         say "first run: building the image (several minutes, ~5 GB)"
     fi
     compose build
@@ -108,7 +108,7 @@ run_in() { compose run --rm dev "$@"; }
 #   error: failed to create directory `/work/target/release`
 # Outside the bind mount the volume is initialised from the image and is writable.
 CARGO_TARGET_DIR_IN=/target
-ELF_IN_CACHE="xtensa-esp32-none-elf/release/bitchat-cyd"
+ELF_IN_CACHE="xtensa-esp32-none-elf/release/bydchat"
 
 case "$cmd" in
     agent|vibe)
@@ -176,7 +176,7 @@ case "$cmd" in
         ;;
     forget-creds)
         [ "${FORCE:-0}" = "1" ] || { printf 'This deletes the persisted credentials (vibe-secrets volume). Continue? [y/N] '; read -r a; case "$a" in y|Y) ;; *) die "cancelled" ;; esac; }
-        docker volume rm $(docker volume ls -q -f name=bitchat-cyd_vibe-secrets) 2>/dev/null || warn "no persisted credentials found"
+        docker volume rm $(docker volume ls -q -f name=bydchat_vibe-secrets) 2>/dev/null || warn "no persisted credentials found"
         say "credentials removed; the next run will capture what you export"
         ;;
     -h|--help|help)

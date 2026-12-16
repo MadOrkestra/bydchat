@@ -30,7 +30,7 @@ Consequences baked into this crate and `.cargo/config.toml`:
 ## The P0 skeleton (`src/main.rs`)
 
 ```
-bitchat-cyd P0 skeleton v0.1.0
+bydchat P0 skeleton v0.2.0
 chip: classic ESP32 (4 MB flash, no PSRAM)
 heartbeat GPIO4 every 500ms
 if you can read this, flashing and monitor work
@@ -245,7 +245,7 @@ usually enough to tell an endianness bug from a wrong constant without a debugge
 so the residual risk is target-only width and endianness. That run is the next thing that
 needs the owner and the board.
 
-## The P5 node (`src/bin/p5.rs`) — a bitchat peer, not a demo
+## The P5 node (`src/bin/bydchat.rs`) — a bitchat peer, not a demo
 
 The first binary that is a **peer**: `p3`'s BLE stack wired to `crates/bitchat-node`, so a
 stock bitchat app on the phone can announce to us, we announce to it, the Noise `XX`
@@ -268,16 +268,16 @@ order, its logging helpers and its 10-second status line, and adds exactly three
 
 ```sh
 # from the sandbox/host with the boards attached (ports /dev/ttyUSB0, /dev/ttyUSB1):
-BITCHAT_UI=1 cargo +esp build --release --locked --bin p5
-espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/p5   # then USB1 for c2
+BITCHAT_UI=1 cargo +esp build --release --locked --bin bydchat
+espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/bydchat   # then USB1 for c2
 # the container/host split workflow still works too:
-ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh
+ELF_REL=/target/xtensa-esp32-none-elf/release/bydchat ./flash-host.sh
 ```
 
-**Build flags for `p5` (load-bearing, 2026-12-14):** `BITCHAT_UI=1` compiles in the P7 touch
+**Build flags for `bydchat` (load-bearing, 2026-12-14):** `BITCHAT_UI=1` compiles in the P7 touch
 UI — without it the board boots and logs a perfectly healthy radio but the glass stays dark.
 The panel init is chosen per MAC from the `BOARDS` table, so `BITCHAT_PANEL` is *not* needed
-for `p5` (it remains only for `ui_demo`, which still reads it). `BITCHAT_DEV=1` enables
+for `bydchat` (it remains only for `ui_demo`, which still reads it). `BITCHAT_DEV=1` enables
 bench-only behaviour such as the automatic `ack:` reply.
 
 What to read in the log (every line starts with `P5 `):
@@ -336,13 +336,13 @@ All seven binaries, each with the command that flashes it:
 
 | Binary | Proves | Flash |
 |---|---|---|
-| `bitchat-cyd` | P0: the build → flash → monitor loop; tick on UART0 | `./flash-host.sh` (it is the default `ELF_REL`) |
+| `p0` | P0: the build → flash → monitor loop; tick on UART0 | `./flash-host.sh` (it is the default `ELF_REL`) |
 | `probe` | P0.5: the pin map | `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | `p1` | P1: fills, bars, border, text, counter | `ELF_REL=/target/xtensa-esp32-none-elf/release/p1 ./flash-host.sh` |
 | `p2` | P2: corners, tolerance, 12 buttons | `ELF_REL=/target/xtensa-esp32-none-elf/release/p2 ./flash-host.sh` |
 | `p3` | P3: both BLE roles at once, and the MTU each link negotiates | `ELF_REL=/target/xtensa-esp32-none-elf/release/p3 ./flash-host.sh` |
 | `p4` | P4: the board's codec equals the host's | `ELF_REL=/target/xtensa-esp32-none-elf/release/p4 ./flash-host.sh` |
-| `p5` | P5: a real bitchat peer — 512-byte GATT value, signed announce, fragmented transport, node events on the log | `ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh` |
+| `bydchat` | P5: a real bitchat peer — 512-byte GATT value, signed announce, fragmented transport, node events on the log | `ELF_REL=/target/xtensa-esp32-none-elf/release/bydchat ./flash-host.sh` |
 
 Beyond the phase-acceptance set above, the tree carries the bench bins the later phases
 added — `ui_demo` (panel-init/font checks), `fontdemo` (the eight-font sheet),
@@ -375,7 +375,7 @@ see `AGENTS.md` §2), the sandbox flashes them itself: `espflash flash --port /d
 | `PANIC: …` | reported at the panic site |
 | ticks restart from 0 repeatedly | brownout or watchdog reset — record it in the bring-up log |
 | `espflash` sees no port | the bridge driver, `brltty`/`ModemManager` (Linux holding the port), or set `ESPFLASH_PORT=/dev/cu.usbserial-XXXX` explicitly |
-| `error: failed to create directory '…/target/release'` | a stale, root-owned `target-cache` volume from an image that used `/work/target`: `docker volume rm bitchat-cyd_target-cache`, then rebuild. `CARGO_TARGET_DIR` is `/target` now (outside the bind mount) exactly so this cannot happen |
+| `error: failed to create directory '…/target/release'` | a stale, root-owned `target-cache` volume from an image that used `/work/target`: `docker volume rm bydchat_target-cache`, then rebuild. `CARGO_TARGET_DIR` is `/target` now (outside the bind mount) exactly so this cannot happen |
 | `error: no such command: '+esp'` | a real `cargo` precedes rustup's shims on `PATH`; rebuild the image (`./dev.sh build`) — `docker/entrypoint.sh` now puts `/opt/cargo/bin` first and verifies it at startup |
 | `can't find crate for 'alloc'` | `build-std` in `.cargo/config.toml` no longer lists `alloc` (the BLE stack links it); restore `build-std = ["core", "alloc"]` rather than adding `-Z` flags to one command |
 | garbage characters | baud mismatch: `espflash monitor` defaults to 115200, which matches |
@@ -405,7 +405,7 @@ see `AGENTS.md` §2), the sandbox flashes them itself: `espflash flash --port /d
 ## Verified, and not
 
 Verified in the sandbox (no board), 2026-12-13: `cargo +esp build --release --locked` builds
-all seven binaries — `bitchat-cyd`, `probe`, `p1`, `p2`, `p3`, `p4`, `p5` — for
+all twelve binaries — `p0`, `probe`, `p1`, `p2`, `p3`, `p4`, `bydchat` — for
 `xtensa-esp32-none-elf`; `cargo +esp fmt --all --check` is clean and `cargo +esp clippy
 --release --locked -- -D warnings` is clean; the ELFs are
 `Tensilica Xtensa` binaries and `espflash save-image --chip esp32 --flash-size 4mb` accepts
@@ -419,15 +419,15 @@ the board through the CH340 bridge and its tick line appeared on UART0 at 115200
 `espflash monitor` (`docs/bringup-log.md` §6), with the GPIO4 heartbeat blinking.
 P1 and P2 passed on the same board the same day (§2, §3).
 
-`p5`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
-reports **596,640 / 4,128,768 bytes (14.45 %)** for the `p5` ELF (`p3`: 354,592, 8.59 %), so
+`bydchat`'s numbers, measured the same way: `espflash save-image --chip esp32 --flash-size 4mb`
+reports **596,640 / 4,128,768 bytes (14.45 %)** for the `bydchat` ELF (`p3`: 354,592, 8.59 %), so
 the node and its crypto cost ~245 KB of flash out of a 3.9 MB app partition (the P7 build is
 729,408 / 4,128,768 bytes, 17.67 %). DRAM is the tight resource on this chip, not flash:
-`dram_seg` holds `.data`, `.bss` **and** the main stack. The current `p5` build has a 32 KiB
+`dram_seg` holds `.data`, `.bss` **and** the main stack. The current `bydchat` build has a 32 KiB
 heap and a **34,464-byte main stack**; a 4 KiB static (the group-store sector buffer) once
 shrank that stack to 30,688 bytes and both boards died at the stack guard inside `Node::new`
 (2026-12-14) — the buffer is now 324 bytes (`GROUP_STORE_USED`), and the boot-halt fix plus
-its hardware verification are in `docs/bringup-log.md` §6ze. `p5`'s BLE behaviour **is**
+its hardware verification are in `docs/bringup-log.md` §6ze. `bydchat`'s BLE behaviour **is**
 hardware-verified since 2026-12-13 on the two bench boards (XX with the stock app,
 board-to-board DMs, two simultaneous links, group chats, touch UI — `docs/STATUS.md`).
 

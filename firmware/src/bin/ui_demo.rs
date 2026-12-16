@@ -236,7 +236,7 @@ fn main() -> ! {
     let p = esp_hal::init(esp_hal::Config::default());
 
     // cyd-ui allocates now (wrap_text builds `Vec`s of rows, #48), so the demo needs a
-    // heap even though it runs no radio. Same allocator p3/p5 use; small, because the
+    // heap even though it runs no radio. Same allocator p3/bydchat use; small, because the
     // demo only wraps one log's worth of text at a time.
     use esp_alloc as _;
     esp_alloc::heap_allocator!(size: 24 * 1024);

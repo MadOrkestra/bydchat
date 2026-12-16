@@ -1,9 +1,9 @@
-//! The worst-case frame pinned to a number: `p5`'s `OUT_BUF`/`FRAME_BUF` are sized from this
+//! The worst-case frame pinned to a number: `bydchat`'s `OUT_BUF`/`FRAME_BUF` are sized from this
 //! (issue #37), so a change here must be a deliberate decision, not an accident.
 
 /// The largest frame the wire format can carry: a v2 header with recipient, the longest route
 /// the node accepts on rebuild (1 + 7*8 = 57... encoded as count + 7 hops), a signature and a
-/// full `MAX_FRAME` (512-byte) payload. `p5` sizes `OUT_BUF` to 680 against this 673.
+/// full `MAX_FRAME` (512-byte) payload. `bydchat` sizes `OUT_BUF` to 680 against this 673.
 #[test]
 fn max_frame_encoded_len_is_673() {
     use bitchat_proto::Flags;

@@ -57,7 +57,7 @@ fn main() -> ! {
     };
 
     esp_println::println!();
-    esp_println::println!("bitchat-cyd P0 skeleton v{}", env!("CARGO_PKG_VERSION"));
+    esp_println::println!("bydchat P0 skeleton v{}", env!("CARGO_PKG_VERSION"));
     esp_println::println!("chip: classic ESP32 (4 MB flash, no PSRAM)");
     esp_println::println!("heartbeat GPIO{} every {:?}", HEARTBEAT_GPIO, TICK);
     esp_println::println!("if you can read this, flashing and monitor work");

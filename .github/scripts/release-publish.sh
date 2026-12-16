@@ -16,7 +16,7 @@
 set -euo pipefail
 
 MANIFEST="firmware/Cargo.toml"
-BIN_NAME="${BIN_NAME:-p5}"
+BIN_NAME="${BIN_NAME:-bydchat}"
 
 : "${GH_TOKEN:?GH_TOKEN must be set (the workflow passes github.token)}"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"

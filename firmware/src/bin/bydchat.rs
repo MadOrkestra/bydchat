@@ -90,11 +90,11 @@
 //! `firmware/Cargo.toml` — no extra flags):
 //!
 //! ```text
-//! cargo +esp build --release --locked --bin p5
+//! cargo +esp build --release --locked --bin bydchat
 //! ```
 //!
 //! Flash it with:
-//!   ELF_REL=/target/xtensa-esp32-none-elf/release/p5 ./flash-host.sh
+//!   ELF_REL=/target/xtensa-esp32-none-elf/release/bydchat ./flash-host.sh
 
 #![no_std]
 #![no_main]
@@ -353,7 +353,7 @@ const FRAGMENT_STRIDE_MAX: usize = 30 + fragment::FRAGMENT_HEADER_LEN + FRAGMENT
 /// somebody else. Override at build time for the bench:
 ///
 /// ```text
-/// cargo +esp build --release --bin p5   # one binary, per-board identity from the MAC
+/// cargo +esp build --release --bin bydchat   # one binary, per-board identity from the MAC
 /// ```
 ///
 /// The defaults are the desk board's identity, so a plain build is unchanged.
@@ -695,12 +695,12 @@ fn stats<R>(f: impl FnOnce(&mut Stats) -> R) -> R {
 }
 
 /// P7: run the touch UI instead of (only) the serial console. Build-time, like the identity:
-/// `BITCHAT_UI=1 cargo +esp build --bin p5`.
+/// `BITCHAT_UI=1 cargo +esp build --bin bydchat`.
 ///
 /// Bench features live behind `BITCHAT_DEV=1` (`--dev`): the automatic `ack:` reply to a text
 /// DM exists so the send path is exercised over the air, and a shipped build must never answer
 /// on its own. Off unless the build asks for it.
-/// Bench-only behaviour, off in anything that ships: `BITCHAT_DEV=1 cargo +esp build --bin p5`.
+/// Bench-only behaviour, off in anything that ships: `BITCHAT_DEV=1 cargo +esp build --bin bydchat`.
 const DEV: bool = match option_env!("BITCHAT_DEV") {
     Some(v) => matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on"),
     None => false,
@@ -714,7 +714,7 @@ const UI_ENABLED: bool = match option_env!("BITCHAT_UI") {
 /// Which panel controller init to use. Build-time, like the identity: the classic yellow
 /// board is an ILI9341, the black/green "CYD2USB" boards (2.8" + resistive + micro-USB and
 /// USB-C) are ST7789s that need the CYD2USB start-up or they stay white (bringup-log §2).
-/// `BITCHAT_PANEL=cyd2usb cargo +esp build --bin p5`.
+/// `BITCHAT_PANEL=cyd2usb cargo +esp build --bin bydchat`.
 /// Raw touch ranges for this board, `BITCHAT_CAL="x_min,x_max,y_min,y_max"`, as printed by
 /// `p2`'s calibration pass. Falls back to the yellow board's measured values.
 fn panel_calibration() -> [u16; 4] {
@@ -1386,7 +1386,7 @@ fn msglog_repersist(id: u64, status: u8) {
 /// frame there is shallow, and the scan holds ~3 KB of index that must not sit on the
 /// UI path's stack.
 /// Bring the card up, once, at boot (before `msglog_init`). The four SD GPIOs are
-/// unused by everything else in `p5` (bringup-log §4b), so stealing the peripherals a
+/// unused by everything else in `bydchat` (bringup-log §4b), so stealing the peripherals a
 /// second time — the same pattern `msglog_init` already uses for the flash — is safe.
 fn sd_init() {
     use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
@@ -5435,7 +5435,7 @@ async fn main(_spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
-    p5!("bitchat-cyd P5 — a bitchat node over BLE (bitchat-node + trouble-host 0.8)");
+    p5!("bydchat — a bitchat node over BLE (bitchat-node + trouble-host 0.8)");
     p5!(
         "heap: {} bytes in internal DRAM (no PSRAM on this board)",
         HEAP_BYTES

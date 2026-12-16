@@ -1,4 +1,4 @@
-# bitchat-cyd — bitchat on a classic ESP32 touch terminal
+# bydchat — bitchat on a classic ESP32 touch terminal
 
 A from-scratch Rust implementation of [bitchat](https://github.com/permissionlesstech/bitchat)
 — the serverless BLE mesh messenger — for a cheap **classic ESP32 board with a 240×320
@@ -39,16 +39,16 @@ tracking issue: [`docs/KNOWN-LIMITATIONS.md`](docs/KNOWN-LIMITATIONS.md).
 ## Flash it
 
 ```bash
-# from a release: download p5-vX.Y.Z.bin from the Releases page, then
-espflash flash --port /dev/ttyUSB0 --flash-size 4mb p5-v0.2.0.bin
+# from a release: download bydchat-vX.Y.Z.bin from the Releases page, then
+espflash flash --port /dev/ttyUSB0 --flash-size 4mb bydchat-v0.2.0.bin
 espflash monitor --port /dev/ttyUSB0
 
 # or build from source (Docker container with the full toolchain):
 ./dev.sh build
-espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/p5
+espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/bydchat
 ```
 
-Build `p5` with `BITCHAT_UI=1` — without that flag the board runs fine but the screen
+Build `bydchat` with `BITCHAT_UI=1` — without that flag the board runs fine but the screen
 stays dark. First boot generates the identity and nickname automatically; change the
 nickname in the on-screen settings. Full instructions, all build flags, first-run details
 and troubleshooting: **[`USAGE.md`](USAGE.md)**.

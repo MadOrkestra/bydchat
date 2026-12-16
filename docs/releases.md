@@ -83,6 +83,6 @@ release notes do.
 
 ## Version in the boot banner
 
-`p5` prints its identity line at boot with the crate version:
+`bydchat` prints its identity line at boot with the crate version:
 `board: mac=… nickname=… generation=… firmware=v0.2.0` — wired in with the 0.2.0
 release, so a log line names the exact release.
