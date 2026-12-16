@@ -44,3 +44,40 @@ from opening sessions.
 First boot: generate both secrets from the TRNG, store them in a dedicated flash
 partition (the `storage` partition plan on #24), never print them. Until then, treat the
 bench boards as publicly impersonable by anyone who has seen this repo.
+
+## #24, resolved in three parts (2026-12-16)
+
+**1. The store's boot-halt and corruption vectors — fixed in the NVS-log rewrite.** The
+group table no longer lives in a hand-rolled sector at 0xE000 (shared with `nvs`, FNV-1a
+checksum, `name_len` used unchecked as a slice length — a corrupt record with
+`name_len > 24` panned the board at boot). It now holds `Key::GroupN` records in the same
+append-only CRC'd log as the identity (`crates/cyd-board/src/store.rs`): CRC-32, two-phase
+commit (commit byte last — a torn write is never handed out as data), fixed-width records,
+`name_len` bounds-checked before any slice (`group_record_decode` — a corrupt record is
+skipped, never a panic; firmware/src/bin/p5.rs), and the legacy 0xE000 sector is migrated
+once and erased. Host-tested in `crates/cyd-board/src/store.rs`
+(`a_corrupted_record_is_skipped_and_the_older_value_remains`,
+`a_record_that_rots_after_mount_is_corrupt_not_stale`) and the firmware's decode.
+
+**2. The shared-partition risk — reduced, not eliminated.** The group records share the
+NVS log with the identity and the peer names, all owned by this firmware — no other NVS
+consumer can namespace-collide with them; a reflash still erases them only when the
+partition layout itself changes (which erases everything anyway).
+
+**3. Plaintext keys at rest — accepted for this hardware, documented rather than
+papered over.** Group keys sit in flash next to the identity's Noise static, which is
+itself plaintext: encrypting the group keys under a device key stored in the same flash
+protects nothing against the physical-access reader — the circularity is the point. The
+mitigation ladder, in honesty order:
+
+- This bench runs **dev-seed identities** (#23, above): the keys are publicly derivable
+  from this repo, so at-rest encryption on the bench boards defends exactly nothing.
+- The real fix for a production board is **ESP32 flash encryption** (eFuse-keyed AES-XTS,
+  configured at first boot) — a device decision with brick/recovery tradeoffs and an
+  esp-hal support question, which is why it is not snuck in here.
+- `console gnew` still prints a new group's key over UART0: a bench diagnostic for dev
+  identities, and the logs directory is git-ignored. On a production identity that print
+  must go the same way the dev-seed gate went.
+
+Nothing in this list is UNVERIFIED: it is an assessment, and the flash layout facts are in
+the store's source and the partition table.
