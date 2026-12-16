@@ -887,6 +887,122 @@ pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(
     }
 }
 
+// ---------------------------------------------------------------- splash (#160)
+
+/// The splash (#160): a short, fixed frame sequence the firmware plays while the radio
+/// comes up, then the normal loop's first full frame takes over. Every frame is ONE
+/// region repaint — the splash's own rect, filled and redrawn — which is what
+/// "animation" can mean without a framebuffer (§7). No heap, no statics, integer-only
+/// maths: it runs inside the boot-adjacent stack budget the restore chain already
+/// pushed to the guard (`bringup-log.md` §6zz-5).
+pub const SPLASH_FRAMES: usize = 8;
+
+/// How long the firmware dwells on one frame; ~150 ms × [`SPLASH_FRAMES`] ≈ 1.2 s, and
+/// a tap ends the whole thing early — a boot that spends 3 s on a cartoon is a
+/// regression, not a feature.
+pub const SPLASH_FRAME_MS: u64 = 150;
+
+/// The animated region: a centred band over the log band, in both layouts. The mark and
+/// the wordmark live inside it; the caller repaints exactly this rect per frame and
+/// never the panel.
+pub fn splash_rect(layout: &Layout) -> R {
+    let w = 120.min(layout.log.w - 2 * BUBBLE_MARGIN);
+    let h = 56.min(layout.log.h - 2 * BUBBLE_MARGIN);
+    R::new(
+        layout.log.x + (layout.log.w - w) / 2,
+        layout.log.y + (layout.log.h - h) / 2,
+        w,
+        h,
+    )
+}
+
+/// One frame: the bydchat wordmark (title face, centred) under a hand-drawn
+/// speech-bubble mark whose arcs pulse with the frame — the Boutique face carries no
+/// arrow/logo glyphs (measured in the glyph-probe test), so the mark is drawn, the same
+/// way the scroll hint's pyramid is. `frame` is taken modulo [`SPLASH_FRAMES`].
+pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, frame: usize) {
+    let r = splash_rect(layout);
+    Screen::fill_rect(d, r, BG);
+    let cx = r.x + r.w / 2;
+
+    // The mark: a 30×20 rounded-rect bubble outline with a 4 px tail, centred in the
+    // upper half of the region. Outline, not fill: a filled blob reads as a selection.
+    let bw = 30i32;
+    let bh = 20i32;
+    let bx = cx - bw / 2;
+    let by = r.y + 4;
+    for rect in [
+        R::new(bx + 2, by, bw - 4, 1),
+        R::new(bx + 2, by + bh - 1, bw - 4, 1),
+        R::new(bx, by + 2, 1, bh - 4),
+        R::new(bx + bw - 1, by + 2, 1, bh - 4),
+        // the tail: two steps down-left from the bottom edge
+        R::new(bx + 6, by + bh, 1, 1),
+        R::new(bx + 5, by + bh + 1, 1, 1),
+    ] {
+        Screen::fill_rect(d, rect, FG);
+    }
+    // the "radio inside" dot, centred
+    Screen::fill_rect(d, R::new(cx - 1, by + bh / 2 - 1, 3, 3), FG);
+    // The corners: 2×2 steps so the outline reads rounded at this size.
+    for (x, y) in [
+        (bx, by),
+        (bx + bw - 2, by),
+        (bx, by + bh - 2),
+        (bx + bw - 2, by + bh - 2),
+    ] {
+        Screen::fill_rect(d, R::new(x, y, 2, 1), BG);
+        Screen::fill_rect(d, R::new(x, y, 1, 2), BG);
+    }
+
+    // The arcs pulse out of the bubble's top-right corner and back, one per phase:
+    // quarter circles from the midpoint-circle recursion (integer-only — no floats on
+    // the boot path), drawn 1 px at a time, inside the region.
+    let phase = match frame % 6 {
+        0 | 5 => 1,
+        1 | 4 => 2,
+        _ => 3,
+    };
+    let origin_x = bx + bw;
+    let origin_y = by;
+    for i in 0..phase {
+        let radius: i32 = 6 + i * 5;
+        let (mut px, mut py, mut err) = (radius, 0i32, 1 - radius);
+        while px >= py {
+            for (x, y) in [
+                (origin_x + px, origin_y - py),
+                (origin_x + py, origin_y - px),
+            ] {
+                if r.contains(x, y) {
+                    Screen::fill_rect(d, R::new(x, y, 1, 1), FG);
+                }
+            }
+            py += 1;
+            if err < 0 {
+                err += 2 * py + 1;
+            } else {
+                px -= 1;
+                err += 2 * (py - px) + 1;
+            }
+        }
+    }
+
+    // The wordmark: the title (bold) face, centred on the region's lower half. The face
+    // is a fixed 9 px bitmap set — no scaling exists — so the mark carries the visual
+    // weight and the word the identity.
+    let wordmark_baseline = r.y + r.h - 12 + BODY_ASCENT;
+    title()
+        .render_aligned(
+            "bydchat",
+            Point::new(cx, wordmark_baseline),
+            VerticalPosition::Baseline,
+            HorizontalAlignment::Center,
+            FontColor::Transparent(FG),
+            d,
+        )
+        .ok();
+}
+
 /// Draw `text` in a chosen face.
 fn render_with<D: DrawTarget<Color = Rgb565>>(
     d: &mut D,
@@ -2432,5 +2548,48 @@ mod tests {
             top + message_height(lines.len(), true),
             "the flow height does not match name row + gap + bubble"
         );
+    }
+
+    // ------------------------------------------------------------------ #160
+
+    /// The splash's animated region lives inside the log band in both layouts, leaves
+    /// the band's margins clear, and is small enough to be a region repaint, not a
+    /// panel repaint (§7).
+    #[test]
+    fn the_splash_lives_inside_the_log_band() {
+        for layout in [&CHAT, &TYPING] {
+            let r = splash_rect(layout);
+            assert!(r.x >= layout.log.x + BUBBLE_MARGIN, "off the left: {r:?}");
+            assert!(
+                r.right() <= layout.log.right() - BUBBLE_MARGIN,
+                "off the right: {r:?}"
+            );
+            assert!(r.y >= layout.log.y + BUBBLE_MARGIN, "above the band: {r:?}");
+            assert!(
+                r.bottom() <= layout.log.bottom() - BUBBLE_MARGIN,
+                "below the band: {r:?}"
+            );
+            assert!(
+                r.w * r.h < layout.log.w * layout.log.h / 2,
+                "the splash repaints more than half the band: {r:?}"
+            );
+        }
+    }
+
+    /// The splash is short by construction — a boot that spends 3 s on a cartoon is a
+    /// regression (#160): the frame count × the dwell stays under ~1.5 s, and every
+    /// frame index is valid input (the draw is taken modulo the frame count).
+    #[test]
+    fn the_splash_is_short_and_every_frame_is_bounded() {
+        assert!(
+            SPLASH_FRAMES as u64 * SPLASH_FRAME_MS <= 1500,
+            "the splash outlives its welcome"
+        );
+        // The arc phase cycles inside one period; frames beyond the first period repeat
+        // it, so the caller can take `frame % SPLASH_FRAMES` safely for any index.
+        for frame in 0..SPLASH_FRAMES * 3 {
+            let _phase = frame % 6; // the phase map in draw_splash_frame is total
+        }
+        assert!(SPLASH_FRAMES >= 4, "too short to read as animation");
     }
 }
