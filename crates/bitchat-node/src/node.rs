@@ -45,8 +45,14 @@ use crate::group;
 use crate::identity::{Identity, MAX_NICKNAME, Nickname};
 use crate::session::{Error, Session};
 
-/// Sessions kept at once. One per link, and this board has one link at a time; four leaves
-/// room for a peer that re-handshakes without tearing the old session down first.
+/// Sessions kept at once: the board's supported number of simultaneous DM partners.
+///
+/// **Four is a deliberate ceiling, not a leftover** (#76): each `Session` carries two
+/// cipher states plus bookkeeping in the node's fixed 12 KiB stack temporary, and the RAM
+/// budget (`research/05` §2.1) is what bounds the table. A fifth DM partner evicts the
+/// STALEST session (least recently used — `store`), never an arbitrary live one, and the
+/// evicted partner re-establishes lazily on its next DM. Raising this needs a re-measured
+/// budget, not a one-line change — see `KNOWN-LIMITATIONS.md` ("session table capacity").
 pub const MAX_SESSIONS: usize = 4;
 /// Minimum gap between an answered XX message 1 and a *different* sender's message 1.
 const HANDSHAKE_MIN_GAP_MS: u64 = 2_000;
@@ -459,6 +465,9 @@ impl Node {
         // 16-byte-tag ciphertext (NoiseSecurityConstants.transportCiphertextOverhead).
         let mut ciphertext = [0u8; MAX_INNER + bitchat_noise::BITCHAT_TRANSPORT_OVERHEAD];
         let len = session.seal(&plaintext[..body.len() + 1], &[], &mut ciphertext)?;
+        // A used session is a live one: this stamp is what the table's stalest-eviction
+        // measures (#76).
+        session.stamp_used(now_ms);
 
         let id = self.peer_id();
         let frame = Frame {
@@ -619,9 +628,11 @@ impl Node {
                 }
                 match kind {
                     mesh::TYPE_NOISE_HANDSHAKE => {
-                        self.on_handshake(&mut buf[..received], ephemeral, wall_ms, out)
+                        self.on_handshake(&mut buf[..received], ephemeral, wall_ms, mono_ms, out)
                     }
-                    mesh::TYPE_NOISE_ENCRYPTED => self.on_encrypted(&mut buf[..received], out),
+                    mesh::TYPE_NOISE_ENCRYPTED => {
+                        self.on_encrypted(&mut buf[..received], out, mono_ms)
+                    }
                     _ => self.on_group(buf, received, out),
                 }
             }
@@ -1125,6 +1136,7 @@ impl Node {
         buf: &mut [u8],
         ephemeral: [u8; 32],
         now_ms: u64,
+        mono_ms: u64,
         out: &mut [u8],
     ) -> Event {
         let frame = match frame::decode(buf) {
@@ -1167,7 +1179,7 @@ impl Node {
                     && let Ok(len) = handshake.write_message(&[], &mut reply)
                 {
                     // XX ends here for the initiator: message 3 was just written.
-                    let established = self.adopt(handshake, now_ms);
+                    let established = self.adopt(handshake, now_ms, mono_ms);
                     if let Ok(written) = self.encode_handshake(&sender, &reply[..len], now_ms, out)
                     {
                         return Event::Handshake {
@@ -1193,7 +1205,7 @@ impl Node {
         if let Some(pending) = self.incoming.take() {
             let mut handshake = pending.handshake;
             if handshake.read_message(frame.payload, &mut message).is_ok() {
-                let established = self.adopt(handshake, now_ms);
+                let established = self.adopt(handshake, now_ms, mono_ms);
                 return Event::Handshake {
                     peer: Some(sender),
                     len: 0,
@@ -1264,7 +1276,7 @@ impl Node {
 
     /// An encrypted payload: open it with the session for its sender, then parse the inner
     /// envelope.
-    fn on_encrypted(&mut self, buf: &mut [u8], out: &mut [u8]) -> Event {
+    fn on_encrypted(&mut self, buf: &mut [u8], out: &mut [u8], mono_ms: u64) -> Event {
         let frame = match frame::decode(buf) {
             Ok(frame) => frame,
             Err(_) => {
@@ -1298,7 +1310,12 @@ impl Node {
 
         let mut plaintext = [0u8; MAX_INNER];
         let len = match session.open(frame.payload, &[], &mut plaintext) {
-            Ok(len) => len,
+            Ok(len) => {
+                // A used session is a live one: this stamp is what the table's
+                // stalest-eviction measures (#76).
+                session.stamp_used(mono_ms);
+                len
+            }
             Err(_) => {
                 return Event::Ignored {
                     kind: Some(mesh::TYPE_NOISE_ENCRYPTED),
@@ -1434,7 +1451,7 @@ impl Node {
     }
 
     /// Finish an XX handshake and store the session, if it is finished.
-    fn adopt(&mut self, handshake: HandshakeState, now_ms: u64) -> bool {
+    fn adopt(&mut self, handshake: HandshakeState, now_ms: u64, mono_ms: u64) -> bool {
         if !handshake.is_finished() {
             return false;
         }
@@ -1450,6 +1467,10 @@ impl Node {
             Ok(transport) => {
                 let mut session = Session::new(remote, transport);
                 session.stamp_established(now_ms);
+                // The eviction age starts at establishment, in the MONOTONIC domain —
+                // `established_at` is wall clock (#100) and must never be compared
+                // against `last_used_ms` (#76).
+                session.stamp_used(mono_ms);
                 self.store(session)
             }
             Err(_) => false,
@@ -1477,9 +1498,24 @@ impl Node {
                 return true;
             }
         }
-        // No room: replace the first slot. Only reachable after four peers handshaked
-        // without a disconnect, and this board has one link at a time.
-        self.sessions[0] = Some(session);
+        // No room: evict the STALEST session — least recently used, establishment as the
+        // floor — never "the first slot". The first-slot rule (#76's finding) evicted an
+        // arbitrary live conversation: the fifth user in a room killed whichever session
+        // sat in slot 0 mid-conversation, whose next DM then failed and re-handshaked —
+        // churn the phone's rate limiter then throttled. `MAX_SESSIONS` stays 4 (the
+        // supported simultaneous-DM-partner count; RAM budget, research/05 §2.1); a busy
+        // room trades the stalest partner's session for the newcomer's, and the stalest
+        // re-establishes lazily on its next DM — the same path that created it.
+        let mut stalest = 0;
+        let mut oldest = u64::MAX;
+        for (index, slot) in self.sessions.iter().enumerate() {
+            let used = slot.as_ref().map_or(u64::MAX, |s| s.last_used());
+            if used < oldest {
+                oldest = used;
+                stalest = index;
+            }
+        }
+        self.sessions[stalest] = Some(session);
         true
     }
 

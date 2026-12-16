@@ -3021,7 +3021,8 @@ fn peer_for_addr(addr: Address) -> Option<[u8; 8]> {
 }
 
 /// Which link each peer id was last *heard* on — the link its most recent authenticated
-/// evidence (a signed announce, or a completed handshake) arrived on.
+/// evidence (a signed announce, or a completed handshake) arrived on, kept in two grades:
+/// a DIRECT arrival (the peer's own connection) and the latest arrival of any kind.
 ///
 /// `link_carrying` needs this for the session its slot map has lost (#81: one link can carry
 /// two sessions, the one-peer-per-link slot names whichever completed last) — and, since #110,
@@ -3030,35 +3031,54 @@ fn peer_for_addr(addr: Address) -> Option<[u8; 8]> {
 /// map. Bench 2026-12-16: the phone's link dropped with its session still in the table, the
 /// old fallback sealed a DM for it and handed the frame to c2, which relayed the undecryptable
 /// cargo into the mesh where dedup dropped it — and the single outbound slot burned with it.
+/// Bench 2026-12-16 (#76): a relayed announce overwrote a direct one, the relay died, and the
+/// still-connected direct peer became unreachable for `link_carrying` — hence the two grades.
 const PEER_LINK_SLOTS: usize = 4;
 
-/// One `(peer id, link index)` entry; see [`PEER_LINK`].
-type PeerLink = (Option<[u8; 8]>, Option<u8>);
+/// One `(peer id, any-link index, direct-link index)` entry; see [`PEER_LINK`].
+type PeerLink = (Option<[u8; 8]>, Option<u8>, Option<u8>);
 
 static PEER_LINK: NonReentrantMutex<[PeerLink; PEER_LINK_SLOTS]> =
-    NonReentrantMutex::new([(None, None); PEER_LINK_SLOTS]);
+    NonReentrantMutex::new([(None, None, None); PEER_LINK_SLOTS]);
 
-/// Remember the link a peer id was last heard on (a relayed announce names the relay's link —
-/// that is the point: the relay is the path back to the peer).
-fn remember_peer_link(peer: [u8; 8], link: LinkId) {
+/// Remember the link a peer id was last heard on. `direct` marks an arrival on the peer's own
+/// connection (its announce, not one a relay forwarded) — that link is strictly the better
+/// path and must survive a relayed arrival on another link: bench 2026-12-16 (#76): c1's
+/// announce rode the phone's relay AFTER arriving direct, `PEER_LINK` named the phone's link,
+/// the phone hung up, and `link_carrying` returned None for a peer still connected on its own
+/// link — the first lazy DM parked forever.
+fn remember_peer_link(peer: [u8; 8], link: LinkId, direct: bool) {
     PEER_LINK.with(|table| {
         if let Some(entry) = table.iter_mut().find(|entry| entry.0 == Some(peer)) {
             entry.1 = Some(link.index() as u8);
+            if direct {
+                entry.2 = Some(link.index() as u8);
+            }
             return;
         }
         if let Some(entry) = table.iter_mut().find(|entry| entry.0.is_none()) {
-            *entry = (Some(peer), Some(link.index() as u8));
+            *entry = (
+                Some(peer),
+                Some(link.index() as u8),
+                direct.then_some(link.index() as u8),
+            );
         }
     });
 }
 
-fn peer_last_link(peer: [u8; 8]) -> Option<LinkId> {
+/// The link the peer was last DIRECTLY heard on (its own connection), falling back to the
+/// last link of any kind — a relay's link is a path back to the peer, just not the best one.
+/// The links a peer can be reached on, best first: the DIRECT one (its own connection),
+/// then the last link of any kind — a relay's link is a path back to the peer, just not
+/// the best one. Callers still gate each candidate on the link being up and the peer
+/// being fresh.
+fn peer_last_links(peer: [u8; 8]) -> [Option<LinkId>; 2] {
     PEER_LINK.with(|table| {
-        table
-            .iter()
-            .find(|entry| entry.0 == Some(peer))
-            .and_then(|entry| entry.1)
-            .map(|index| LinkId::from_index(index as usize))
+        let entry = table.iter().find(|entry| entry.0 == Some(peer));
+        let direct = entry.and_then(|entry| entry.2);
+        let any = entry.and_then(|entry| entry.1);
+        let to_link = |index: Option<u8>| index.map(|index| LinkId::from_index(index as usize));
+        [to_link(direct), to_link(any)]
     })
 }
 
@@ -3379,7 +3399,16 @@ static SYNC_ANSWERED_AT: NonReentrantMutex<Option<u64>> = NonReentrantMutex::new
 /// handshake is in flight it ignores our message 1 and we answer its message 1 instead —
 /// both paths converge on one session. The NoSession/DecryptFailed trigger in the `0x11`
 /// handler remains as the backstop (`docs/bringup-log.md` §6v).
-const INITIATE_XX: bool = true;
+/// Lazy session establishment (#76, owner decision 2026-12-16): **false** by default —
+/// the board no longer opens XX with every peer it meets, only with peers it has private
+/// traffic for (the send path and the outbox sweep request it through
+/// [`maybe_begin_xx`]). Upstream does the same (`sendOrQueueNoisePayload`: no session →
+/// enqueue + initiate), and the pro-active dial burned the phone's shared handshake rate
+/// budget (10/min per peer, 30/min global) on bystanders the user never messages. A
+/// session with a peer who never sends and never receives from us never exists — that is
+/// the point. Flipped to `true` only for a bench experiment; the peer-id tie-break below
+/// still applies when it is.
+const INITIATE_XX: bool = false;
 
 /// Whether *we* dial `peer`, or wait to be dialled.
 ///
@@ -3731,7 +3760,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     // The session's own evidence of where this peer lives — the completing
                     // handshake frames arrived on `link` (for a relayed handshake, the relay's
                     // link), which is exactly the fallback knowledge `PEER_LINK` exists for.
-                    remember_peer_link(peer_id, link);
+                    // NOT marked direct: a relayed handshake's link is the relay's path, and
+                    // marking it so would outrank the peer's true direct link in
+                    // `link_carrying`'s candidate order. `SESSION_PEERS` still resolves this
+                    // link first — it is checked before `PEER_LINK` is consulted at all.
+                    remember_peer_link(peer_id, link, false);
                 }
             }
             // `step == 1` is the responder's reply to a fresh message 1. While unsynced, our
@@ -4026,8 +4059,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             }
             // An authenticated announce from a foreign peer: this link is where the peer was
             // last heard (its own link, or the relay's — both are a path back to it), so
-            // remember it for `link_carrying`'s fallback ([`PEER_LINK`], #110).
-            remember_peer_link(peer, link);
+            // remember it for `link_carrying`'s fallback ([`PEER_LINK`], #110). A relayed
+            // announce (`relay.is_some()`) must not erase a DIRECT arrival's entry — #76's
+            // bench round, 2026-12-16: c1's announce rode the phone's relay after arriving
+            // direct, the phone hung up, and a parked DM to c1 lost the live direct path.
+            remember_peer_link(peer, link, relay.is_none());
             // Identity dedupe, first half: learn which address this peer id answers on, and notice
             // when the link we heard it on is a *second* link to a peer another slot already
             // serves. The phone reconnects under a fresh resolvable-random address, so the
@@ -5693,14 +5729,16 @@ fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
         // expires on) — a peer heard only through relays is tabled by its relayed
         // announces, so multi-hop routing keeps working; a peer gone past the timeout
         // has no path, and the caller parks.
-        match peer_last_link(peer) {
-            Some(link)
-                if s.up(link) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false) =>
-            {
-                Some(link)
-            }
-            _ => None,
-        }
+        //
+        // #76's bench round splits the memory in two: a DIRECT arrival (the peer's own
+        // connection) beats a relayed one, and each candidate is tried independently —
+        // a stale direct entry whose link died must not shadow a live relay path either.
+        peer_last_links(peer)
+            .into_iter()
+            .flatten()
+            .find(|&candidate| {
+                s.up(candidate) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false)
+            })
     })
 }
 
@@ -5941,6 +5979,14 @@ fn outbox_sweep() {
         };
         let fresh = sent_id == [0u8; 16];
         let id = if fresh { next_message_id() } else { sent_id };
+        // Lazy sessions (#76): a parked DM that has never left and whose peer has no
+        // session IS the private traffic that justifies a handshake — ask for one before
+        // the seal attempt (which would just fail NoSession again). The retry gap and the
+        // session-just-up flush make this a once-per-5 s nudge, not a flood; the DM
+        // itself leaves when `established` fires.
+        if fresh {
+            maybe_begin_xx(peer, link);
+        }
         if outbox_try_one(peer, &text[..len], &id, link) {
             outbox_with(|slots| {
                 if let Some(entry) = slots[at].as_mut().filter(|e| e.peer == peer) {
@@ -5949,6 +5995,61 @@ fn outbox_sweep() {
                 }
             });
         }
+    }
+}
+
+/// Lazy session establishment's engine (#76): open XX to `peer` on `link` when the send
+/// path (or the sweep) first has traffic for a peer we hold no session with. The same
+/// gates as the 0x11-triggered dial: the dev-seed refusal (#23), a synced clock (an
+/// uptime-stamped message 1 is dropped by a stock peer), and the shared handshake retry
+/// gap — so a lazy dial cannot flood a peer that is not answering. The message-1 frame
+/// leaves through the ordinary outbound queue on `link`; when the session completes, the
+/// session-just-up path flushes the parked DM that asked for it. Returns true when a
+/// handshake was actually started.
+fn maybe_begin_xx(peer: [u8; 8], link: LinkId) -> bool {
+    if node(|n| n.session(&peer).is_some()).unwrap_or(true) {
+        return false;
+    }
+    if dev_seed_identity() {
+        return false;
+    }
+    if !CLOCK.with(|c| c.synced()) {
+        return false;
+    }
+    let due = HANDSHAKE_RETRY.with(|last| match *last {
+        None => true,
+        Some(at) => boot_ms().saturating_sub(at) >= HANDSHAKE_RETRY_MS,
+    });
+    if !due {
+        return false;
+    }
+    let mut ephemeral = [0u8; 32];
+    Rng::new().read(&mut ephemeral);
+    let mut frame = [0u8; OUT_BUF];
+    match node(|n| n.begin_handshake(&peer, ephemeral, wall_ms(), &mut frame)) {
+        Some(Ok(len)) => {
+            HANDSHAKE_RETRY.with(|last| *last = Some(boot_ms()));
+            if queue_outbound(link, peer, &frame[..len]) {
+                p5!(
+                    "lazy: no session with {:02x?} — XX message 1 queued on the {} link (#76)",
+                    peer,
+                    link.label()
+                );
+                true
+            } else {
+                p5!("lazy: the outbound slot is busy — the XX waits for the sweep");
+                false
+            }
+        }
+        Some(Err(e)) => {
+            p5!(
+                "lazy: could not start XX with {:02x?}: {:?} — the sweep retries",
+                peer,
+                e
+            );
+            false
+        }
+        None => false,
     }
 }
 
@@ -5996,11 +6097,14 @@ fn console_dm_to(peer: [u8; 8], body: &str) {
             }
         }
         Err(e) => {
-            // A link without a session: park (#80) — the session-up flush or the sweep
-            // re-seals and sends once the session exists.
+            // A link without a session: park (#80) — and, lazy sessions (#76), START the
+            // handshake now: the link is up, this DM is the private traffic that justifies
+            // it, and the session-just-up flush sends the parked text the moment the XX
+            // completes. Upstream's sendOrQueueNoisePayload is exactly this shape.
             outbox_park(peer, text, [0u8; 16], 0);
+            maybe_begin_xx(peer, link);
             p5!(
-                "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox (#80)",
+                "console: could not seal the DM to {:02x?}: {:?} — parked in the outbox, XX requested (#76)",
                 peer,
                 e
             );
