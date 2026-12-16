@@ -167,7 +167,7 @@ impl<'d> SoftSpi<'d> {
         let _ = self.xfer(crc | 0x01);
         // R1 is 0x0rrrrrrr with bit 7 clear; the card answers inside 8 bytes.
         let mut r1 = 0xFF;
-        for _ in 0..8 {
+        for _ in 0..16 {
             r1 = self.xfer(0xFF);
             if r1 & 0x80 == 0 {
                 break;
@@ -187,20 +187,32 @@ impl<'d> SoftSpi<'d> {
     }
 
     /// Wait for a data-block token (0xFE) with a bounded timeout, then read `buf`
-    /// bytes plus the two CRC bytes the card appends.
+    /// bytes plus the two CRC bytes the card appends. Anything that is not 0xFE is
+    /// waited out: 0xFF is idle/deselected, and 0x00 is the card holding DAT0 low —
+    /// busy from the preceding write, which a card may re-assert during the next
+    /// command while it finishes programming (measured on the bench, probe21 run 5,
+    /// 2026-12-16: the read after write +0 saw 0x00 for longer than the old 200 ms
+    /// timeout on a no-name 8 GB card).
     fn read_block(&mut self, buf: &mut [u8]) -> Result<(), SdError> {
         let start = Instant::now();
+        // Diagnostic: remember the first non-0xFE bytes the wait saw, so a timeout says
+        // whether the card was busy (0x00), silent (0xFF) or answering something else.
+        let mut seen = [0u8; 8];
+        let mut seen_n = 0usize;
         loop {
             let b = self.xfer(0xFF);
             if b == 0xFE {
                 break;
             }
-            if b != 0xFF {
-                // A data-error token (0b0000xxxx, bits 4..0 set per spec §7.3.3.2):
-                // report it as a read timeout — the block is not coming.
-                esp_println::println!("P-SD data-error token {b:#04x} while waiting");
+            if seen_n < seen.len() && (seen_n == 0 || seen[seen_n - 1] != b) {
+                seen[seen_n] = b;
+                seen_n += 1;
             }
-            if start.elapsed() > Duration::from_millis(200) {
+            if start.elapsed() > Duration::from_millis(500) {
+                esp_println::println!(
+                    "P-SD read wait saw {:#04x?} in 500 ms ({seen_n} distinct)",
+                    &seen[..seen_n]
+                );
                 return Err(SdError::ReadTimeout);
             }
         }
@@ -217,7 +229,7 @@ impl<'d> SoftSpi<'d> {
     fn wait_ready(&mut self) -> Result<(), SdError> {
         let start = Instant::now();
         while self.xfer(0xFF) == 0x00 {
-            if start.elapsed() > Duration::from_millis(500) {
+            if start.elapsed() > Duration::from_millis(1000) {
                 return Err(SdError::BusyTimeout);
             }
         }
@@ -239,15 +251,62 @@ impl<'d> SoftSpi<'d> {
         }
         let _ = self.xfer(0xFF); // dummy CRC low
         let _ = self.xfer(0xFF); // dummy CRC high
-        let token = self.xfer(0xFF);
-        self.deselect();
+        // The data-response token may take more than one byte to appear (Nwr is not
+        // bounded to 1 byte), and its upper bits are undefined, so poll until a byte
+        // with the token shape arrives: bit 0 = 1 (end bit) and bit 4 = 0. Measured on
+        // the bench (probe21, 2026-12-16): the first write answered within one byte,
+        // the second returned 0xFF first and then 0xC1 — the accepted token 0x05 read
+        // with a one-bit-early byte boundary — so the clock padding in `main` was
+        // raised as well.
+        let token = {
+            let start = Instant::now();
+            let mut t = 0xFF;
+            while t & 0x11 != 0x01 {
+                t = self.xfer(0xFF);
+                if start.elapsed() > Duration::from_millis(100) {
+                    break;
+                }
+            }
+            t
+        };
         if token & 0x1F != 0x05 {
+            // Rejected (CRC error 0x0B / write error 0x0D shapes): release the card and
+            // report — but still drain the busy that follows, so the card is not left
+            // mid-operation when the probe halts.
+            self.settle();
             return Err(SdError::WriteRejected { token });
         }
-        self.cs.set_low();
+        // Accepted: CS stays LOW through the whole busy phase — deselecting between the
+        // response token and busy is the bug that dead-ended the following read on the
+        // bench (probe21 run 7, 2026-12-16: the card busy-asserted during the next
+        // CMD17, went silent, and never delivered the data token).
         let ready = self.wait_ready();
+        // Eight extra clocks with CS LOW after busy ends, before releasing CS (spec
+        // §7.2.2 post-busy requirement): the card needs them to finish its internal
+        // state transition.
+        let _ = self.xfer(0xFF);
         self.deselect();
         ready
+    }
+
+    /// Let the card finish whatever internal operation is in flight (up to 1 s) and
+    /// deselect it cleanly, so a failing probe does not leave the card mid-write when
+    /// the next espflash run resets the board — that wedge is what dead-ended CMD0 on
+    /// both bench cards (probe21 run 4, 2026-12-16).
+    fn settle(&mut self) {
+        self.cs.set_low();
+        let _ = self.wait_ready();
+        self.deselect();
+    }
+
+    /// CMD13 SEND_STATUS: R1 plus the 8-bit card status (error flags like CC_ERROR or
+    /// WRITE_PROT_VIOLATION). Diagnostic only — the probe prints it after a failure.
+    fn send_status(&mut self) -> u8 {
+        let r1 = self.cmd(13, 0);
+        let status = self.xfer(0xFF);
+        self.deselect();
+        esp_println::println!("P-SD CMD13 r1={r1:#04x} status={status:#04x}");
+        status
     }
 
     /// Erase a range of blocks (CMD32/33/38). The card may erase in allocation-unit
@@ -273,6 +332,8 @@ impl<'d> SoftSpi<'d> {
         }
         self.cs.set_low();
         let ready = self.wait_ready();
+        // Same post-busy rule as write_block: 8 clocks with CS LOW before release.
+        let _ = self.xfer(0xFF);
         self.deselect();
         ready
     }
@@ -324,10 +385,17 @@ fn main() -> ! {
         half_bit_spins: 80, // identification phase: spec caps this at 400 kHz
     };
 
-    // 1. ≥ 74 idle clocks with CS high and MOSI high (spec §7.2.1).
+    // 1. ≥ 74 idle clocks with CS high and MOSI high (spec §7.2.1) — three rounds with
+    // real gaps, because a card left mid-write by a previous aborted run (the board was
+    // reset while the card was still programming) only comes back to CMD0 after a long
+    // deselected clock bath; each espflash reset powers the ESP32 down only, never the
+    // card (probe21 run 4, 2026-12-16: two cards both dead to CMD0 until power-cycled).
     spi.mosi.set_high();
-    for _ in 0..12 {
-        let _ = spi.xfer(0xFF);
+    for _ in 0..3 {
+        for _ in 0..10 {
+            let _ = spi.xfer(0xFF);
+        }
+        hold(1000);
     }
 
     // 2. CMD0: go idle. Retries give the card ~1 s to power up.
@@ -339,7 +407,7 @@ fn main() -> ! {
         if r1 == 0x01 {
             break;
         }
-        if start.elapsed() > Duration::from_millis(1000) {
+        if start.elapsed() > Duration::from_millis(2500) {
             esp_println::println!("P-SD RESULT: FAIL no-card (CMD0 r1={r1:#04x})");
             halt();
         }
@@ -382,7 +450,7 @@ fn main() -> ! {
             );
             halt();
         }
-        if start.elapsed() > Duration::from_millis(1500) {
+        if start.elapsed() > Duration::from_millis(2500) {
             esp_println::println!("P-SD RESULT: FAIL init-timeout (ACMD41 never went ready)");
             halt();
         }
@@ -461,44 +529,101 @@ fn main() -> ! {
         capacity_bytes / (1024 * 1024)
     );
 
-    // 7. Speed up: identification is done, transfers may run at the card's rated clock.
-    // Bit-banged, "fast" just means no spin padding beyond the GPIO overhead (~2 MHz
-    // worst case at 240 MHz — well inside the 25 MHz SPI-mode ceiling).
-    spi.half_bit_spins = 0;
+    // 7. No speed-up. Bench evidence (probe21 runs 3-6, 2026-12-16): at 8 spins per
+    // half-bit (~5-10 MHz effective) every 512-byte read failed while the same reads at
+    // the identification speed always succeeded, and the write data-response token came
+    // back bit-shifted (0xC1 = 0x05 one bit early). The bit-banged bus on this board is
+    // honest only at the slow clock — which is what the identification phase runs at —
+    // so the probe keeps it for everything. Throughput is irrelevant here; the storage
+    // layer (#139) can revisit the clock with a scope if it ever needs to.
+    spi.half_bit_spins = 80;
 
-    // Erase a 16-block region, then write 8 pattern blocks into it and read back.
+    // Phase A: write the pattern blocks and verify them with NO erase first. Bench
+    // evidence (probe21 runs 1-3, 2026-12-16): on both boards write block +0 always
+    // succeeded and write +1 always failed after an erase; if phase A passes and phase
+    // B (erase-then-write) fails, the CMD38 erase is what poisons the sequence.
     esp_println::println!(
-        "P-SD erasing {} blocks at block {} (offset {} KiB)",
+        "P-SD phase A: write {TEST_BLOCKS} pattern blocks at block {SD_TEST_BLOCK} (no erase)"
+    );
+    // Minimal repro first: one write, a 1 s settle, then read that block back; plus a
+    // control read of a block that was never written. Separates "reads work but this
+    // block's write broke the card" from "reads after any write are broken".
+    let mut probe_buf = [0u8; 512];
+    esp_println::println!(
+        "P-SD control: reading unwritten block {} (never written)",
+        SD_TEST_BLOCK + 512
+    );
+    match spi.read_data_block(SD_TEST_BLOCK + 512, sdhc, &mut probe_buf) {
+        Ok(()) => esp_println::println!("P-SD control read ok — plain reads work after init"),
+        Err(e) => {
+            esp_println::println!("P-SD control read FAILED: {e:?} — reads are broken generally")
+        }
+    }
+    fill_pattern(&mut probe_buf, 0);
+    esp_println::println!("P-SD minimal: writing one block at {SD_TEST_BLOCK}");
+    match spi.write_block(SD_TEST_BLOCK, &probe_buf) {
+        Ok(()) => esp_println::println!("P-SD minimal write ok"),
+        Err(e) => esp_println::println!("P-SD minimal write FAILED: {e:?}"),
+    }
+    hold(1000);
+    esp_println::println!("P-SD minimal: reading it back after a 1 s settle");
+    match spi.read_data_block(SD_TEST_BLOCK, sdhc, &mut probe_buf) {
+        Ok(()) => esp_println::println!("P-SD minimal read-back ok"),
+        Err(e) => {
+            spi.settle();
+            let _ = spi.send_status();
+            esp_println::println!("P-SD minimal read-back FAILED: {e:?}");
+        }
+    }
+    run_write_verify(&mut spi, sdhc);
+    esp_println::println!("P-SD phase A ok");
+
+    // Phase B: the same with an erase first — the "format" step.
+    esp_println::println!(
+        "P-SD phase B: erasing {} blocks at block {} (offset {} KiB), then the same write/verify",
         ERASE_BLOCKS,
         SD_TEST_BLOCK,
         SD_TEST_BLOCK / 2
     );
     if let Err(e) = spi.erase_range(SD_TEST_BLOCK, SD_TEST_BLOCK + ERASE_BLOCKS as u32 - 1) {
         esp_println::println!(
-            "P-SD warn: erase failed ({:?} — {}) continuing with write anyway",
+            "P-SD phase B warn: erase failed ({:?} — {})",
             e,
             e.describe()
         );
     }
+    run_write_verify(&mut spi, sdhc);
+    esp_println::println!("P-SD phase B ok — erase+write+verify all pass");
 
+    esp_println::println!("P-SD RESULT: OK");
+    esp_println::println!(
+        "P-SD done — record the CID/CSD lines in docs/bringup-log.md §4b (issue #138), then idle"
+    );
+    halt();
+}
+
+/// Write the pattern blocks one at a time and verify each by reading it back; a failure
+/// prints the card's CMD13 status (R2: 16 error bits) and halts. Kept as a function so
+/// phase A and phase B run the identical path.
+fn run_write_verify(spi: &mut SoftSpi<'_>, sdhc: bool) {
     let mut block_buf = [0u8; 512];
     for i in 0..TEST_BLOCKS {
         fill_pattern(&mut block_buf, i);
         if let Err(e) = spi.write_block(SD_TEST_BLOCK + i as u32, &block_buf) {
+            spi.settle();
+            let status = spi.send_status();
             esp_println::println!(
-                "P-SD RESULT: FAIL {} (write block {} + {i}: {e:?})",
+                "P-SD RESULT: FAIL {} (write block {} + {i}: {e:?}, CMD13 status {status:#06x})",
                 e.describe(),
                 SD_TEST_BLOCK
             );
             halt();
         }
-    }
-    esp_println::println!("P-SD wrote {TEST_BLOCKS} pattern blocks — verifying read-back");
-
-    for i in 0..TEST_BLOCKS {
         fill_pattern(&mut block_buf, i);
         let mut read_back = [0u8; 512];
         if let Err(e) = spi.read_data_block(SD_TEST_BLOCK + i as u32, sdhc, &mut read_back) {
+            spi.settle();
+            let _ = spi.send_status();
             esp_println::println!(
                 "P-SD RESULT: FAIL {} (read block {} + {i}: {e:?})",
                 e.describe(),
@@ -522,13 +647,5 @@ fn main() -> ! {
             halt();
         }
     }
-    esp_println::println!("P-SD read-back verified: {TEST_BLOCKS}/512-byte blocks byte-identical");
-
-    esp_println::println!("P-SD RESULT: OK");
-    esp_println::println!(
-        "P-SD done — record the CID/CSD lines in docs/bringup-log.md §4b (issue #138), then idle"
-    );
-    loop {
-        hold(1000);
-    }
+    esp_println::println!("P-SD wrote+verified {TEST_BLOCKS}/512-byte blocks byte-identical");
 }
