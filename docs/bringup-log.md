@@ -304,7 +304,7 @@ test passes, and delete nothing from 4a (it stays as provenance).
 | Touch CS | **33** | same |
 | Touch RST | **none used** | probe never drove one |
 | Touch INT / IRQ | **36** (PENIRQ, active low, needs pull-up) | probe step 8: low=208, high=392 samples while touching and releasing |
-| SD CS / CLK / MOSI / MISO | | |
+| SD CS / CLK / MOSI / MISO | **5 / 18 / 23 / 19** | `probe21` bit-banged SD SPI-mode init (CMD0/CMD8/ACMD41/CMD58), read CID/CSD, wrote and verified 8 blocks both ways — on **both** boards, 2026-12-16 (§6zz-3) |
 | Discrete LED (one of the RGB LEDs; colour not recorded) | **4** | P0 heartbeat toggled GPIO4 at 1 Hz and the owner saw it blink, 2026-12-12 |
 | RGB LED / WS2812 | | |
 | Free GPIOs (usable) | | |
@@ -2073,6 +2073,49 @@ delivered and read receipts, each message shown once. Zero mute time; zero
 board-dialled phone links. `dial_arb_skips` stayed 0 — the phone's linked-state
 advertisement carries no service UUID (`match=no`, 18 B), so the gate is armed for the
 discoverable state but was not exercised; the soak closed on the symptom, not the gate.
+
+## 6zz-3. The SD cards work: bit-banged SPI bring-up on both boards (2026-12-16, #138)
+
+Both boards now carry a card; `probe21` (`feat/138-sd-probe`, the design is
+`docs/research/10-sd-card.md`) bit-bangs SD SPI mode on CS 5 / CLK 18 / MOSI 23 /
+MISO 19 — the slot's documented wiring (§4a candidate B), now electrically confirmed by
+filling §4b's row. Results were identical on both boards, each with its own card:
+
+```
+P-SD CMD0 ok (r1=0x01) — card is idle in SPI mode
+P-SD CMD8 ok — SD v2, echo 0xAA
+P-SD ACMD41 ok — card ready
+P-SD OCR [0xc0, 0xff, 0x80, 0x00] — addressing 512-byte blocks (SDHC/SDXC)
+P-SD CID mid=0x05 name="asdfg\"" (no-name 8 GB cards; psn differs per card)
+P-SD CSD v2 — capacity 7680 MiB
+P-SD control read ok / minimal write + read-back ok
+P-SD wrote+verified 8/512-byte blocks byte-identical        (phase A: no erase)
+P-SD phase B ok — erase+write+verify all pass               (CMD32/33/38 + rewrite)
+P-SD RESULT: OK
+```
+
+Logs: `logs/probe21i-c1.log` (USB1, green c1), `logs/probe21i-c2.log` (USB0, black c2).
+The probe touches a 16-block test region 4 MiB in and never block 0, so any existing
+filesystem survives; a real format is the storage layer's job (#139).
+
+Three lessons the storage layer inherits, all measured here:
+
+1. **CS stays LOW through the whole write-busy phase, and the card needs 8 extra clocks
+   with CS LOW after busy ends.** Deselecting between the response token and the busy
+   wait was the root cause of every write-path failure: the next command then hit a card
+   that busy-asserted mid-response (read wait saw `0x00` then `0xFF` and no data token),
+   or the write's data-response token came back bit-shifted (`0xC1` = `0x05` one bit
+   early) — the card had already moved on.
+2. **The bit-banged bus is only honest at the identification clock** (80 spin-loop
+   iterations per half-bit, ~300-500 kbit/s at 240 MHz). At 8 spins (~5-10 MHz effective)
+   every 512-byte read failed while CID/CSD at the slow clock always succeeded — the
+   clone board's GPIO-matrix + card traces have no margin. Fine for a message log; the
+   storage layer should not assume more without a scope.
+3. **A card left mid-write by a board reset wedges until a real power cycle.** espflash
+   resets the ESP32, never the card's 3.3 V rail; runs 2-4 of the probe saw cards that
+   ignored CMD0 entirely (r1=0xff for seconds) after run 1 aborted mid-write. The probe
+   now drains busy and deselects cleanly on every failure path; any SD user in this repo
+   must do the same, and `fuser /dev/ttyUSB*`-style hygiene extends to the card.
 
 ## 7. Notes and vendor claims (not yet verified)
 
