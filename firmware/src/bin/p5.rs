@@ -199,7 +199,13 @@ const HCI_SLOTS: usize = 4;
 // ~15-19 KiB, peak seen 17.4 KiB before the serve buffers moved onto the heap (#109,
 // +3.4 KiB), so 26 KiB still leaves ~2-5 KiB free; the status line's heap_used= is the
 // thing to watch, and the trade is documented at the top of this file's memory note.
-const HEAP_BYTES: usize = 26 * 1024;
+// 24 KiB, not 26 (#140, bench 2026-12-17): the SD statics (`SD_CARD` with its 512-byte
+// block cache, `CAP_STAGING`, the `LogBackend` enum) cost ~1.2 KiB of .bss, and .stack —
+// the leftover of the DRAM segment — shrank by exactly that; the SD-backed boot chain
+// (sd_init + the card restore path) then tripped the stack guard under `node_init`'s
+// 12 KiB `Node` temporary at the OLD 26 KiB. Two KiB back to the stack; measured peak
+// heap ~20.8 KiB leaves ~3 KiB of headroom, watched via heap_used= in the status line.
+const HEAP_BYTES: usize = 24 * 1024;
 /// Status line cadence (`p3`'s `STATUS_PERIOD`).
 const STATUS_PERIOD: Duration = Duration::from_secs(10);
 
@@ -1073,17 +1079,119 @@ macro_rules! p5 {
 
 /// The message log lives in the last 64 KiB of the 4 MB flash: the app binary ends well
 /// below 0xD3000 and nothing else claims the tail. Sixteen 4 KiB sectors ≈ 190 records of
-/// ~320 B — several days of bench conversation. Recorded in `05` §2.1.
+/// ~320 B — several days of bench conversation. Recorded in `05` §2.1. With a card in the
+/// slot this is the FALLBACK only (#140): see `sd_init`.
 const MSG_LOG_OFFSET: u32 = 0x3F_0000;
 const MSG_LOG_SECTORS: usize = 16;
 
+// ---------------------------------------------------------------------------
+// The SD card (#140): one card, several logs. The card is brought up once
+// (`sd_init`) into `SD_CARD`; every log mounts a zero-sized [`SdGate`] handle whose
+// `Flash` impl forwards into that static (serialized by the non-reentrant mutex) —
+// the logs cannot each own the one card, and the gate keeps the log code unchanged.
+// Card layout, all windows logged at boot (bringup-log §6zz-4):
+//   block 0                    untouched — never the MBR of whatever the card carried;
+//   4 MiB    +   8 KiB         `sdtest`'s acceptance window (kept, §6zz-4);
+//   8 MiB    + 512 KiB         the message log (history);
+//   12 MiB   + 512 KiB         the frame-capture ring (`BITCHAT_CAP=1` only).
+// A card smaller than the top of the last window disables that window rather than
+// writing past its end.
+// ---------------------------------------------------------------------------
+const SD_HISTORY_BASE: usize = 8 * 1024 * 1024;
+const SD_HISTORY_LEN: usize = 512 * 1024;
+const SD_CAPTURE_BASE: usize = 12 * 1024 * 1024;
+const SD_CAPTURE_LEN: usize = 512 * 1024;
+const SD_WINDOW_END: usize = SD_CAPTURE_BASE + SD_CAPTURE_LEN;
+
+type SdFlashT =
+    cyd_board::sd_flash::SdFlash<cyd_sd::spi::BitBangSpi<'static>, cyd_sd::spi::CsOut<'static>>;
+
+/// The card, brought up at boot. `None` when no card answered: everything then falls
+/// back the way it was before #140.
+static SD_CARD: NonReentrantMutex<Option<SdFlashT>> = NonReentrantMutex::new(None);
+
+/// The card slot as a [`cyd_board::store::Flash`]: forwards into [`SD_CARD`]. Both
+/// SD-backed logs mount their own [`cyd_board::store::Region`] over this handle — the
+/// region does the windowing and bounds-checking, the gate does the arbitration.
+struct SdGate;
+
+impl cyd_board::store::Flash for SdGate {
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), cyd_board::store::Error> {
+        SD_CARD.with(|slot| {
+            slot.as_mut()
+                .map_or(Err(cyd_board::store::Error::Flash), |sd| {
+                    sd.read(offset, buf)
+                })
+        })
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), cyd_board::store::Error> {
+        SD_CARD.with(|slot| {
+            slot.as_mut()
+                .map_or(Err(cyd_board::store::Error::Flash), |sd| {
+                    sd.write(offset, data)
+                })
+        })
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), cyd_board::store::Error> {
+        SD_CARD.with(|slot| {
+            slot.as_mut()
+                .map_or(Err(cyd_board::store::Error::Flash), |sd| {
+                    sd.erase(offset, len)
+                })
+        })
+    }
+
+    fn len(&self) -> usize {
+        SD_CARD.with(|slot| slot.as_ref().map_or(0, |sd| sd.len()))
+    }
+}
+
+/// Which device backs the message log this boot — one type for `MSG_LOG` either way.
+/// The flash tail when no card answered; the card's window when it did.
+enum LogBackend {
+    Sd(cyd_board::store::Region<SdGate>),
+    Flash(cyd_board::store::Region<RawFlash>),
+}
+
+impl cyd_board::store::Flash for LogBackend {
+    fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), cyd_board::store::Error> {
+        match self {
+            LogBackend::Sd(region) => region.read(offset, buf),
+            LogBackend::Flash(region) => region.read(offset, buf),
+        }
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), cyd_board::store::Error> {
+        match self {
+            LogBackend::Sd(region) => region.write(offset, data),
+            LogBackend::Flash(region) => region.write(offset, data),
+        }
+    }
+
+    fn erase(&mut self, offset: usize, len: usize) -> Result<(), cyd_board::store::Error> {
+        match self {
+            LogBackend::Sd(region) => region.erase(offset, len),
+            LogBackend::Flash(region) => region.erase(offset, len),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            LogBackend::Sd(region) => region.len(),
+            LogBackend::Flash(region) => region.len(),
+        }
+    }
+}
+
 /// The mounted log; `None` after a mount failure (boot logs it loudly, the session
-/// continues RAM-only). All flash ops under this mutex are synchronous, so a second
-/// `FlashStorage` over `Peripherals::steal()` — the identity store already holds the
-/// first — is safe.
-static MSG_LOG: NonReentrantMutex<
-    Option<cyd_board::msglog::MsgLog<cyd_board::store::Region<RawFlash>>>,
-> = NonReentrantMutex::new(None);
+/// continues RAM-only). All ops under this mutex are synchronous — on the card that is
+/// ~10-20 ms per 512-byte block over the bit-banged bus, so appends run at most once
+/// per shown line and the boot restore is a bounded tail scan, never a full index
+/// (`index_tail`, bringup-log §6zz-4).
+static MSG_LOG: NonReentrantMutex<Option<cyd_board::msglog::MsgLog<LogBackend>>> =
+    NonReentrantMutex::new(None);
 
 /// The RAM index of what the flash ring contains, for the scrollback to read history on
 /// demand (#79) instead of rescanning 64 KiB. One record is always 319 B (fixed 307-byte
@@ -1277,14 +1385,70 @@ fn msglog_repersist(id: u64, status: u8) {
 /// Mount the log and restore what it holds. Runs in `main` before the node exists — the
 /// frame there is shallow, and the scan holds ~3 KB of index that must not sit on the
 /// UI path's stack.
-fn msglog_init() {
-    let storage =
-        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
-    let region = cyd_board::store::Region::new(
-        RawFlash(storage),
-        MSG_LOG_OFFSET as usize,
-        MSG_LOG_SECTORS * cyd_board::msglog::MSG_SECTOR_LEN,
+/// Bring the card up, once, at boot (before `msglog_init`). The four SD GPIOs are
+/// unused by everything else in `p5` (bringup-log §4b), so stealing the peripherals a
+/// second time — the same pattern `msglog_init` already uses for the flash — is safe.
+fn sd_init() {
+    use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
+
+    let p = unsafe { esp_hal::peripherals::Peripherals::steal() };
+    let bus = cyd_sd::spi::BitBangSpi::new(
+        Output::new(p.GPIO18, Level::Low, OutputConfig::default()),
+        Output::new(p.GPIO23, Level::Low, OutputConfig::default()),
+        Input::new(p.GPIO19, InputConfig::default().with_pull(Pull::Up)),
     );
+    let cs = cyd_sd::spi::CsOut::new(Output::new(p.GPIO5, Level::High, OutputConfig::default()));
+    let mut sd = cyd_board::sd_flash::SdFlash::new(cyd_sd::sd::Card::new(bus, cs));
+    match sd.init() {
+        Ok(capacity) if capacity as usize >= SD_WINDOW_END => {
+            esp_println::println!(
+                "P5 sd: card up, {} MiB — history on {} KiB @ {:#x}, capture on {} KiB @ {:#x}",
+                capacity / (1024 * 1024),
+                SD_HISTORY_LEN / 1024,
+                SD_HISTORY_BASE,
+                SD_CAPTURE_LEN / 1024,
+                SD_CAPTURE_BASE
+            );
+            SD_CARD.with(|slot| *slot = Some(sd));
+        }
+        Ok(capacity) => {
+            esp_println::println!(
+                "P5 sd: card up but {} MiB is smaller than the {} MiB window end — history/capture disabled",
+                capacity / (1024 * 1024),
+                SD_WINDOW_END / (1024 * 1024)
+            );
+        }
+        Err(e) => {
+            esp_println::println!(
+                "P5 sd: no card ({:?} — {}) — history stays on the flash tail",
+                e,
+                e.describe()
+            );
+        }
+    }
+}
+
+fn msglog_init() {
+    // The card first (#140): when it is up, the message log lives in its window and the
+    // boot restore is a bounded tail scan (`index_tail`) — a full index over the
+    // bit-banged bus would cost minutes (§6zz-4). No card: the flash tail, unchanged.
+    let sd_backed = SD_CARD.with(|slot| slot.is_some());
+    let region = if sd_backed {
+        LogBackend::Sd(cyd_board::store::Region::new(
+            SdGate,
+            SD_HISTORY_BASE,
+            SD_HISTORY_LEN,
+        ))
+    } else {
+        let storage = esp_storage::FlashStorage::new(unsafe {
+            esp_hal::peripherals::Peripherals::steal().FLASH
+        });
+        LogBackend::Flash(cyd_board::store::Region::new(
+            RawFlash(storage),
+            MSG_LOG_OFFSET as usize,
+            MSG_LOG_SECTORS * cyd_board::msglog::MSG_SECTOR_LEN,
+        ))
+    };
     // Mount INTO the static — the first draft mounted into a local, scanned it, and
     // dropped it: every append then found `MSG_LOG` empty and the log never wrote a byte
     // (found on hardware, 2026-12-17: "msglog: append failed (1)" on the first DM).
@@ -1306,6 +1470,14 @@ fn msglog_init() {
     if !mounted {
         return;
     }
+    // The flash→card migration is NOT on the boot chain (bench 2026-12-17): mounting a
+    // second `MsgLog` over the flash tail and replaying records through the SD write
+    // chain added the depth that tripped the stack guard under `node_init`'s 12 KiB
+    // `Node` temporary. It runs once, from `status_loop`'s first tick, when the
+    // scheduler is up and the frame is shallow again.
+    if sd_backed {
+        MIGRATE_PENDING.store(true, Ordering::SeqCst);
+    }
     // One scan serves both jobs: `index` orders every record ascending by seq — written
     // STRAIGHT INTO the static (the scan allocates nothing, and a stack copy here tripped
     // the boot stack guard on hardware) — the newest-12 restore walks it backwards (newest
@@ -1319,7 +1491,15 @@ fn msglog_init() {
             let Some(log) = slot.as_mut() else {
                 return 0;
             };
-            log.index(&mut ix.0[..])
+            // On the card the bounded tail scan replaces the full index: 4 of the 32
+            // history sectors cover the newest records the 64-slot index can hold
+            // anyway, and each unscanned sector saves ~50 bit-banged block reads
+            // (bringup-log §6zz-4). On flash the full index costs nothing and is kept.
+            if sd_backed {
+                log.index_tail(&mut ix.0[..], 4)
+            } else {
+                log.index(&mut ix.0[..])
+            }
         });
         // Publish the count: the scrollback and the recents read `ix.0[..ix.1]`, and `ix.1`
         // stayed 0 after every boot — restored history was invisible to them until the
@@ -1328,6 +1508,12 @@ fn msglog_init() {
         ix.1 = n;
         n
     });
+    // The restore scratch stays ON THE FRAME, not in statics: `.stack` is the leftover of
+    // the 128 KiB DRAM segment after `.data` + `.bss` (§ heap note at the top of this
+    // file), so every static byte here is a stack byte gone at the `node_init` trip point
+    // below — a zero-sum trade, measured on hardware 2026-12-17 (statics: .stack 31.6 KiB,
+    // same guard trip; frame: scratch popped by the time `node_init` runs). The SD-backed
+    // chain is deeper than the flash one was, which is paid for by the smaller heap below.
     let mut kept: [Option<UiLine>; 12] = [const { None }; 12];
     let mut seen: [u32; 12] = [0; 12];
     let mut kept_n = 0usize;
@@ -1385,6 +1571,236 @@ fn msglog_init() {
     // New arrivals must sort after everything restored (#3's ordering across reboots).
     ARRIVAL_SEQ.fetch_max(max_seq, Ordering::SeqCst);
     p5!("msglog: mounted, {indexed} indexed / {visited} verified, restored {kept_n} lines");
+}
+
+/// One-time migration: the card's history log mounted empty but the flash tail has
+/// records — replay the flash log's newest records into the card, oldest first, so the
+/// history continues where the flash ring left off instead of restarting. Bounded at
+/// [`MIGRATE_RECORDS`] records (a 64-slot stack index, and ~20-40 ms of card bus per
+/// record: the one-time boot cost is logged, not hidden).
+///
+/// Set by `msglog_init` when the log mounted card-backed; consumed (and cleared) by
+/// `status_loop`'s first tick — see the note there for why this is off the boot chain.
+static MIGRATE_PENDING: AtomicBool = AtomicBool::new(false);
+// The appended records carry fresh header seqs but keep their payload seqs, which is
+// exactly the receipt-bump shape the restore already dedupes by (§80's newest-per-line
+// rule) — and the UI orders by the payload's arrival stamp, so migrated lines order
+// exactly where they did before.
+const MIGRATE_RECORDS: usize = 64;
+
+fn migrate_flash_log_to_sd() {
+    // Only a card-backed log migrates, and only from an empty one.
+    let empty = MSG_LOG.with(|slot| {
+        slot.as_mut()
+            .map(|log| {
+                let mut probe = [cyd_board::msglog::RecordLoc {
+                    seq: 0,
+                    at: 0,
+                    len: 0,
+                }; 1];
+                log.index_tail(&mut probe, 1) == 0
+            })
+            .unwrap_or(false)
+    });
+    if !empty {
+        return;
+    }
+    let storage =
+        esp_storage::FlashStorage::new(unsafe { esp_hal::peripherals::Peripherals::steal().FLASH });
+    let region = cyd_board::store::Region::new(
+        RawFlash(storage),
+        MSG_LOG_OFFSET as usize,
+        MSG_LOG_SECTORS * cyd_board::msglog::MSG_SECTOR_LEN,
+    );
+    let mut flash_log =
+        match cyd_board::msglog::MsgLog::mount(region, cyd_board::msglog::MSG_SECTOR_LEN) {
+            Ok(log) => log,
+            Err(_) => return,
+        };
+    // The newest records of the flash ring, newest first, then append in reverse so the
+    // card's log ends oldest-first like any mounted history.
+    let mut index = [cyd_board::msglog::RecordLoc {
+        seq: 0,
+        at: 0,
+        len: 0,
+    }; MIGRATE_RECORDS];
+    let found = flash_log.index(&mut index);
+    let mut buffer = [0u8; MSGREC_LEN];
+    let mut moved = 0usize;
+    for loc in index[..found].iter() {
+        let Ok(read) = flash_log.read_at(loc.at, &mut buffer) else {
+            continue;
+        };
+        let payload = &buffer[..read.len as usize];
+        let appended = MSG_LOG.with(|slot| {
+            slot.as_mut()
+                .and_then(|log| log.append(payload).ok())
+                .is_some()
+        });
+        if !appended {
+            break;
+        }
+        moved += 1;
+    }
+    if moved > 0 {
+        p5!(
+            "msglog: migrated {moved} records from the flash tail to the card (one-time, {} kept of {} scanned)",
+            MIGRATE_RECORDS.min(found),
+            found
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame capture (#140, build-time dev gate). `BITCHAT_CAP=1` mounts a second MsgLog
+// window on the card and records every frame the radio funnels, exactly as it crossed
+// the GATT: received writes (dir `r`) at the two receive funnels, sent frames
+// pre-fragmentation (dir `t`) in the two send funnels — relays and outbox flushes
+// included, because they leave through the same funnels. Payload layout:
+//   [0]=0xC1 magic | [1]=dir | [2]=link index (0xFF = n/a) | [3..5]=wire len (u16 LE) |
+//   [5..9]=wall seconds (u32 LE) | [9..]=the bytes, truncated at 504 (writes longer
+//   than that are the rare >MTU value; the header keeps the true length).
+// Everything on the wire is ciphertext or already-public (announces, digests) —
+// capture never holds plaintext (`docs/research/10-sd-card.md` §6).
+//
+// OFF by default: an append is ~20-40 ms of bit-banged bus inside a link task — a
+// latency a bench session accepts and a phone's link supervision may not. The ring is
+// `capdump`-able from the console (newest records as hex, replayed host-side).
+// ---------------------------------------------------------------------------
+const CAPTURE: bool = option_env!("BITCHAT_CAP").is_some();
+
+/// `0xC1` + dir + link + len(u16) + ts(u32): the capture record's header.
+const CAP_HDR_LEN: usize = 9;
+const CAP_BYTES_MAX: usize = cyd_board::msglog::MSG_PAYLOAD_MAX - CAP_HDR_LEN;
+
+type CaptureLog = cyd_board::msglog::MsgLog<cyd_board::store::Region<SdGate>>;
+
+static CAP_LOG: NonReentrantMutex<Option<CaptureLog>> = NonReentrantMutex::new(None);
+static CAP_FAULTS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// One capture record staged here, not on a link task's stack (the msglog's own append
+/// frame sits under it; both together would be ~1.3 KB of stack the rx task does not
+/// have to spare).
+static CAP_STAGING: NonReentrantMutex<[u8; cyd_board::msglog::MSG_PAYLOAD_MAX]> =
+    NonReentrantMutex::new([0; cyd_board::msglog::MSG_PAYLOAD_MAX]);
+
+fn cap_init() {
+    if !CAPTURE {
+        return;
+    }
+    // Card presence first, mount outside the lock — the mount's restore I/O goes through
+    // `SdGate`, which locks `SD_CARD` again; `NonReentrantMutex` panics on the nesting.
+    let card_up = SD_CARD.with(|slot| slot.is_some());
+    let mounted = if !card_up {
+        false
+    } else {
+        let region = cyd_board::store::Region::new(SdGate, SD_CAPTURE_BASE, SD_CAPTURE_LEN);
+        CAP_LOG.with(|cap| {
+            cap.as_mut().map(|_| true).unwrap_or_else(|| {
+                match cyd_board::msglog::MsgLog::mount(region, cyd_board::msglog::MSG_SECTOR_LEN) {
+                    Ok(log) => {
+                        *cap = Some(log);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+        })
+    };
+    if mounted {
+        // p5!/format_args prints without allocating — this runs BEFORE the heap
+        // exists (`heap_allocator!` comes later in `main`, after the whole shallow
+        // init chain), so an `alloc::format!` here fails the whole boot (bench
+        // 2026-12-17: "memory allocation of 46 bytes failed" right after the
+        // msglog line).
+        p5!(
+            "cap: capture ring on {} KiB @ {:#x}",
+            SD_CAPTURE_LEN / 1024,
+            SD_CAPTURE_BASE
+        );
+    } else {
+        p5!("cap: capture requested but no usable card — off for this boot");
+    }
+}
+
+/// Record one frame crossing the radio. Safe to call from any task: the gate and the
+/// faults check are atomics, the staging buffer and the log each sit behind their own
+/// non-reentrant mutex, and a card that refuses three appends in a row turns capture
+/// off for the session (the same rule `msglog_append` applies).
+fn cap_record(dir: u8, link: u8, bytes: &[u8]) {
+    if !CAPTURE || CAP_FAULTS.load(Ordering::SeqCst) >= 3 || bytes.is_empty() {
+        return;
+    }
+    let wire_len = bytes.len();
+    let take = wire_len.min(CAP_BYTES_MAX);
+    let ts = (wall_ms() / 1000) as u32;
+    CAP_STAGING.with(|staging| {
+        staging[0] = 0xC1;
+        staging[1] = dir;
+        staging[2] = link;
+        staging[3..5].copy_from_slice(&(wire_len as u16).to_le_bytes());
+        staging[5..9].copy_from_slice(&ts.to_le_bytes());
+        staging[9..9 + take].copy_from_slice(&bytes[..take]);
+        let appended = CAP_LOG.with(|slot| {
+            slot.as_mut()
+                .and_then(|log| log.append(&staging[..CAP_HDR_LEN + take]).ok())
+                .is_some()
+        });
+        if appended {
+            CAP_FAULTS.store(0, Ordering::SeqCst);
+        } else {
+            let faults = CAP_FAULTS.fetch_add(1, Ordering::SeqCst) + 1;
+            if faults == 1 || faults == 3 {
+                p5!("cap: append failed ({faults}) — capture degrades after the third");
+            }
+        }
+    });
+}
+
+/// `capdump [n]` — the newest `n` capture records as hex lines a host test replays.
+/// Direction and link come back with each record; the byte count is the WIRE length,
+/// so a truncated capture (>504 bytes) is visible instead of silently short.
+fn cap_dump(newest: usize) {
+    if !CAPTURE {
+        p5!("cap: not a BITCHAT_CAP=1 build — nothing was captured");
+        return;
+    }
+    let mut budget = newest;
+    CAP_LOG.with(|slot| {
+        let Some(log) = slot.as_mut() else {
+            p5!("cap: no capture ring this boot");
+            return;
+        };
+        log.scan_newest_first(|record| {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let body = record.payload;
+            if body.len() < CAP_HDR_LEN || body[0] != 0xC1 {
+                p5!("cap: record {} does not decode — skipped", record.seq);
+                return true;
+            }
+            let wire_len = u16::from_le_bytes([body[3], body[4]]) as usize;
+            let held = body.len() - CAP_HDR_LEN;
+            let mut hex = alloc::string::String::new();
+            for b in &body[CAP_HDR_LEN..] {
+                use core::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            p5!(
+                "cap: seq={} dir={} link={} wire={} held={} ts={} {}{}",
+                record.seq,
+                body[1] as char,
+                body[2],
+                wire_len,
+                held,
+                u32::from_le_bytes([body[5], body[6], body[7], body[8]]),
+                hex,
+                if wire_len > held { " …TRUNCATED" } else { "" }
+            );
+            true
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -4655,6 +5071,7 @@ async fn send_peripheral(
     mtu: u16,
     bytes: &[u8],
 ) -> bool {
+    cap_record(b't', 0xFF, bytes);
     let mut staging = [0u8; FRAGMENT_MAX * FRAGMENT_STRIDE_MAX];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
@@ -4680,6 +5097,7 @@ async fn send_peripheral(
 /// (`write_handle_without_response`, an ATT command) exists in trouble-host 0.8 and is the
 /// switch to flip when a file transfer needs the throughput.
 async fn send_central(client: &Client<'_>, handle: u16, mtu: u16, bytes: &[u8]) -> bool {
+    cap_record(b't', 0xFF, bytes);
     let mut staging = [0u8; FRAGMENT_MAX * FRAGMENT_STRIDE_MAX];
     let mut marks = [(0usize, 0usize); FRAGMENT_MAX];
     match plan_outbound(bytes, mtu, &mut staging, &mut marks) {
@@ -4983,8 +5401,11 @@ async fn main(_spawner: Spawner) {
     identity_init();
     // The message log mounts at the same shallow point of the frame as the identity store:
     // its boot scan holds ~3 KB of index, and everything later on this stack (the node
-    // temporary, the radio bring-up) is deeper (#80 step 2).
+    // temporary, the radio bring-up) is deeper (#80 step 2). The card comes up first when
+    // there is one (#140): `msglog_init` then mounts the history on the card.
+    sd_init();
     msglog_init();
+    cap_init();
     if DEV_SEED_IN_USE.load(Ordering::SeqCst) {
         p5!(
             "boot: WARNING — dev-seed identity in use: the keys are derivable from this public repo, sessions/DMs are refused without ALLOW_DEV_IDENTITY=1 (#23)."
@@ -5247,9 +5668,11 @@ fn console_command(text: &str) {
     match command {
         "" => {}
         "help" => p5!(
-            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | fav <peer-id-hex> | unfav <peer-id-hex> | favs | status | announce | help"
+            "console: dm <text> | dmto <peer-id-hex> <text> | dmc <text> | dmp <text> | pub [#channel] <text> | gnew | gjoin <id-hex> <key-hex> | gdm <id-hex> <text> | fav <peer-id-hex> | unfav <peer-id-hex> | favs | status | announce | capdump | capdump-all | help"
         ),
         "status" => console_status(),
+        "capdump" => cap_dump(16),
+        "capdump-all" => cap_dump(usize::MAX / 2),
         "seqs" => {
             // Diagnostic (#120's bench round): the order the screen's conversation actually
             // has — each RAM line's seq, target and first text bytes in the order
@@ -8359,6 +8782,7 @@ async fn serve_peripheral_link(
                     } else {
                         p5!("rx: {} bytes from {:?} ({})", len, peer, link.label());
                         stats(|s| s.frames_in += 1);
+                        cap_record(b'r', link.index() as u8, &frame[..len]);
                         match node_on_frame(&mut frame[..], len, &mut out[..], link) {
                             Action::Reply(n) => {
                                 send_peripheral(&conn, server, mtu, &out[..n]).await;
@@ -8965,6 +9389,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                         p5!("rx: empty notification, ignored");
                     } else {
                         p5!("rx: {} bytes notified by {:?} (central link)", len, peer);
+                        cap_record(b'r', link.index() as u8, &frame[..len]);
                         stats(|s| s.frames_in += 1);
                         match node_on_frame(&mut frame, len, &mut out, link) {
                             Action::Reply(n) => {
@@ -9194,6 +9619,12 @@ fn link_summary(links: u8) {
 // ---------------------------------------------------------------------------
 
 async fn status_loop() {
+    // #140: the one-time flash→card history migration runs here, not at boot —
+    // `msglog_init` sets `MIGRATE_PENDING`; see the note there for the stack-guard
+    // arithmetic that moved it off the boot chain.
+    if MIGRATE_PENDING.swap(false, Ordering::SeqCst) {
+        migrate_flash_log_to_sd();
+    }
     let start = Instant::now();
     loop {
         Timer::after(STATUS_PERIOD).await;

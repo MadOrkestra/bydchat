@@ -334,6 +334,67 @@ impl<F: Flash> MsgLog<F> {
         count
     }
 
+    /// Index the newest records by walking at most `max_sectors` sectors, starting at
+    /// the ring's active sector and moving backwards, then sorting ascending like
+    /// [`Self::index`] (the same output shape, oldest first).
+    ///
+    /// Why it exists: [`Self::index`] walks the whole window, which is free on NOR
+    /// flash and minutes on the SD card's bit-banged bus (~10-20 ms per block read,
+    /// bringup-log §6zz-4) — and the boot restore only needs the newest records
+    /// anyway. Records append in rising-seq order around the ring, so the active
+    /// sector holds the newest records and each predecessor holds progressively older
+    /// ones; a bounded backward walk yields the newest `out.len()` records provided
+    /// they fit within `max_sectors` sectors.
+    pub fn index_tail(&mut self, out: &mut [RecordLoc], max_sectors: usize) -> usize {
+        let mut count = 0usize;
+        let budget = max_sectors.min(self.sector_count);
+        for back in 0..budget {
+            let sector = (self.active + self.sector_count - back) % self.sector_count;
+            let base = sector * self.sector_len;
+            let mut offset = 0usize;
+            loop {
+                match Self::step(&mut self.flash, base + self.sector_len, base + offset) {
+                    Step::Record { seq, len } => {
+                        let rec = RecordLoc {
+                            seq,
+                            at: (base + offset) as u32,
+                            len: len as u16,
+                        };
+                        if count < out.len() {
+                            out[count] = rec;
+                            count += 1;
+                        } else {
+                            // Full: keep the newest by seq (evict the smallest), the
+                            // same newest-wins rule `index` applies at its old end.
+                            let oldest = (0..count)
+                                .reduce(|a, b| if out[b].seq < out[a].seq { b } else { a })
+                                .unwrap_or(0);
+                            if rec.seq > out[oldest].seq {
+                                out[oldest] = rec;
+                            }
+                        }
+                        offset += MSG_HEADER_LEN + len + MSG_CRC_LEN;
+                    }
+                    Step::Skip(step) => offset += step,
+                    Step::Stop => break,
+                }
+                if offset + MSG_HEADER_LEN > self.sector_len {
+                    break;
+                }
+            }
+        }
+        // The same ascending sort `index` does — the walk is newest-sector-first, so
+        // this is where the order becomes the ascending one callers expect.
+        for i in 1..count {
+            let mut j = i;
+            while j > 0 && out[j].seq < out[j - 1].seq {
+                out.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        count
+    }
+
     /// Read the record whose header sits at region-absolute offset `at` (as [`Self::index`]
     /// reported it) into `buf`, CRC-checked; returns its `(seq, payload len)`. A record that
     /// no longer verifies (erased, torn, CRC mismatch) is an error, never guessed data.
@@ -426,16 +487,23 @@ mod tests {
     /// NOR flash over an array: erase sets bytes to 0xFF; writes may only clear bits.
     struct MemFlash<const N: usize> {
         data: [u8; N],
+        /// Read operations counted — `index_tail`'s bound is a claim about I/O, not
+        /// just output, so the tests assert it.
+        reads: usize,
     }
 
     impl<const N: usize> MemFlash<N> {
         fn erased() -> Self {
-            Self { data: [0xFF; N] }
+            Self {
+                data: [0xFF; N],
+                reads: 0,
+            }
         }
     }
 
     impl<const N: usize> Flash for MemFlash<N> {
         fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), crate::store::Error> {
+            self.reads += 1;
             buf.copy_from_slice(&self.data[offset..offset + buf.len()]);
             Ok(())
         }
@@ -474,6 +542,100 @@ mod tests {
         fn as_str(&self) -> &str {
             core::str::from_utf8(&self.buf[..self.len]).unwrap()
         }
+    }
+
+    #[test]
+    fn index_tail_returns_the_newest_records_bounded_by_sector_budget() {
+        // ~73 bytes per record (9 overhead + 64 payload): 200 records span ~3.6 of the
+        // four 4 KiB sectors, so the newest records live in the last three.
+        let mut flash = MemFlash::<16384>::erased();
+        let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("mount");
+        for i in 0..200u32 {
+            let mut payload = [0u8; 64];
+            payload[..6].copy_from_slice(b"rec-00");
+            payload[4] = b'0' + ((i / 10) % 10) as u8;
+            payload[5] = b'0' + (i % 10) as u8;
+            log.append(&payload).expect("append");
+        }
+
+        // Full index: the reference (all 200 fit the 256-slot index).
+        let mut full = [RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; RECORD_INDEX_MAX];
+        let total = log.index(&mut full);
+        assert_eq!(total, 200);
+
+        // Tail: the newest 8 records out of at most the 2 newest sectors — identical
+        // to the full index's newest 8, ascending like it.
+        let mut tail = [RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; 8];
+        let n = log.index_tail(&mut tail, 2);
+        assert_eq!(n, 8);
+        assert_eq!(&tail[..n], &full[total - 8..total]);
+    }
+
+    #[test]
+    fn index_tail_spends_reads_only_on_its_budget() {
+        // The bound is a claim about I/O, not just output: walking 2 of 4 sectors must
+        // not read the older ones at all. The log borrows the flash for its whole
+        // life, so each measurement takes its own mount (the remount scan cost is the
+        // same for both and cancels in the comparison).
+        let mut flash = MemFlash::<16384>::erased();
+        {
+            let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("mount");
+            for i in 0..120u32 {
+                let mut payload = [0u8; 64];
+                payload[..6].copy_from_slice(b"rec-00");
+                payload[4] = b'0' + ((i / 10) % 10) as u8;
+                payload[5] = b'0' + (i % 10) as u8;
+                log.append(&payload).expect("append");
+            }
+        }
+        let mut tail = [RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; 8];
+        {
+            let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("remount");
+            let n = log.index_tail(&mut tail, 2);
+            assert_eq!(n, 8);
+        }
+        let after_tail = flash.reads;
+        {
+            let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("remount 2");
+            let mut full = [RecordLoc {
+                seq: 0,
+                at: 0,
+                len: 0,
+            }; RECORD_INDEX_MAX];
+            let total = log.index(&mut full);
+            assert!(total > 8);
+        }
+        // Both measurements include an identical remount scan, which cancels.
+        let tail_spent = after_tail;
+        let full_spent = flash.reads - after_tail;
+        assert!(
+            tail_spent < full_spent,
+            "tail (incl. remount) spent {tail_spent} reads, full index (incl. remount) {full_spent}"
+        );
+    }
+
+    #[test]
+    fn index_tail_on_an_empty_log_returns_zero() {
+        let mut flash = MemFlash::<8192>::erased();
+        let mut log = MsgLog::mount(&mut flash, MSG_SECTOR_LEN).expect("mount");
+        let mut tail = [RecordLoc {
+            seq: 0,
+            at: 0,
+            len: 0,
+        }; 8];
+        assert_eq!(log.index_tail(&mut tail, 2), 0);
     }
 
     #[test]

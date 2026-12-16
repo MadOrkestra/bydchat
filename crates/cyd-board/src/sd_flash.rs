@@ -13,8 +13,13 @@
 //!   post-erase read state is implementation-defined. The card's FTL absorbs the write
 //!   amplification; our concern is the semantics.
 //!
-//! The scratch buffer is one 512-byte block, owned by the adapter — no allocation, and
-//! no 4 KiB sector static: SD needs no erase-before-write.
+//! The adapter carries a **one-block read cache**, and the cache doubles as the
+//! write's read-modify-write scratch — one 512-byte buffer total, no allocation, and
+//! no 4 KiB sector static (SD needs no erase-before-write). The cache exists because
+//! the log scans step through records that share a block, and over the bit-banged bus
+//! (~300-500 kbit/s, bringup-log §6zz-3) every repeated block read costs ~10-20 ms:
+//! it turns a sector's ~50-record scan from ~50 block reads into ~9. One block, no
+//! policy: any write or erase that touches the cached block drops it.
 
 use crate::store::{Error, Flash};
 use cyd_sd::sd::{BLOCK_LEN, Card, CsPin, SdError, SpiByte};
@@ -22,15 +27,54 @@ use cyd_sd::sd::{BLOCK_LEN, Card, CsPin, SdError, SpiByte};
 /// An SD card presenting [`Flash`] semantics: byte-addressed, erased = 0xFF.
 pub struct SdFlash<S: SpiByte, C: CsPin> {
     card: Card<S, C>,
-    scratch: [u8; BLOCK_LEN],
+    /// Block-granular cache and RMW scratch in one buffer.
+    cache: [u8; BLOCK_LEN],
+    /// The block held in `cache`; `usize::MAX` = nothing cached.
+    cached_at: usize,
 }
 
 impl<S: SpiByte, C: CsPin> SdFlash<S, C> {
     pub fn new(card: Card<S, C>) -> Self {
         Self {
             card,
-            scratch: [0; BLOCK_LEN],
+            cache: [0; BLOCK_LEN],
+            cached_at: usize::MAX,
         }
+    }
+
+    /// Read one whole block into the cache (a hit is a copy-free no-op); the caller
+    /// then reads `self.cache`. Disjoint field borrows keep this E0499-free.
+    fn cache_block(&mut self, block: usize) -> Result<(), Error> {
+        if self.cached_at != block {
+            self.card
+                .read_block(block as u32, &mut self.cache)
+                .map_err(Self::flash_err)?;
+            self.cached_at = block;
+        }
+        Ok(())
+    }
+
+    /// The cache is stale for `block` after the card's copy of it changed.
+    fn drop_cache_for(&mut self, block: usize) {
+        if self.cached_at == block {
+            self.cached_at = usize::MAX;
+        }
+    }
+
+    /// Patch `cache[start..end]` and write the block back to the card.
+    fn write_back(
+        &mut self,
+        block: usize,
+        start: usize,
+        end: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.cache[start..end].copy_from_slice(data);
+        self.card
+            .write_block(block as u32, &self.cache)
+            .map_err(Self::flash_err)?;
+        self.drop_cache_for(block);
+        Ok(())
     }
 
     /// Initialise the card (idempotent) and report its capacity — a caller that wants
@@ -70,10 +114,8 @@ impl<S: SpiByte, C: CsPin> Flash for SdFlash<S, C> {
             let block = at / BLOCK_LEN;
             let inside = at % BLOCK_LEN;
             let take = (BLOCK_LEN - inside).min(buf.len() - done);
-            self.card
-                .read_block(block as u32, &mut self.scratch)
-                .map_err(Self::flash_err)?;
-            buf[done..done + take].copy_from_slice(&self.scratch[inside..inside + take]);
+            self.cache_block(block)?;
+            buf[done..done + take].copy_from_slice(&self.cache[inside..inside + take]);
             done += take;
         }
         Ok(())
@@ -89,13 +131,8 @@ impl<S: SpiByte, C: CsPin> Flash for SdFlash<S, C> {
             let block = at / BLOCK_LEN;
             let inside = at % BLOCK_LEN;
             let take = (BLOCK_LEN - inside).min(data.len() - done);
-            self.card
-                .read_block(block as u32, &mut self.scratch)
-                .map_err(Self::flash_err)?;
-            self.scratch[inside..inside + take].copy_from_slice(&data[done..done + take]);
-            self.card
-                .write_block(block as u32, &self.scratch)
-                .map_err(Self::flash_err)?;
+            self.cache_block(block)?;
+            self.write_back(block, inside, inside + take, &data[done..done + take])?;
             done += take;
         }
         Ok(())
@@ -122,14 +159,10 @@ impl<S: SpiByte, C: CsPin> Flash for SdFlash<S, C> {
                 self.card
                     .write_block(block as u32, &[0xFF; BLOCK_LEN])
                     .map_err(Self::flash_err)?;
+                self.drop_cache_for(block);
             } else {
-                self.card
-                    .read_block(block as u32, &mut self.scratch)
-                    .map_err(Self::flash_err)?;
-                self.scratch[start..end].fill(0xFF);
-                self.card
-                    .write_block(block as u32, &self.scratch)
-                    .map_err(Self::flash_err)?;
+                self.cache_block(block)?;
+                self.write_back(block, start, end, &[0xFF; BLOCK_LEN][..end - start])?;
             }
         }
         Ok(())

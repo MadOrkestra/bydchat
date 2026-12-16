@@ -13,6 +13,38 @@ fn flash() -> SdFlash<MockCard, MockCs> {
 }
 
 #[test]
+fn repeated_reads_within_a_block_cost_one_card_read() {
+    let mut f = flash();
+    f.init().expect("init");
+    f.write(0, &[0x11; 600]).expect("two blocks written");
+    let mut buf = [0u8; 8];
+    f.read(0, &mut buf).expect("first read");
+    let after_first = f.card().bus().bytes_seen;
+    f.read(4, &mut buf).expect("second read, same block");
+    let after_second = f.card().bus().bytes_seen;
+    assert_eq!(after_second, after_first, "cache hit: no card traffic");
+    f.read(600, &mut buf).expect("third read, other block");
+    assert!(
+        f.card().bus().bytes_seen > after_second,
+        "a different block goes to the card"
+    );
+}
+
+#[test]
+fn a_write_invalidates_the_cached_block() {
+    let mut f = flash();
+    f.init().expect("init");
+    f.write(0, &[0x11; 16]).expect("seed");
+    let mut buf = [0u8; 16];
+    f.read(0, &mut buf).expect("cache the block");
+    f.write(4, &[0x22; 4]).expect("patch through the cache");
+    f.read(0, &mut buf).expect("read back after write");
+    assert_eq!(&buf[..4], &[0x11; 4]);
+    assert_eq!(&buf[4..8], &[0x22; 4]);
+    assert_eq!(&buf[8..], &[0x11; 8]);
+}
+
+#[test]
 fn init_reports_the_mock_capacity() {
     let mut f = flash();
     // The mock's CSD declares 1 MiB — the card's declared capacity, not the mock's

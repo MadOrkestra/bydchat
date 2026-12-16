@@ -2149,6 +2149,53 @@ existing filesystem are still untouched. Host suites: `cyd-sd` 12 mock-card test
 formulas) and `cyd-board` 6 adapter tests (straddling RMW, erase-neighbours,
 out-of-range refusals, the store-log round-trip over a mock card).
 
+## 6zz-5. The conversation moves onto the card: #140 on the bench (2026-12-17)
+
+Issue #140's boot chain, measured on both boards (c2's full runs: `logs/boot-cap-c2-*.log`,
+`logs/live-cap-c1*.log`; c1 the same lines):
+
+- Boot: `P5 sd: card up, 7680 MiB — history on 512 KiB @ 0x800000, capture on 512 KiB @
+  0xc00000`, then `P5 msglog: mounted, 41 indexed / 41 verified, restored 12 lines` —
+  the history restored **from the card** across reflash + power-on reset. A one-time
+  migration replays the flash tail's newest 64 records into the card when the card's
+  log mounts empty (ran on the first SD boot; 41 records carried over).
+- `capdump` (a `BITCHAT_CAP=1` build) prints capture records from all four funnels —
+  `t` records are pre-fragmentation sends (link `255`), `r` records carry the
+  receiving link's index — each with the WIRE length, the HELD byte count (so a
+  >504-byte frame shows `…TRUNCATED` instead of silently short), the wall-clock second
+  and the frame hex.
+- Capture persists across reboot: after a reflash + reset, `capdump` still returns the
+  records written before the reset (seq continuity over the gap in timestamps).
+- `heap_used=` peaked at 18,752 / 24,576 across the live runs.
+
+Three hardware lessons this round, all now encoded as comments at the site:
+
+1. **Nothing may allocate before `heap_allocator!` runs.** `cap_init`'s
+   `alloc::format!` — the first heap allocation in the boot chain — panicked with
+   "memory allocation of 46 bytes failed" because `esp_alloc::heap_allocator!` executes
+   later in `main`, after the whole shallow-init chain. `p5!`/`format_args!` prints
+   without allocating, so all boot-path logging must stay on it.
+2. **`NonReentrantMutex` nesting panics.** `cap_init` held `SD_CARD` while mounting a
+   capture `Region` whose I/O goes through `SdGate` → `SD_CARD.with()` again: "lock is
+   not reentrant". Check card presence first, mount outside the lock.
+3. **`.stack` is the DRAM leftover; the SD statics pushed the boot chain over the
+   guard.** `SD_CARD` (with its 512-byte block cache) + `CAP_STAGING` cost ~1.2 KiB of
+   `.bss`, `.stack` shrank by exactly that, and the SD-backed restore chain sits deeper
+   than the flash one — `node_init`'s 12 KiB `Node` temporary then tripped the stack
+   guard on every boot (both builds, plain and CAP). Moving the restore scratch
+   (12 × `UiLine` + record buffer, ~3.7 KiB) into statics changed nothing — a zero-sum
+   trade, since `.bss` and `.stack` come out of the same segment; the fix was
+   `HEAP_BYTES` 26 → 24 KiB (measured peak heap ~20.8 KiB, `heap_used=` in the status
+   line watches it) which put `.stack` at 37,792 bytes — above the 36,384 the pre-SD
+   build booted with. The flash→card migration also moved off the boot chain to
+   `status_loop`'s first tick (`MIGRATE_PENDING`), trimming the deepest point further.
+
+One thing the bench did NOT reproduce this round: a board-to-board noise SESSION (both
+boards instead linked to the phone, and each heard the other only relayed through it,
+so `dmto`'s XX request had no link to ride). The DM path itself is unchanged by #140
+and was proven in earlier sessions; the capture funnels recorded announces and relayed
+frames in both directions, which is what #140 adds.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
