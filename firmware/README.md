@@ -362,7 +362,9 @@ cannot pass the USB serial device into a container:
 On Linux, where passthrough works, `./dev.sh build` / `./dev.sh flash [ELF]` /
 `./dev.sh monitor` / `./dev.sh board` do the same thing. `./dev.sh test` runs the host-side
 suites for `cyd-board`, `bitchat-proto` (with `selftest`), `bitchat-mesh` and
-`bitchat-noise`. The agent cannot do any of this: no board is attached to the sandbox.
+`bitchat-noise`. When the boards are attached directly (check `ls /dev/ttyUSB*` first —
+see `AGENTS.md` §2), the sandbox flashes them itself: `espflash flash --port /dev/ttyUSBx
+<elf>`.
 
 ## What success and failure look like
 

@@ -39,11 +39,21 @@ host. Do not start UI work before the wire format passes conformance.
 
 ## 2. Environment facts (verified, do not re-litigate)
 
-- The `vb` sandbox has **no Docker daemon and no board attached**, so you cannot
-  build images, run containers or flash. It *does* have the Espressif Rust fork,
-  `espflash`, and (since 2026-12-13) network access, so `cargo +esp build`,
-  `cargo +esp clippy`, host `cargo test` and dependency fetches all work here —
-  which is why every claim in a commit must have been checked that way.
+- **Boards: verify, never assume.** Before claiming you cannot flash or verify on
+  hardware, **look at the USB ports** — `ls /dev/ttyUSB* /dev/ttyACM*`, `lsusb | grep -i
+  serial` (the CH340s are `1a86:7523`) and `espflash board-info`. The current setup
+  **does** attach both bench boards (c2 `c0:cd:d6:85:75:9c` and c1 `ec:64:c9:90:f9:28`
+  behind CH340 bridges, usually `/dev/ttyUSB0` and `/dev/ttyUSB1` — the ports swap
+  between sessions, so the MAC check is the only truth). What hardware is present
+  changes between environments and sessions: 2026-12-13's sandbox had none, today's has
+  both, and a session that "knows" either fact without checking gets it wrong. Flashing
+  and monitoring the dev boards from the sandbox works (`espflash flash --port …`,
+  `espflash monitor`).
+- The `vb` sandbox has **no Docker daemon**, so you cannot build images or run
+  containers. It *does* have the Espressif Rust fork, `espflash`, and (since
+  2026-12-13) network access, so `cargo +esp build`, `cargo +esp clippy`, host
+  `cargo test` and dependency fetches all work here — which is why every claim in a
+  commit must have been checked that way.
 - `rust-toolchain.toml` pins `channel = "esp"` for the whole repository, so plain
   `cargo` fails anywhere that toolchain is not installed (CI, a fresh checkout).
   Use `cargo +esp` for firmware and `RUSTUP_TOOLCHAIN=stable cargo ...` — or
@@ -173,6 +183,12 @@ from a stale target directory. Do not repeat either.
   opened for; that hides the commit from the PR the reviewer expects and mixes change sets.
   If the checkout sits on an open PR's branch and new unrelated work starts, cut a fresh
   branch off `main` for it.
+- **Claim an issue before working on it.** The moment work on a GitHub issue starts,
+  the issue is marked **in progress**: assign yourself and add the `in progress` label
+  (`gh issue edit <nr> --add-assignee @me --add-label "in progress"`). An issue that
+  silently becomes a branch is invisible to the other side and invites duplicate work.
+  If the work is abandoned or the issue is closed without a fix, say so on the issue
+  rather than leaving it claimed.
 - **The PR's base is `main`.** After `gh pr create`, read back the PR with
   `gh pr view --json baseRefName` and fix it (`gh pr edit --base main`) when it is not.
   `gh` may suggest the *parent* branch as base when the head was cut from one — that

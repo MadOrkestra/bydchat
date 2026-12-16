@@ -2196,6 +2196,34 @@ so `dmto`'s XX request had no link to ride). The DM path itself is unchanged by 
 and was proven in earlier sessions; the capture funnels recorded announces and relayed
 frames in both directions, which is what #140 adds.
 
+## 6zz-6. The v0.2.0 release image, flashed and verified on both boards (2026-12-16)
+
+The tagged release (`v0.2.0`, commit `e8e3119`) was flashed from the sandbox directly —
+the first bench round driven end to end from here (the sandbox has both boards on
+`/dev/ttyUSB0`/`/dev/ttyUSB1`; see `AGENTS.md` §2, "verify, never assume"). Method:
+`espflash flash --port <p> --flash-size 4mb /tmp/p5-v0.2.0.elf` with the exact ELF the
+published `.bin` asset was saved from, then a 30 s raw serial capture (a stdlib
+termios+RTS reset reader, `/tmp/mon.py` — espflash's `--monitor` needs a TTY and dies
+with "Failed to initialize input reader" under a piped sandbox shell; the flash itself
+needs no TTY). Logs: `logs/flash-v020-c2-full.log`, `logs/monitor-v020-c2-raw.log`
+(ttyUSB0 = c2, `c0:cd:d6:85:75:9c`), `logs/monitor-v020-c1-raw.log` (ttyUSB1 = c1,
+`ec:64:c9:90:f9:28`).
+
+Both boards boot the release image cleanly: `P5 board: mac=… firmware=v0.2.0` (the new
+banner naming the release), hw-SHA known-answer test ok, identity/nickname/clock loaded
+from the NVS log, `sdtest`-era cards up, msglog restored 12 lines on both, radio up,
+c1↔c2 linked (c1 `peripheral0=up(mtu=251)` carrying c2's link, `clock=synced`, healthy
+10 s status lines, heap 17,360 / 24,576 B).
+
+**Expected, and the reason sessions/DMs are refused in this build:** both boards' NVS
+still holds the public dev-seed identities, and the release build does not set
+`ALLOW_DEV_IDENTITY=1` — `P5 nvs: WARNING the loaded identity is a public dev seed …
+sessions/DMs will be refused (#23, #66)` fires on both. That is the #23 design working
+as intended on a release build. Moving the bench to real identities means erasing the
+NVS partition (`esptool.py erase_region 0x9000 0x6000`, the log's identity/group/favourite
+records live there — first boot then generates a TRNG identity) — an owner decision,
+since it changes both boards' peer IDs and the phone's contact history.
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
