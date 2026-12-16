@@ -3021,7 +3021,8 @@ fn peer_for_addr(addr: Address) -> Option<[u8; 8]> {
 }
 
 /// Which link each peer id was last *heard* on — the link its most recent authenticated
-/// evidence (a signed announce, or a completed handshake) arrived on.
+/// evidence (a signed announce, or a completed handshake) arrived on, kept in two grades:
+/// a DIRECT arrival (the peer's own connection) and the latest arrival of any kind.
 ///
 /// `link_carrying` needs this for the session its slot map has lost (#81: one link can carry
 /// two sessions, the one-peer-per-link slot names whichever completed last) — and, since #110,
@@ -3030,35 +3031,54 @@ fn peer_for_addr(addr: Address) -> Option<[u8; 8]> {
 /// map. Bench 2026-12-16: the phone's link dropped with its session still in the table, the
 /// old fallback sealed a DM for it and handed the frame to c2, which relayed the undecryptable
 /// cargo into the mesh where dedup dropped it — and the single outbound slot burned with it.
+/// Bench 2026-12-16 (#76): a relayed announce overwrote a direct one, the relay died, and the
+/// still-connected direct peer became unreachable for `link_carrying` — hence the two grades.
 const PEER_LINK_SLOTS: usize = 4;
 
-/// One `(peer id, link index)` entry; see [`PEER_LINK`].
-type PeerLink = (Option<[u8; 8]>, Option<u8>);
+/// One `(peer id, any-link index, direct-link index)` entry; see [`PEER_LINK`].
+type PeerLink = (Option<[u8; 8]>, Option<u8>, Option<u8>);
 
 static PEER_LINK: NonReentrantMutex<[PeerLink; PEER_LINK_SLOTS]> =
-    NonReentrantMutex::new([(None, None); PEER_LINK_SLOTS]);
+    NonReentrantMutex::new([(None, None, None); PEER_LINK_SLOTS]);
 
-/// Remember the link a peer id was last heard on (a relayed announce names the relay's link —
-/// that is the point: the relay is the path back to the peer).
-fn remember_peer_link(peer: [u8; 8], link: LinkId) {
+/// Remember the link a peer id was last heard on. `direct` marks an arrival on the peer's own
+/// connection (its announce, not one a relay forwarded) — that link is strictly the better
+/// path and must survive a relayed arrival on another link: bench 2026-12-16 (#76): c1's
+/// announce rode the phone's relay AFTER arriving direct, `PEER_LINK` named the phone's link,
+/// the phone hung up, and `link_carrying` returned None for a peer still connected on its own
+/// link — the first lazy DM parked forever.
+fn remember_peer_link(peer: [u8; 8], link: LinkId, direct: bool) {
     PEER_LINK.with(|table| {
         if let Some(entry) = table.iter_mut().find(|entry| entry.0 == Some(peer)) {
             entry.1 = Some(link.index() as u8);
+            if direct {
+                entry.2 = Some(link.index() as u8);
+            }
             return;
         }
         if let Some(entry) = table.iter_mut().find(|entry| entry.0.is_none()) {
-            *entry = (Some(peer), Some(link.index() as u8));
+            *entry = (
+                Some(peer),
+                Some(link.index() as u8),
+                direct.then_some(link.index() as u8),
+            );
         }
     });
 }
 
-fn peer_last_link(peer: [u8; 8]) -> Option<LinkId> {
+/// The link the peer was last DIRECTLY heard on (its own connection), falling back to the
+/// last link of any kind — a relay's link is a path back to the peer, just not the best one.
+/// The links a peer can be reached on, best first: the DIRECT one (its own connection),
+/// then the last link of any kind — a relay's link is a path back to the peer, just not
+/// the best one. Callers still gate each candidate on the link being up and the peer
+/// being fresh.
+fn peer_last_links(peer: [u8; 8]) -> [Option<LinkId>; 2] {
     PEER_LINK.with(|table| {
-        table
-            .iter()
-            .find(|entry| entry.0 == Some(peer))
-            .and_then(|entry| entry.1)
-            .map(|index| LinkId::from_index(index as usize))
+        let entry = table.iter().find(|entry| entry.0 == Some(peer));
+        let direct = entry.and_then(|entry| entry.2);
+        let any = entry.and_then(|entry| entry.1);
+        let to_link = |index: Option<u8>| index.map(|index| LinkId::from_index(index as usize));
+        [to_link(direct), to_link(any)]
     })
 }
 
@@ -3740,7 +3760,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
                     // The session's own evidence of where this peer lives — the completing
                     // handshake frames arrived on `link` (for a relayed handshake, the relay's
                     // link), which is exactly the fallback knowledge `PEER_LINK` exists for.
-                    remember_peer_link(peer_id, link);
+                    // NOT marked direct: a relayed handshake's link is the relay's path, and
+                    // marking it so would outrank the peer's true direct link in
+                    // `link_carrying`'s candidate order. `SESSION_PEERS` still resolves this
+                    // link first — it is checked before `PEER_LINK` is consulted at all.
+                    remember_peer_link(peer_id, link, false);
                 }
             }
             // `step == 1` is the responder's reply to a fresh message 1. While unsynced, our
@@ -4035,8 +4059,11 @@ fn node_on_frame(frame: &mut [u8], received: usize, out: &mut [u8], link: LinkId
             }
             // An authenticated announce from a foreign peer: this link is where the peer was
             // last heard (its own link, or the relay's — both are a path back to it), so
-            // remember it for `link_carrying`'s fallback ([`PEER_LINK`], #110).
-            remember_peer_link(peer, link);
+            // remember it for `link_carrying`'s fallback ([`PEER_LINK`], #110). A relayed
+            // announce (`relay.is_some()`) must not erase a DIRECT arrival's entry — #76's
+            // bench round, 2026-12-16: c1's announce rode the phone's relay after arriving
+            // direct, the phone hung up, and a parked DM to c1 lost the live direct path.
+            remember_peer_link(peer, link, relay.is_none());
             // Identity dedupe, first half: learn which address this peer id answers on, and notice
             // when the link we heard it on is a *second* link to a peer another slot already
             // serves. The phone reconnects under a fresh resolvable-random address, so the
@@ -5702,14 +5729,16 @@ fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
         // expires on) — a peer heard only through relays is tabled by its relayed
         // announces, so multi-hop routing keeps working; a peer gone past the timeout
         // has no path, and the caller parks.
-        match peer_last_link(peer) {
-            Some(link)
-                if s.up(link) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false) =>
-            {
-                Some(link)
+        //
+        // #76's bench round splits the memory in two: a DIRECT arrival (the peer's own
+        // connection) beats a relayed one, and each candidate is tried independently —
+        // a stale direct entry whose link died must not shadow a live relay path either.
+        for candidate in peer_last_links(peer).into_iter().flatten() {
+            if s.up(candidate) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false) {
+                return Some(candidate);
             }
-            _ => None,
         }
+        None
     })
 }
 
