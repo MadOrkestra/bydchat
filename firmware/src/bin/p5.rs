@@ -5733,12 +5733,12 @@ fn link_carrying(peer: [u8; 8]) -> Option<LinkId> {
         // #76's bench round splits the memory in two: a DIRECT arrival (the peer's own
         // connection) beats a relayed one, and each candidate is tried independently —
         // a stale direct entry whose link died must not shadow a live relay path either.
-        for candidate in peer_last_links(peer).into_iter().flatten() {
-            if s.up(candidate) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false) {
-                return Some(candidate);
-            }
-        }
-        None
+        peer_last_links(peer)
+            .into_iter()
+            .flatten()
+            .find(|&candidate| {
+                s.up(candidate) && node(|n| n.peer_active(&peer, boot_ms())).unwrap_or(false)
+            })
     })
 }
 
