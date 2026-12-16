@@ -1,4 +1,4 @@
-# Using bitchat-cyd — flashing and running the firmware
+# Using bydchat — flashing and running the firmware
 
 This guide is for someone who has the hardware and wants **bitchat on it**: flash the
 firmware, let it find the mesh, and chat. For the project overview see
@@ -47,14 +47,14 @@ An unknown board variant may need `BITCHAT_PANEL` (panel init) and `BITCHAT_CAL`
 
 Releases are cut per [`docs/releases.md`](docs/releases.md) and published on the GitHub
 [Releases](https://github.com/MadOrkestra/bitchat-cyd/releases) page, with the changes in
-[`CHANGELOG.md`](CHANGELOG.md). A release carries two assets for the `p5` node: the
-flashable image (`p5-vX.Y.Z.bin`, for `esptool` or `espflash`) and the ELF
-(`p5-vX.Y.Z.elf`, which `espflash` converts on the fly). The firmware version is in the
+[`CHANGELOG.md`](CHANGELOG.md). A release carries two assets for the `bydchat` node: the
+flashable image (`bydchat-vX.Y.Z.bin`, for `esptool` or `espflash`) and the ELF
+(`bydchat-vX.Y.Z.elf`, which `espflash` converts on the fly). The firmware version is in the
 boot banner, so the banner tells you which release you are running.
 
 ```bash
-# from a release: download p5-vX.Y.Z.bin (or the .elf) from the Releases page, then
-espflash flash --port /dev/ttyUSB0 --flash-size 4mb p5-v0.2.0.bin
+# from a release: download bydchat-vX.Y.Z.bin (or the .elf) from the Releases page, then
+espflash flash --port /dev/ttyUSB0 --flash-size 4mb bydchat-v0.2.0.bin
 espflash monitor --port /dev/ttyUSB0        # watch the boot log; the banner names the version
 ```
 
@@ -62,18 +62,18 @@ espflash monitor --port /dev/ttyUSB0        # watch the boot log; the banner nam
 
 ```bash
 git clone https://github.com/MadOrkestra/bitchat-cyd
-cd bitchat-cyd
+cd bydchat
 
 # inside the provided container (Docker):
 ./dev.sh build    # builds every firmware binary
 # …or, on a host with the esp toolchain, the same command directly:
-BITCHAT_UI=1 cargo +esp build --release --locked --bin p5
+BITCHAT_UI=1 cargo +esp build --release --locked --bin bydchat
 
-espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/p5
+espflash flash --port /dev/ttyUSB0 target/xtensa-esp32-none-elf/release/bydchat
 espflash monitor --port /dev/ttyUSB0
 ```
 
-`p5` is the binary that is a bitchat peer. The other binaries under `firmware/src/bin/`
+`bydchat` is the binary that is a bitchat peer. The other binaries under `firmware/src/bin/`
 are phase acceptance demos (display, touch, codec self-test) — useful for checking a new
 board, not for chatting. Per-binary detail: [`firmware/README.md`](firmware/README.md).
 

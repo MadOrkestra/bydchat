@@ -15,7 +15,7 @@
 #   * keeps cargo/target caches in named volumes (fast rebuilds, no host pollution)
 #
 # Requires Docker Compose v2.24+ (for the "${VAR:-default}" interpolation in `devices`).
-name: bitchat-cyd
+name: bydchat
 
 services:
   dev:
@@ -26,8 +26,8 @@ services:
         USER_UID: "${USER_UID:-1000}"
         USER_GID: "${USER_GID:-1000}"
         INSTALL_PROBE_RS: "${INSTALL_PROBE_RS:-false}"
-    image: bitchat-cyd-dev:local
-    container_name: bitchat-cyd-dev
+    image: bydchat-dev:local
+    container_name: bydchat-dev
     working_dir: /work
     init: true
     stdin_open: true

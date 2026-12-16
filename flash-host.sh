@@ -25,8 +25,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 cd "$SCRIPT_DIR"
 
 # Override to flash the probe:  ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh
-ELF_REL="${ELF_REL:-/target/xtensa-esp32-none-elf/release/bitchat-cyd}"
-ELF_OUT="${ELF_OUT:-$SCRIPT_DIR/bitchat-cyd.elf}"
+ELF_REL="${ELF_REL:-/target/xtensa-esp32-none-elf/release/bydchat}"
+ELF_OUT="${ELF_OUT:-$SCRIPT_DIR/bydchat.elf}"
 
 die() { printf 'flash-host.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '\033[1;36m▸\033[0m %s\n' "$*"; }

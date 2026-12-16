@@ -1,4 +1,4 @@
-# bitchat-cyd — development documentation
+# bydchat — development documentation
 
 **This tree is for the people developing the firmware.** If you want to flash and run
 bitchat on a CYD, start at the root: [`../README.md`](../README.md) (project overview) and
@@ -83,8 +83,8 @@ LICENSE                   dual-notice: MIT OR Apache-2.0 (+ LICENSE-MIT / LICENS
 AGENTS.md                 working rules: layers, codec, sources, secrets, commits
 CHANGELOG.md              firmware changelog (Keep a Changelog; tags vX.Y.Z)
 docs/                     this tree: status, bring-up, research (see the index in §7)
-firmware/                 binary crate: the p5 node + one demo/self-test binary per phase
-  src/bin/p5.rs           the bitchat peer the boards run (UI, NVS, outbox, scrollback)
+firmware/                 binary crate: the bydchat node + one demo/self-test binary per phase
+  src/bin/bydchat.rs           the bitchat peer the boards run (UI, NVS, outbox, scrollback)
   src/main.rs             P0: banner, 500 ms tick, GPIO4 heartbeat
   src/bin/probe.rs        P0.5: the one-shot pin-map probe (+ probe19/20/21 SD re-runs)
   src/bin/p1.rs           P1: display acceptance
@@ -129,7 +129,7 @@ twelve lines persist to a CRC'd flash log, and the BLE controller competes for t
 ### 2.2 Board variants on the bench
 
 Case colour identifies a board; the full table is `bringup-log.md` §1c. Panel selection is
-**structural**: `panel()` in `firmware/src/bin/p5.rs` reads the per-MAC `BOARDS` table, so
+**structural**: `panel()` in `firmware/src/bin/bydchat.rs` reads the per-MAC `BOARDS` table, so
 one binary cannot be built with the wrong panel (`BITCHAT_PANEL` is only the fallback for a
 board the table does not know).
 
@@ -179,8 +179,8 @@ dark/white-screen symptom table: [`display-and-pins.md`](display-and-pins.md).
 
 | Binary | Proves | Flash |
 |---|---|---|
-| `p5` | **the node the boards run**: a real bitchat peer — 512-byte GATT value, signed announce, fragmented transport, touch UI, NVS identity, outbox, flash history | `BITCHAT_UI=1 cargo +esp build --release --locked --bin p5` |
-| `bitchat-cyd` (`main.rs`) | P0: the build → flash → monitor loop; tick on UART0 | `./flash-host.sh` (the default `ELF_REL`) |
+| `bydchat` | **the node the boards run**: a real bitchat peer — 512-byte GATT value, signed announce, fragmented transport, touch UI, NVS identity, outbox, flash history | `BITCHAT_UI=1 cargo +esp build --release --locked --bin bydchat` |
+| `p0` (`main.rs`) | P0: the build → flash → monitor loop; tick on UART0 | `./flash-host.sh` (the default `ELF_REL`) |
 | `probe` | P0.5: the pin map (one-shot scripted steps, §4b of the bring-up log) | `ELF_REL=/target/xtensa-esp32-none-elf/release/probe ./flash-host.sh` |
 | `p1` | P1: fills, colour bars, border, text, counter | `ELF_REL=…/p1 ./flash-host.sh` |
 | `p2` | P2: corners, tolerance, 12 buttons | `ELF_REL=…/p2 ./flash-host.sh` |
@@ -210,7 +210,7 @@ Seven crates; the first five are `#![no_std]` and allocator-free, and all seven 
 Stack choices, with dates: `no_std` esp-hal 1.3.0 (pinned 2026-12-08) + esp-radio
 1.0.0-rc.0 + esp-rtos 0.5.0 behind the default `p3-ble` feature; trouble-host 0.8.0 for BLE
 (central *and* peripheral roles with GATT client *and* server — exactly bitchat's peer
-model, running in `p5`); a hand-rolled display driver (chunked writes, no framebuffer) and
+model, running in `bydchat`); a hand-rolled display driver (chunked writes, no framebuffer) and
 hand-rolled XPT2046 stack — `mipidsi` never made it in; RustCrypto `x25519-dalek`,
 `chacha20poly1305`, `ed25519-dalek`; every SHA-256 in the firmware runs on the ESP32's
 hardware SHA accelerator with a boot-time known-answer self-test. Rationale, alternatives

@@ -58,35 +58,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b7e4c2464d97fe331d41de9d5db0def0a96f4d823b8b32a2efd503578988973"
 
 [[package]]
-name = "bitchat-cyd"
-version = "0.2.0"
-dependencies = [
- "bitchat-node",
- "bitchat-proto",
- "bt-hci 0.10.1",
- "bt-hci-transport",
- "cyd-board",
- "cyd-sd",
- "cyd-ui",
- "embassy-executor",
- "embassy-futures",
- "embassy-time",
- "embedded-graphics",
- "embedded-storage",
- "esp-alloc",
- "esp-bootloader-esp-idf",
- "esp-hal",
- "esp-println",
- "esp-radio",
- "esp-rtos",
- "esp-storage",
- "esp-sync 0.4.0",
- "static_cell",
- "trouble-host",
- "u8g2-fonts",
-]
-
-[[package]]
 name = "bitchat-mesh"
 version = "0.1.0"
 dependencies = [
@@ -230,6 +201,35 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "bydchat"
+version = "0.2.0"
+dependencies = [
+ "bitchat-node",
+ "bitchat-proto",
+ "bt-hci 0.10.1",
+ "bt-hci-transport",
+ "cyd-board",
+ "cyd-sd",
+ "cyd-ui",
+ "embassy-executor",
+ "embassy-futures",
+ "embassy-time",
+ "embedded-graphics",
+ "embedded-storage",
+ "esp-alloc",
+ "esp-bootloader-esp-idf",
+ "esp-hal",
+ "esp-println",
+ "esp-radio",
+ "esp-rtos",
+ "esp-storage",
+ "esp-sync 0.4.0",
+ "static_cell",
+ "trouble-host",
+ "u8g2-fonts",
+]
 
 [[package]]
 name = "bytemuck"

@@ -14,7 +14,7 @@ only authority for pin numbers).
 bridges — c1 (MAC `6c:c8:40:5c:54:fc`, `/dev/ttyUSB0`) and c2 (MAC `00:70:07:81:4b:ec`,
 `/dev/ttyUSB1`, mapped as `ESPFLASH_PORT_2` in `compose.yaml`) — plus a phone running the
 official bitchat app, which remains the reference implementation. The two boards run the same
-`p5` binary with different build-time identities (`BITCHAT_IDENTITY_GEN` 3/4, `BITCHAT_NICKNAME`
+`bydchat` binary with different build-time identities (`BITCHAT_IDENTITY_GEN` 3/4, `BITCHAT_NICKNAME`
 `c1`/`c2`; see `docs/bringup-log.md` §6za). Two simultaneous links per board are proven on
 hardware (two peripheral slots, §6zc), so a relay test with our own nodes is now possible —
 but there is still no third board, so three-hop relays stay untestable; do not write acceptance
@@ -24,7 +24,7 @@ Seven crates exist and are host-tested (`bitchat-proto` wire format, `bitchat-no
 the XX handshake, `bitchat-mesh` the mesh rules above them, `bitchat-node` the glue that
 makes them a conversation, `cyd-board` display and touch, `cyd-ui` the P7 chat UI,
 `cyd-sd` bit-banged SD access); the firmware bins under `firmware/src/bin/` are the
-per-phase acceptance demos plus `p5`, the node the boards actually run. P0–P7 are
+per-phase acceptance demos plus `bydchat`, the node the boards actually run. P0–P7 are
 implemented and hardware-verified (the last bench proof is the #76 lazy-session chain);
 the compressed-payload decision is closed (decode yes, emit no). Current open work lives
 in `docs/STATUS.md` §5 — read it, do not assume this file is current.

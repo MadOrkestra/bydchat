@@ -1,5 +1,24 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-16 (session: rule fixes, v0.2.0 bench-verified, **the
+firmware is `bydchat`** — #152, PR in flight). **Rules:** `AGENTS.md` §2 now says
+**verify the USB ports, never assume no hardware** — both boards are attached to the
+sandbox (`/dev/ttyUSB0`/`USB1` behind CH340s; `espflash` flashes and monitors from
+here; a stdlib RTS-reset reader, `/tmp/mon.py`, replaces `espflash --monitor`, which
+needs a TTY); §7a says **a claimed issue is marked in progress** (assignee + the
+`in progress` label) the moment work starts. **Bench:** the tagged `v0.2.0` image was
+flashed and verified on **both** boards (banner `firmware=v0.2.0`, radio up, c1↔c2
+link, msglog restored; §6zz-6). Both still hold **dev-seed identities**, so a release
+build refuses sessions/DMs by design (#23) — moving the bench to TRNG identities needs
+an NVS erase (`esptool.py erase_region 0x9000 0x6000`): owner decision. **The rename**
+(#152): the flashed product is `firmware/src/bin/bydchat.rs` → bin `bydchat`; the P0
+skeleton bin is now `p0` (explicit `[[bin]]`, it used to be named after the package);
+compose project/container/image names, `dev.sh`/`flash-host.sh` defaults and CI's bin
+list follow; the `bitchat-*` protocol crates keep their names (they name the wire
+format), and the dev-seed domain constants (`b"p5/cyd-…"`) are untouched — they are
+baked into past bench replays. **The repo-name rename is the owner's step** (API 403
+from the sandbox token); old URLs redirect after it, so doc links need no edit.
+
 **Last updated:** 2026-12-16 (session: releases automated, Dependabot on, #83 closed,
 v0.2.0 cut). **#83 closed** by PR #150: root `README.md` is the user front page, root
 `USAGE.md` is the public flash/usage guide, `docs/README.md` is the developer handbook
@@ -463,7 +482,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
 | `firmware/src/bin/p2.rs` | P2 acceptance: four-corner calibration, error report, live dots |
 | `firmware/src/bin/p3.rs` | P3 BLE spike: advertise + scan + accept one link, log the link, the MTU and the head of the first packets a real app writes. **Measured once on the board** (`bringup-log.md` §6b): one peripheral link from the phone app, MTU 251 |
 | `firmware/src/bin/p4.rs` | P4 self-test: replays `bitchat-proto`'s `selftest` cases on target, `P4 PASS/FAIL` per case over UART0 |
-| `firmware/src/bin/p5.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment::write_frame` for frames bigger than one ATT write (complete `0x20` frames with the recipient preserved — §6s), node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **flashed thirteen times** (2026-12-13, §6c–§6s). Sessions use the bitchat extracted-nonce transport (`into_transport_bitchat`); handshake frames go out bare. Image ~600 KB, and DRAM is the constraint (heap 36 KiB, 46,624-byte main stack) |
+| `firmware/src/bin/bydchat.rs` | P5 node: `p3`'s BLE stack wired to `bitchat-node`. 512-byte characteristic, signed announce on link-up, one bitchat frame per write/notification, `bitchat_proto::fragment::write_frame` for frames bigger than one ATT write (complete `0x20` frames with the recipient preserved — §6s), node `Event`s on the log, `p3`'s 10 s status line plus the node's counters. **flashed thirteen times** (2026-12-13, §6c–§6s). Sessions use the bitchat extracted-nonce transport (`into_transport_bitchat`); handshake frames go out bare. Image ~600 KB, and DRAM is the constraint (heap 36 KiB, 46,624-byte main stack) |
 | `dev.sh` | `agent / shell / build / flash / board / monitor / test / secrets / forget-creds` |
 | `flash-host.sh` | builds in the container, copies the ELF out, flashes on the host (`ELF_REL=` picks the binary) |
 | `docker/` | `Dockerfile`, `entrypoint.sh` (PATH ordering, `cargo +esp` assert, writable `CARGO_TARGET_DIR`), credential helper, udev rules |
@@ -580,7 +599,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    `Flash` trait, two 4 KiB sectors, CRC-32/ISO-HDLC, commit byte programmed last, 17 tests),
    and is now wired to the board: `p5` keeps the identity log in sectors 0xC000–0xDFFF of the
    unused `nvs` partition through a bounds-checked `store::Region` window over esp-storage
-   0.11 (`firmware/src/bin/p5.rs` `identity_init`). First boot with an empty store generates
+   0.11 (`firmware/src/bin/bydchat.rs` `identity_init`). First boot with an empty store generates
    both secrets from the TRNG and persists them — the permanent fix for #23; the compiled-in
    dev seeds are used only when the store is empty AND `ALLOW_DEV_IDENTITY=1`, and such a
    boot is gated (`dev_seed_identity`) and warned about. A persisted identity survives reboot
@@ -698,7 +717,7 @@ peer, and the only reference implementation we can talk to. Plan of record:
    today), 247-byte payloads as the unit of transmission, and a node loop that assumes **one
    link at a time** — a relay between two peers is not testable with one board and a phone.
 
-   **`p5` is that binary and it exists** (`firmware/src/bin/p5.rs`, `firmware/README.md`
+   **`bydchat` (then `p5`) is that binary and it exists** (`firmware/src/bin/bydchat.rs`, `firmware/README.md`
    "The P5 node"): 512-byte value, signed announce on link-up (notification when we are the
    peripheral, write when we are the central), one frame per write/notification into
    `bitchat_node::Node`, fragments at `limit − 43`, `Event`s logged as `P5 ` lines, plus the

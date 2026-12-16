@@ -1,16 +1,17 @@
 [package]
-name = "bitchat-cyd"
+name = "bydchat"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "bitchat-cyd firmware: ESP32 CYD port of bitchat (Phase P0 skeleton)"
+description = "bydchat firmware: ESP32 CYD port of bitchat"
 
-# The binary name is not cosmetic: dev.sh / flash-host.sh default to
-# target/xtensa-esp32-none-elf/release/bitchat-cyd when flashing.
+# The flashed product is `bydchat` (src/bin/bydchat.rs, the bitchat node). This explicit
+# target keeps the P0 skeleton's bin name from colliding with it; dev.sh / flash-host.sh
+# default to target/xtensa-esp32-none-elf/release/bydchat when flashing.
 [[bin]]
-name = "bitchat-cyd"
+name = "p0"
 path = "src/main.rs"
 
 # The P3 BLE spike (`p3`). Built by default like every other bin, so
@@ -58,7 +59,7 @@ u8g2-fonts = { version = "0.9.1", default-features = false, features = [
 # on the board (host tests in that crate are the authority, target runs are the check).
 bitchat-proto = { path = "../crates/bitchat-proto", features = ["selftest", "hw-sha"] }
 # The node: identity, mesh tables and Noise sessions, i.e. everything that turns a byte
-# string into a conversation (`src/bin/p5.rs` is its first user on target). `no_std` and
+# string into a conversation (`src/bin/bydchat.rs` is its first user on target). `no_std` and
 # allocator-free like the crates above, so it is inert for the bins that do not mention it —
 # unused crates are compiled, not linked — and it needs no feature gate of its own.
 bitchat-node = { path = "../crates/bitchat-node" }

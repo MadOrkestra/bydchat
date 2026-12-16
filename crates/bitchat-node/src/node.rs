@@ -176,7 +176,7 @@ pub enum Event {
     /// asks "tell me who you are" (#108). Link-local by construction, so there is no relay
     /// and no session needed; the payload is a `bitchat_proto::request_sync::RequestSync`
     /// and sits in `out[..len]` for the caller to parse, name in one log line, and answer
-    /// per its own policy (throttled announce-RSR in p5). Previously these died as
+    /// per its own policy (throttled announce-RSR in bydchat). Previously these died as
     /// `Ignored::UnknownType(33)` once the answer throttle kicked in, which threw away the
     /// one recovery path a stock peer uses after a gap.
     SyncRequest { from: [u8; PEER_ID_LEN], len: usize },

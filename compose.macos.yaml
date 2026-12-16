@@ -7,7 +7,7 @@
 # The !reset tags are Compose-specific YAML tags: Docker Compose v2.24+ understands
 # them, but a plain YAML parser (PyYAML, some editors' linters) will reject the
 # file. That is expected; use `docker compose config` to validate instead.
-name: bitchat-cyd
+name: bydchat
 
 services:
   dev:

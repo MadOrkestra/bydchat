@@ -93,7 +93,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Hand the hardware SHA peripheral to the crate. Firmware-only (`hw-sha` feature);
 /// a no-op otherwise. Must be called once before the first hash — the boot order in
-/// `p5` guarantees it, and the boot self-test verifies the result before the radio
+/// `bydchat` guarantees it, and the boot self-test verifies the result before the radio
 /// starts.
 #[cfg(feature = "hw-sha")]
 pub fn init_hw(sha: esp_hal::peripherals::SHA<'static>) {

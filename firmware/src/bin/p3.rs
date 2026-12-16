@@ -460,7 +460,7 @@ async fn main(_spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
 
-    p3!("bitchat-cyd P3 BLE dual-role spike");
+    p3!("bydchat P3 BLE dual-role spike");
     p3!(
         "heap: {} bytes in internal DRAM (no PSRAM on this board)",
         HEAP_BYTES

@@ -2224,6 +2224,16 @@ NVS partition (`esptool.py erase_region 0x9000 0x6000`, the log's identity/group
 records live there — first boot then generates a TRNG identity) — an owner decision,
 since it changes both boards' peer IDs and the phone's contact history.
 
+## 6zz-7. The rename: `bydchat` runs on the boards (2026-12-16, #152)
+
+The product rename (`p5` → `bydchat`, #152) was flashed and verified on c2
+(ttyUSB0, `c0:cd:d6:85:75:9c`): the banner reads `P5 bydchat` (the log macro keeps its
+`p5!` name and `P5 ` prefix — historical continuity with every log line in this file and
+the parsing habits around them) and the identity line carries
+`board: mac=… nickname="c2" generation=4 firmware=v0.2.0` as before. The `p0` skeleton
+bin (formerly `bitchat-cyd`, `main.rs`) is compile-checked, not flashed — it is the same
+P0 demo. NVS identities survive the rename build untouched (same records, same log).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_
