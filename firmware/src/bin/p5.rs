@@ -221,6 +221,31 @@ const STATUS_PERIOD: Duration = Duration::from_secs(10);
 /// were spending that budget on ourselves: `answers message 1, ignores everything after` is
 /// what exhaustion looks like from the wire (`docs/bringup-log.md` §6p).
 const ANNOUNCE_PERIOD: Duration = Duration::from_secs(30);
+
+/// The announce cadence on a link whose peer we hold an ESTABLISHED session with (#16):
+/// upstream's own rule is "recent traffic → announce at least every 10 s"
+/// (`BLEMaintenancePolicy.shouldSendAnnounce`), and the reason the 30 s floor exists — an
+/// announce can make a sessionless app mint a handshake initiation and burn its rate
+/// budget — does not apply to a sessioned peer: there is nothing left to mint. What a
+/// quiet 15-30 s stretch DOES do on a sessioned link is unreadable in the cause but
+/// visible in the effect: the phone terminated exactly these links every 15-30 s (§6z),
+/// and 30 s is precisely the staleness window several of its policies share. A sessioned
+/// link therefore announces at the 10 s pace upstream uses; the sessionless pace keeps
+/// the 30 s budget floor.
+const ANNOUNCE_PERIOD_SESSIONED: Duration = Duration::from_secs(10);
+
+/// The announce cadence for `link`: 10 s once the link carries an established session,
+/// 30 s before that.
+fn announce_period_for(link: LinkId) -> Duration {
+    let sessioned = SESSION_PEERS
+        .with(|slots| slots[link.index()])
+        .is_some_and(|peer| node(|n| n.session(&peer).is_some()).unwrap_or(false));
+    if sessioned {
+        ANNOUNCE_PERIOD_SESSIONED
+    } else {
+        ANNOUNCE_PERIOD
+    }
+}
 /// Poll period: how often a role task re-reads the ATT MTU, retries a deferred announce and
 /// drains the relay slot. Also `p3`'s value.
 const POLL_PERIOD: Duration = Duration::from_millis(200);
@@ -522,6 +547,8 @@ struct Stats {
     linked_skips: u32,
     /// Peers skipped because a bench policy named a different one.
     dial_only_skips: u32,
+    /// Advertisers not queued because the dial arbitration gives them the dial (#16).
+    dial_arbitrated_skips: u32,
     /// Address of the first matching advertiser, waiting for the central task.
     candidate: Option<Address>,
     /// Our own BLE address, so a report of ourselves is not mistaken for a peer.
@@ -562,6 +589,7 @@ impl Stats {
             linked: [None; CONNECTIONS_MAX],
             linked_skips: 0,
             dial_only_skips: 0,
+            dial_arbitrated_skips: 0,
             candidate: None,
             self_addr: None,
             frames_in: 0,
@@ -2292,6 +2320,8 @@ struct Snapshot {
     linked_skips: u32,
     /// Peers skipped because a bench policy named a different one.
     dial_only_skips: u32,
+    /// Advertisers not queued because the dial arbitration gives them the dial (#16).
+    dial_arbitrated_skips: u32,
     /// Connections hung up on because no slot was free to serve them.
     link_refused_full: u32,
     connects: u32,
@@ -2319,6 +2349,7 @@ fn snapshot() -> Snapshot {
         adv_matches: s.adv_matches,
         linked_skips: s.linked_skips,
         dial_only_skips: s.dial_only_skips,
+        dial_arbitrated_skips: s.dial_arbitrated_skips,
         link_refused_full: s.link_refused_full,
         connects: s.connects,
         connect_failures: s.connect_failures,
@@ -3076,24 +3107,28 @@ fn seen_record(addr: Address) {
     });
 }
 
-/// The first remembered advertiser that is worth a dial: not linked, and not a peer we already have
-/// a session with (the address behind that peer is [`PEER_ADDR`]'s business).
+/// The first remembered advertiser that is worth a dial: not linked, not a peer we already have
+/// a session with (the address behind that peer is [`PEER_ADDR`]'s business), and not a peer
+/// the #16 dial arbitration gives to the other side.
 fn pick_dialable() -> Option<Address> {
-    SEEN.with(|table| {
-        table
-            .iter()
-            .filter_map(|entry| entry.0)
-            // Same bench policy as the adv handler: a peer this build must never talk to is
-            // never dialled. The table is populated *before* that check (the scan reports each
-            // address once, so refused addresses must still be remembered for the serve side's
-            // refusal log), so the filter has to be repeated here — without it the first relay
-            // test dialled the phone straight out of this table (2026-12-15).
-            .filter(|addr| match DIAL_ONLY {
-                Some(only) => *addr == Address::random(only),
-                None => true,
-            })
-            .find(|addr| !is_linked(*addr) && addr_has_session(*addr).is_none())
-    })
+    // Snapshot first: the table is a Copy, so the arbitration below resolves
+    // `peer_for_addr`/`node` without any mutex held while taking another.
+    let table = SEEN.with(|t| *t);
+    table
+        .iter()
+        .filter_map(|entry| entry.0)
+        // Same bench policy as the adv handler: a peer this build must never talk to is
+        // never dialled. The table is populated *before* that check (the scan reports each
+        // address once, so refused addresses must still be remembered for the serve side's
+        // refusal log), so the filter has to be repeated here — without it the first relay
+        // test dialled the phone straight out of this table (2026-12-15).
+        .filter(|addr| match DIAL_ONLY {
+            Some(only) => *addr == Address::random(only),
+            None => true,
+        })
+        .find(|addr| {
+            !is_linked(*addr) && addr_has_session(*addr).is_none() && !dial_arbitrated_out(*addr)
+        })
 }
 
 fn mark_duplicate_link(link: LinkId) {
@@ -3363,6 +3398,15 @@ fn should_dial(peer: &[u8; 8]) -> bool {
         Some(ours) => ours < *peer,
         None => false,
     }
+}
+
+/// #16's role arbitration, applied to the DIAL itself: an address that resolves to a peer
+/// whose id ranks below ours is theirs to dial — they see our advertisement and connect,
+/// into the role the bench has never seen the phone drop. `None` (a stranger, or a
+/// freshly rotated address) is dialable: discovery must work for a first meeting, and
+/// `remember_peer_addr` re-anchors the mapping on the peer's next announce.
+fn dial_arbitrated_out(addr: Address) -> bool {
+    peer_for_addr(addr).is_some_and(|peer| !should_dial(&peer))
 }
 
 /// Boot-relative milliseconds, the only time this board can measure on its own.
@@ -4723,34 +4767,48 @@ impl EventHandler for Events {
                 seen_record(addr);
             }
 
-            let (first_match, seen) = stats(|s| {
-                s.adv_reports += 1;
-                if !matches {
-                    return (false, s.adv_reports);
-                }
-                s.adv_matches += 1;
-                // Bench policy: when a peer is named, everything else is ignored — not merely
-                // logged — so a phone in the room cannot take the link we came for.
-                if let Some(only) = DIAL_ONLY
-                    && addr != Address::random(only)
-                {
-                    s.dial_only_skips += 1;
-                    return (false, s.adv_reports);
-                }
-                // One ACL per peer: dialling a peer we are already linked to (in either role)
-                // always fails, so it is never a candidate.
-                if s.linked.contains(&Some(addr)) {
-                    s.linked_skips += 1;
-                    return (false, s.adv_reports);
-                }
-                // First match wins; later ones are logged but not queued, so a second identical
-                // board does not make the central task chase a moving target.
-                let first = s.candidate.is_none();
-                if first {
-                    s.candidate = Some(addr);
-                }
-                (first, s.adv_reports)
-            });
+            let (first_match, seen) = {
+                // Resolved OUTSIDE the stats closure: the arbitration takes the PEER_ADDR
+                // and node mutexes, and no mutex is taken while holding another.
+                let arbitrated = matches && dial_arbitrated_out(addr);
+                stats(|s| {
+                    s.adv_reports += 1;
+                    if !matches {
+                        return (false, s.adv_reports);
+                    }
+                    s.adv_matches += 1;
+                    // Bench policy: when a peer is named, everything else is ignored — not merely
+                    // logged — so a phone in the room cannot take the link we came for.
+                    if let Some(only) = DIAL_ONLY
+                        && addr != Address::random(only)
+                    {
+                        s.dial_only_skips += 1;
+                        return (false, s.adv_reports);
+                    }
+                    // One ACL per peer: dialling a peer we are already linked to (in either role)
+                    // always fails, so it is never a candidate.
+                    if s.linked.contains(&Some(addr)) {
+                        s.linked_skips += 1;
+                        return (false, s.adv_reports);
+                    }
+                    // #16's role arbitration: a known peer whose id sorts below ours dials
+                    // US (should_dial's rule, applied to the dial) — the phone's
+                    // central-role links were never dropped in any run, ours were killed
+                    // every 15-30 s. Its advertisement stays remembered (above) but never
+                    // becomes a candidate.
+                    if arbitrated {
+                        s.dial_arbitrated_skips += 1;
+                        return (false, s.adv_reports);
+                    }
+                    // First match wins; later ones are logged but not queued, so a second identical
+                    // board does not make the central task chase a moving target.
+                    let first = s.candidate.is_none();
+                    if first {
+                        s.candidate = Some(addr);
+                    }
+                    (first, s.adv_reports)
+                })
+            };
 
             p5!(
                 "adv-report #{}: addr={:?} rssi={}dBm match={} adv_len={}",
@@ -8104,7 +8162,7 @@ async fn serve_peripheral_link(
                 // The cadence, or the peer's clock having just become known: the frame built
                 // before that stamp carried our uptime, which a stock peer drops.
                 let clock_known = take_announce_after_sync();
-                if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 || clock_known {
+                if since_ms >= announce_period_for(link).as_millis() as u32 || clock_known {
                     since_ms = 0;
                     let why = if clock_known {
                         "the peer's clock is now known"
@@ -8834,7 +8892,7 @@ async fn serve_central_link(stack: &BtStack<'_>, conn: &Connection<'_, DefaultPa
                     // Cadence, or the peer's clock having just become known — the announce sent
                     // before the first inbound stamp carries our uptime and is dropped.
                     let clock_known = take_announce_after_sync();
-                    if since_ms >= ANNOUNCE_PERIOD.as_millis() as u32 || clock_known {
+                    if since_ms >= announce_period_for(link).as_millis() as u32 || clock_known {
                         since_ms = 0;
                         let why = if clock_known {
                             "the peer's clock is now known"
@@ -9109,7 +9167,7 @@ async fn status_loop() {
             LinkId::peripheral(1),
         );
         p5!(
-            "status t={}s clock={}(offset={}ms) links={} (peak={}) central0={}(mtu={}) peripheral0={}(mtu={}) peripheral1={}(mtu={}) free_peripheral_slots={} connects={} fails={} disconnects={} link_refused_full={} adv_seen={} adv_match={} linked_skips={} dial_only_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={} inflated={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
+            "status t={}s clock={}(offset={}ms) links={} (peak={}) central0={}(mtu={}) peripheral0={}(mtu={}) peripheral1={}(mtu={}) free_peripheral_slots={} connects={} fails={} disconnects={} link_refused_full={} adv_seen={} adv_match={} linked_skips={} dial_only_skips={} dial_arb_skips={} gatt_writes={} gatt_bytes={} pkts_completed={} node(frames={} verified={} bad_signatures={} unverified={} sessions={} inflated={}) rx_frames={} tx(writes={} fragments={} announces={}) relay(parked={} forwarded={} dropped={}) heap_used={}/{}",
             start.elapsed().as_secs(),
             clock_state(),
             clock_offset_ms(),
@@ -9130,6 +9188,7 @@ async fn status_loop() {
             s.adv_matches,
             s.linked_skips,
             s.dial_only_skips,
+            s.dial_arbitrated_skips,
             s.gatt_writes,
             s.gatt_write_bytes,
             s.packets_completed,
