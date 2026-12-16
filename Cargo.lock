@@ -66,6 +66,7 @@ dependencies = [
  "bt-hci 0.10.1",
  "bt-hci-transport",
  "cyd-board",
+ "cyd-sd",
  "cyd-ui",
  "embassy-executor",
  "embassy-futures",
@@ -418,7 +419,15 @@ dependencies = [
 name = "cyd-board"
 version = "0.1.0"
 dependencies = [
+ "cyd-sd",
  "embedded-graphics",
+ "esp-hal",
+]
+
+[[package]]
+name = "cyd-sd"
+version = "0.1.0"
+dependencies = [
  "esp-hal",
 ]
 

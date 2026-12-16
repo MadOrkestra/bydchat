@@ -2117,6 +2117,38 @@ Three lessons the storage layer inherits, all measured here:
    now drains busy and deselects cleanly on every failure path; any SD user in this repo
    must do the same, and `fuser /dev/ttyUSB*`-style hygiene extends to the card.
 
+## 6zz-4. The storage layer runs on the cards: `sdtest` passes on both boards (2026-12-16, #139)
+
+Issue #139's decision, implemented: **`crates/cyd-sd`** — a dependency-free `no_std`
+core (`sd.rs`: the SD SPI-mode protocol, generic over a byte-transfer trait so the
+host tests drive it against a scripted mock card, `src/mock.rs`) plus the bit-banged
+bus (`spi.rs`, behind the crate's `hardware` feature, `HALF_BIT_SPINS = 80` per the
+bench measurement in §6zz-3) — and **`cyd_board::sd_flash::SdFlash`**, the adapter that
+presents `store::Flash` semantics (byte addressing, erased reads 0xFF, erase = software
+0xFF fill, never CMD38 — an SD card's post-erase state is implementation-defined) over
+the card's blocks. The node's proven record log (`store.rs`, unchanged except a
+`Region::into_inner` accessor) therefore runs on the card unmodified: the decision is
+"raw blocks + the existing log format", not a filesystem (`docs/research/10-sd-card.md`
+§4).
+
+`sdtest` (`firmware/src/bin/sdtest.rs`) is the on-target acceptance — identical output
+on both boards, `logs/sdtest-c{1,2}.log`:
+
+```
+SD-T card: sdhc=true capacity=7680 MiB mid=0x05 name="asdfg\""
+SD-T store mounted in the window (2 sectors)
+SD-T store round-trip ok (16 bytes)
+SD-T store rewrite ok — newest record wins
+SD-T remount ok — the record is on the card, not in RAM
+SD-T RESULT: OK
+```
+
+The window is the probe's test region 4 MiB in, erased to 0xFF first; block 0 and any
+existing filesystem are still untouched. Host suites: `cyd-sd` 12 mock-card tests
+(init sequences, byte-budget timeouts, rejected writes, busy waits, CSD v1+v2 capacity
+formulas) and `cyd-board` 6 adapter tests (straddling RMW, erase-neighbours,
+out-of-range refusals, the store-log round-trip over a mock card).
+
 ## 7. Notes and vendor claims (not yet verified)
 
 - _silkscreen photo, vendor page URL, marketplace listing, forum post…_

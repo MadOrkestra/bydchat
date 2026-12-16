@@ -439,6 +439,12 @@ impl<F> Region<F> {
     pub fn new(inner: F, base: usize, len: usize) -> Self {
         Self { inner, base, len }
     }
+
+    /// The wrapped device back (mirrors [`Store::into_inner`], e.g. to remount a log
+    /// over the same device, or to size a window from something only the device knows).
+    pub fn into_inner(self) -> F {
+        self.inner
+    }
 }
 
 impl<F: Flash> Flash for Region<F> {

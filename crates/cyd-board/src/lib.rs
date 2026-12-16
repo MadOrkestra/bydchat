@@ -13,6 +13,7 @@ pub mod font;
 pub mod geom;
 pub mod msglog;
 pub mod pins;
+pub mod sd_flash;
 pub mod store;
 pub mod touch;
 
