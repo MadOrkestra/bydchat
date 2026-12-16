@@ -1,9 +1,9 @@
 # Using bitchat-cyd — flashing and running the firmware
 
 This guide is for someone who has the hardware and wants **bitchat on it**: flash the
-firmware, let it find the mesh, and chat. For the project's background, architecture and
-development process see [`README.md`](README.md); the development-internal notes live
-under [`docs/`](docs/README.md) and are marked as such there.
+firmware, let it find the mesh, and chat. For the project overview see
+[`README.md`](README.md); the development documentation (toolchain, hardware and pins,
+research) lives under [`docs/README.md`](docs/README.md).
 
 **Status: beta (0.x).** The firmware is a working bitchat peer — BLE mesh with the stock
 bitchat app, encrypted DMs with delivered/read receipts, public channels, group chats, a

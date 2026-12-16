@@ -1,17 +1,21 @@
 # STATUS — read this first
 
 **Last updated:** 2026-12-17 (**#83 in progress**: the docs split, on branch
-`docs/83-split-docs-license`). The repository now has two audiences: the public path is
-the root `README.md` → `USAGE.md` (hardware requirements, flash-a-release and
-build-from-source, build flags, first-run identity, usage, troubleshooting — wired to the
-release flow in `docs/releases.md`/`CHANGELOG.md`), while `docs/` is marked
-development-internal in its README and keeps `STATUS.md`, the plan of record, the
-bring-up log and the research notes. Root `LICENSE` added (dual MIT OR Apache-2.0
+`docs/83-split-docs-license`). The repository now has two audiences, restructured after
+owner feedback the same day: the root `README.md` is **the end user's front page** (what
+this is, what it does today, hardware, flash-it, usage, interop honesty) and links the
+public path (`USAGE.md`, `CHANGELOG.md`, `docs/releases.md`, `LICENSE`) plus a small
+developer section; the **developer documentation is `docs/README.md`**, restructured into
+numbered sections — getting started (read order, toolchain with the `cargo +esp` /
+`RUSTUP_TOOLCHAIN=stable` / `CARGO_TARGET_DIR` traps, repo layout), hardware and pins
+(board variants, the §4b pin-map summary, touch calibration), firmware binaries, the
+seven-crate map, testing and CI, protocol and upstream, and the full file index. The dev
+content the old README carried (fork analysis, pin tables, toolchain flow, test matrix,
+layout) moved there, nothing was dropped. Root `LICENSE` added (dual MIT OR Apache-2.0
 notice, copyright MadOrkestra to match `LICENSE-MIT`, no per-file SPDX headers — a
-deliberate choice recorded in the notice); README's stale "license files missing" claim
-and its stale stack/test tables are corrected (host counts re-measured today: proto 131,
-mesh 53, noise 25, node 80, cyd-board 67, cyd-ui 35, cyd-sd 12; CI green at the #149
-merge). NOTE for the next session: no git tag and no GitHub release exists yet —
+deliberate choice recorded in the notice). Host counts re-measured 2026-12-17 (proto 131,
+mesh 53, noise 25, node 80, cyd-board 67, cyd-ui 35, cyd-sd 12); CI green at the #149
+merge. NOTE for the next session: no git tag and no GitHub release exists yet —
 `USAGE.md`'s "flash a release" section says so honestly; cutting `v0.1.0`/`v0.2.0` per
 `docs/releases.md` is the step that makes that section real.
 
