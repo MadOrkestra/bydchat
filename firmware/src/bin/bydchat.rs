@@ -7977,7 +7977,7 @@ async fn ui_loop(
     // other task — every frame is one region repaint (cyd_ui::splash_rect), a tap ends
     // it early, and the loop below starts with `dirty` set, so the first chat frame
     // repaints the whole panel over it. `BITCHAT_SPLASH=0` skips it for fast bench
-    // boots; the cap is cyd_ui::SPLASH_FRAMES × SPLASH_FRAME_MS ≈ 1.2 s.
+    // boots; the dwell is the owner's choice: 25 frames × 200 ms = 5 s.
     if SPLASH {
         for frame in 0..cyd_ui::SPLASH_FRAMES {
             cyd_ui::draw_splash_frame(&mut display, &layout, frame);

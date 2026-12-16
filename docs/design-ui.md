@@ -309,12 +309,12 @@ Rules, same as everywhere else:
 
 ## 11. The boot splash (#160)
 
-Added 2026-12-16. The first ~1.2 s after panel init: a centred band (`splash_rect`, a
+Added 2026-12-16; the dwell set to **5 s** by the owner the same day. A centred band (`splash_rect`, a
 120×56 rect inside the log band) carries a hand-drawn speech-bubble mark whose arcs
 pulse out of its corner and back (the Boutique face has no logo/arrow glyphs — the
 glyph-probe test measured that — so the mark is drawn, like the scroll hint's pyramid),
 over the wordmark `bydchat` in the title face. The firmware plays `SPLASH_FRAMES` (8)
-frames ~150 ms apart while the radio comes up in the other task; **a tap ends it**, and
+frames 200 ms apart (25 frames = 5 s) while the radio comes up in the other task; **a tap ends it**, and
 the normal loop's first full frame repaints the panel over it (`dirty` starts true —
 the final state is byte-identical to a no-splash boot).
 
@@ -324,8 +324,7 @@ showed panel-RAM garbage around the splash's band (#160 bench, 2026-12-16); blac
 first, then light. One region repaint per frame, never the panel (§7); no heap, no
 statics, integer-only maths (the arcs are the midpoint-circle recursion) — it runs in
 the boot-adjacent stack budget #140's restore chain already pushed to the guard;
-`BITCHAT_SPLASH=0` skips it for fast bench boots; the dwell is capped so a boot that
-spends 3 s on a cartoon is a regression. Tests: §9's splash rows.
+`BITCHAT_SPLASH=0` skips it for fast bench boots. Tests: §9's splash rows.
 
 ## 12. Deliberate non-goals
 

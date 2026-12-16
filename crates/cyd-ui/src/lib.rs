@@ -895,12 +895,13 @@ pub fn draw_scroll_hint<D: DrawTarget<Color = Rgb565>>(
 /// "animation" can mean without a framebuffer (§7). No heap, no statics, integer-only
 /// maths: it runs inside the boot-adjacent stack budget the restore chain already
 /// pushed to the guard (`bringup-log.md` §6zz-5).
-pub const SPLASH_FRAMES: usize = 8;
+/// The dwell is the owner's choice (2026-12-16): **5 seconds** — 25 frames at 200 ms —
+/// overriding the issue's original 1–2 s cap. A tap ends the whole thing early.
+pub const SPLASH_FRAMES: usize = 25;
 
-/// How long the firmware dwells on one frame; ~150 ms × [`SPLASH_FRAMES`] ≈ 1.2 s, and
-/// a tap ends the whole thing early — a boot that spends 3 s on a cartoon is a
-/// regression, not a feature.
-pub const SPLASH_FRAME_MS: u64 = 150;
+/// How long the firmware dwells on one frame; 200 ms keeps the arc pulse readable at
+/// its 6-frame period (about four pulses over the full dwell).
+pub const SPLASH_FRAME_MS: u64 = 200;
 
 /// The animated region: a centred band over the log band, in both layouts. The mark and
 /// the wordmark live inside it; the caller repaints exactly this rect per frame and
@@ -2576,14 +2577,15 @@ mod tests {
         }
     }
 
-    /// The splash is short by construction — a boot that spends 3 s on a cartoon is a
-    /// regression (#160): the frame count × the dwell stays under ~1.5 s, and every
-    /// frame index is valid input (the draw is taken modulo the frame count).
+    /// The splash lasts exactly the owner's chosen dwell — 5 s (25 × 200 ms,
+    /// 2026-12-16, overriding the issue's original 1–2 s cap) — and every frame
+    /// index is valid input (the draw is taken modulo the frame count).
     #[test]
     fn the_splash_is_short_and_every_frame_is_bounded() {
-        assert!(
-            SPLASH_FRAMES as u64 * SPLASH_FRAME_MS <= 1500,
-            "the splash outlives its welcome"
+        assert_eq!(
+            SPLASH_FRAMES as u64 * SPLASH_FRAME_MS,
+            5000,
+            "the splash dwell is 5 s, the owner's choice"
         );
         // The arc phase cycles inside one period; frames beyond the first period repeat
         // it, so the caller can take `frame % SPLASH_FRAMES` safely for any index.
