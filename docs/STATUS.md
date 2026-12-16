@@ -1,5 +1,22 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-16 (soak done: **#16 closed** by `fix/16-dial-arbitration-and-cadence`,
+PR #133, merged `4276ad2`). The old regime — the phone killing board-dialled links every
+15–30 s, continuously, sometimes leaving the board mute — is gone: the dial arbitration
+(the lower-peer-id rule upstream uses for handshakes) now also decides who *BLE-dials*,
+so the phone only ever connects to us as central (the role never once dropped in any
+run), and sessioned links announce every 10 s (upstream's recent-traffic pace) while
+sessionless peers keep the 30 s rate-budget floor. Soak (12 min, app in use): 2
+phone-initiated drops per board around screen-off/BT events, each reconnected within
+10 s into the next peripheral slot, links=2 continuous, ~80 announces on cadence, sync
+requests decoded and answered throughout (#108's confirmation), DMs + receipts flowing,
+zero mute. `dial_arb_skips` stayed 0 (the phone's linked-state advertisement carries no
+service UUID — the gate is armed for the discoverable state). Upstream source facts the
+fix rests on: the peripheral manager has no disconnect API; `cancelStaleConnection`
+recycles only the app's own central links. Bench data: `logs/monitor-16-c*.log`
+(port-labelled — the ports swapped, `-c1` holds the c2 board's output). See
+`bringup-log.md` §6zz-2.
+
 **Last updated:** 2026-12-15 (bench session #2: #126 merged — #120 closed; #113 and #109
 verified on hardware and closed by `docs/113-109-bench-proofs`). #113: with the phone
 direct on peripheral0 **and** c2 up, a DM queued and left on the phone's link, delivered
@@ -305,7 +322,8 @@ documented in `bringup-log.md` §1c: only the primary `6c:c8:40:5c:54:fc` has a 
 display+touch; both secondary boards are white-screen radio-only nodes. Remaining open
 work is P8: NVS persistence, sending invite/key-update frames (verification is done, #17/#18),
 settings screen (landed in f525cea), fuzzing, and the
-phone's ~25–30 s central-link drops (cause UNVERIFIED). The 2026-12-13 text below is kept
+phone's ~25–30 s central-link drops (**RESOLVED 2026-12-16, #16 closed: dial arbitration +
+10 s sessioned announce cadence — see the top of this file**). The 2026-12-13 text below is kept
 for provenance. P0/P0.5/P1/P2/P3/P4 pass on hardware; `p5` is a real
 bitchat peer over BLE: it links to the phone, syncs the clock, announces, answers
 `requestSync`, receives public messages, and **Noise XX completes with the stock app**
