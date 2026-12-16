@@ -1,10 +1,13 @@
 # 10 — Adding an SD card to the CYD bitchat port
 
-Written **2026-12-16**. The question: the boards are CYD2USB (classic ESP32, 4 MB flash,
-no PSRAM) — can they use the microSD slot on the back of the board, for what, and through
-which software path? This document collects the hardware facts, the controller-budget
-problem that dominates the design, the candidate software stacks, and what each use case
-needs. Follow-up work is filed as GitHub issues (see §8).
+Written **2026-12-16**; amended the same day with bench results from `probe21` (§2.1):
+the slot is confirmed on both boards at the documented pins, and the two measured
+lessons (bus speed, CS-during-busy) live in `bringup-log.md` §6zz-3 — read that before
+writing any SD code. The question: the boards are CYD2USB (classic ESP32, 4 MB flash,
+no PSRAM) — can they use the microSD slot on the back of the board, for what, and
+through which software path? This document collects the hardware facts, the
+controller-budget problem that dominates the design, the candidate software stacks, and
+what each use case needs. Follow-up work is filed as GitHub issues (see §8).
 
 ## 1. Why an SD card at all
 
@@ -39,13 +42,24 @@ SPI3/VSPI [S1][S2][S3]. This repo's §4a candidate B lists exactly that set
 
 **Not yet verified on our boards:**
 
-- **UNVERIFIED** — that the slot is populated and wired to 5/18/23/19 on *our* two
-  CYD2USB units. §4b's SD row is still blank; filling it is the first bench step (issue
-  A in §8).
-- **UNVERIFIED** — pull-ups on CMD/MISO. SPI-mode SD needs pull-ups on those lines;
-  CYD boards usually have them, but this must be measured before blaming the code.
-- GPIO 5 is a strapping pin (SDIO timing on the ESP32). A card in the slot holds CS
-  via the slot wiring; the probe should confirm boot is undisturbed with a card seated.
+- ~~UNVERIFIED — that the slot is populated and wired to 5/18/23/19 on *our* two
+  CYD2USB units.~~ **Verified 2026-12-16 (`probe21`, both boards):** SD SPI-mode init
+  (CMD0/CMD8/ACMD41/CMD58) passes at exactly these pins, CID/CSD read (no-name 8 GB
+  SDHC cards, 7680 MiB), blocks written and verified byte-identically both with and
+  without a preceding erase — `bringup-log.md` §4b is filled and §6zz-3 holds the
+  measured lessons. Two of them constrain everything downstream:
+  1. **CS must stay low through the entire write-busy phase, plus 8 trailing clocks
+     with CS low** — deselecting between the response token and busy caused every
+     write-path failure in the first runs.
+  2. **The bit-banged bus is honest only at the identification clock**
+     (~300-500 kbit/s at 240 MHz); 512-byte reads failed at ~5-10 MHz while CID/CSD
+     reads always worked. Plenty for a message log; revisit with a scope before
+     promising more.
+- **UNVERIFIED** — pull-ups on CMD/MISO. Init and data both succeed with only the
+  ESP32's internal pull-up on MISO (GPIO 19), so the board either has pull-ups or the
+  card drives firmly enough; measured working, design assumes nothing more.
+- GPIO 5 is a strapping pin (SDIO timing on the ESP32). Boot was undisturbed with a
+  card seated across eight probe flashes on both boards (2026-12-16).
 
 **Power.** The slot runs from the 3.3 V rail; a writing card draws peaks of
 100–200 mA. The CYD's on-board 3.3 V regulator is sized for the panel plus more, and
@@ -84,15 +98,14 @@ is what decides the design.
 
 ### The two live options
 
-**Option C — bit-banged SPI for the SD card (recommended first).** Implement the
+**Option C — bit-banged SPI for the SD card (proven on hardware).** Implement the
 `embedded-hal` `SpiBus` trait in software over GPIO 18/23/19 with CS on GPIO 5, and
 feed a standard SD-SPI stack with it. Zero conflict with the display and touch code;
-the SD slot's pins are otherwise unused. Cost: CPU per byte. SD SPI mode tolerates
-slow clocks — a direct-register GPIO toggle on a 240 MHz Xtensa realistically sustains
-0.5–2 Mbit/s, which is thousands of log lines per second: orders of magnitude above
-what a message log or frame capture needs. Card init must start ≤ 400 kHz (spec
-requirement), which bit-banging does trivially. This path is also the cheapest way to
-fill §4b's SD row and prove the slot.
+the SD slot's pins are otherwise unused. Measured on the bench (2026-12-16): honest
+clock ≈ 300-500 kbit/s at the identification speed (see §2.1 lesson 2), which is
+thousands of log lines per second — orders of magnitude above what a message log or
+frame capture needs. Card init must start ≤ 400 kHz (spec requirement), which
+bit-banging does trivially.
 
 **Option D — move touch to bit-banged GPIO, give SPI3 to the SD card.** The XPT2046 is
 a slow, latency-tolerant device (≤ 2.5 MHz, a few reads per second while touched), and
@@ -164,11 +177,14 @@ native driver (rejected in §3).
 
 ## 7. Acceptance sketch
 
-1. **Probe (issue A).** A `probe4`-style one-shot bin: bit-bang init of the card on
-   5/18/23/19, log CID/CSD and capacity, fill §4b's SD row. No radio, no UI.
+1. ~~**Probe (issue A).**~~ **Done 2026-12-16** — `probe21` verified the slot on both
+   boards and filled `bringup-log.md` §4b / §6zz-3 (issue #138).
 2. **Storage layer (issue B).** The chosen stack behind a small trait in `cyd-board`
    (or a new `cyd-sd` crate if `cyd-board` must stay display/touch-only), host-tested
-   against a mock block device, plus a `p4`-style on-target self-test bin.
+   against a mock block device, plus a `p4`-style on-target self-test bin. Inherits the
+   §6zz-3 rules: CS low through busy, trailing clocks, honest-clock ceiling, drain-busy
+   on every failure path (a card left mid-write by a board reset wedges until a power
+   cycle — measured).
 3. **First use case (issue C).** Bench frame capture to an SD ring (simplest, no
    protocol risk), then the #80 message-history migration once the ring format on SD
    is proven.
@@ -177,7 +193,7 @@ native driver (rejected in §3).
 
 | Issue | What it asks for |
 |---|---|
-| [#138](https://github.com/MadOrkestra/bitchat-cyd/issues/138) | probe/bring-up: verify the slot on both CYD2USB boards, fill §4b |
+| [#138](https://github.com/MadOrkestra/bitchat-cyd/issues/138) | probe/bring-up: verify the slot on both CYD2USB boards, fill §4b — **done 2026-12-16** (`probe21`, §6zz-3) |
 | [#139](https://github.com/MadOrkestra/bitchat-cyd/issues/139) | decision + storage layer: bit-bang SPI driver + stack choice (4.1/4.2), host-tested |
 | [#140](https://github.com/MadOrkestra/bitchat-cyd/issues/140) | first integration: frame-capture ring, then #80 history on SD |
 
