@@ -318,9 +318,12 @@ frames ~150 ms apart while the radio comes up in the other task; **a tap ends it
 the normal loop's first full frame repaints the panel over it (`dirty` starts true —
 the final state is byte-identical to a no-splash boot).
 
-Rules: one region repaint per frame, never the panel (§7); no heap, no statics,
-integer-only maths (the arcs are the midpoint-circle recursion) — it runs in the
-boot-adjacent stack budget #140's restore chain already pushed to the guard;
+Rules: **the panel is cleared to `BG` and only then does the backlight come up** — the
+backlight pin used to be driven high at init, before the panel was cleared, so boot
+showed panel-RAM garbage around the splash's band (#160 bench, 2026-12-16); black
+first, then light. One region repaint per frame, never the panel (§7); no heap, no
+statics, integer-only maths (the arcs are the midpoint-circle recursion) — it runs in
+the boot-adjacent stack budget #140's restore chain already pushed to the guard;
 `BITCHAT_SPLASH=0` skips it for fast bench boots; the dwell is capped so a boot that
 spends 3 s on a cartoon is a regression. Tests: §9's splash rows.
 
