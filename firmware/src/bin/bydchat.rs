@@ -719,6 +719,11 @@ const SPLASH: bool = match option_env!("BITCHAT_SPLASH") {
     None => true,
 };
 
+/// The version string, as shown on the splash's bottom line (#171) and in the boot
+/// banner — one source, so what the glass shows is what the log (and the OTA check,
+/// #171) compares against.
+const SPLASH_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Which panel controller init to use. Build-time, like the identity: the classic yellow
 /// board is an ILI9341, the black/green "CYD2USB" boards (2.8" + resistive + micro-USB and
 /// USB-C) are ST7789s that need the CYD2USB start-up or they stay white (bringup-log §2).
@@ -5534,11 +5539,11 @@ async fn main(_spawner: Spawner) {
     //    could see a frame. Logged with the MAC and the generation it derived, because that is
     //    the only way to tell from a log whether two boards ended up with one identity.
     p5!(
-        "board: mac={:02x?} nickname=\"{}\" generation={} firmware=v{}",
+        "board: mac={:02x?} nickname=\"{}\" generation={} firmware={}",
         mac.as_bytes(),
         nickname(),
         identity_generation(),
-        env!("CARGO_PKG_VERSION")
+        SPLASH_VERSION
     );
     match node(|n| n.peer_id()) {
         Some(peer_id) => p5!("node: peer_id={:02x?}", peer_id),
@@ -7980,7 +7985,7 @@ async fn ui_loop(
     // boots; the dwell is the owner's choice: 25 frames × 200 ms = 5 s.
     if SPLASH {
         for frame in 0..cyd_ui::SPLASH_FRAMES {
-            cyd_ui::draw_splash_frame(&mut display, &layout, frame);
+            cyd_ui::draw_splash_frame(&mut display, &layout, frame, SPLASH_VERSION);
             if touch.pressed() {
                 break;
             }

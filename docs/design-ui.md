@@ -277,6 +277,7 @@ checked on the host, not on the glass.
 | the name row centres its glyph, bubble a gap below | `the_name_row_fits_above_the_bubble` (#159) |
 | the splash's region stays inside the log band | `the_splash_lives_inside_the_log_band` (#160) |
 | the splash is short and its frames bounded | `the_splash_is_short_and_every_frame_is_bounded` (#160) |
+| the splash's version line fits the region | `the_splash_version_line_fits_the_region` (#171) |
 
 ---
 
@@ -325,6 +326,13 @@ first, then light. One region repaint per frame, never the panel (§7); no heap,
 statics, integer-only maths (the arcs are the midpoint-circle recursion) — it runs in
 the boot-adjacent stack budget #140's restore chain already pushed to the guard;
 `BITCHAT_SPLASH=0` skips it for fast bench boots. Tests: §9's splash rows.
+
+The splash carries the running **version** at the region's bottom line, in the body
+face, DIM (#171, 2026-12-17): the firmware passes `concat!("v", env!("CARGO_PKG_VERSION"))`,
+so the glass's splash always matches the boot banner's `firmware=v…` — the update
+story's anchor (a board's running version is checkable without a console). A host test
+owns the geometry: the version baseline stays inside the region, and a 12-character
+version string (`v255.255.255`) still fits the width without eliding.
 
 ## 12. Deliberate non-goals
 
