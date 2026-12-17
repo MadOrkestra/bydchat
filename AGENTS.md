@@ -195,6 +195,12 @@ from a stale target directory. Do not repeat either.
   opened for; that hides the commit from the PR the reviewer expects and mixes change sets.
   If the checkout sits on an open PR's branch and new unrelated work starts, cut a fresh
   branch off `main` for it.
+- **Batch related issues into one pull request.** Unless the owner asks for one PR per
+  issue, group work that lands together (same feature, same sweep, or a stack of small
+  fixes) into a single PR: the branch is named for the batch, the PR body lists each
+  issue it resolves (`Fixes #A, fixes #B`), and each issue is closed only after the
+  batch merges. CI runs once per PR, not once per issue — a 3-issue batch is one CI
+  wait, not three.
 - **Claim an issue before working on it.** The moment work on a GitHub issue starts,
   the issue is marked **in progress**: assign yourself and add the `in progress` label
   (`gh issue edit <nr> --add-assignee @me --add-label "in progress"`). An issue that
