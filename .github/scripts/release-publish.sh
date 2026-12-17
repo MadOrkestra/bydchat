@@ -37,7 +37,7 @@ fi
 
 # --- 2. Notes straight from the changelog section --------------------------------------
 notes="$(awk -v v="$ver" '
-  $0 == "## [" v "]" { insec = 1; next }
+  substr($0, 1, 5 + length(v)) == "## [" v "]" { insec = 1; next }
   insec && /^## \[/ { exit }
   insec { print }
 ' CHANGELOG.md)"
