@@ -11,11 +11,10 @@ already built). Both boards were flashed with the released `bydchat-v0.3.0.bin`
 `espflash flash` refuses it with `Unknown file magic`) and verified: banner
 `firmware=v0.3.0`, correct per-board identity, radio up. **#152 is fully done**:
 repo renamed, binary renamed, changelog section cut by the automation, the stale
-`/work/bitchat-cyd.elf` deleted. Note for future releases: the `release-pr` merge
-commit's subject is `Merge pull request #N …`, which fails the `release:*` gate —
-the release fires on a follow-up HEAD commit whose subject starts with `release:`
-(this session pushed two: an empty one, then the espflash fix). Fixing the gate to
-recognise the release-PR merge is open work.
+`/work/bitchat-cyd.elf` deleted. Note for future releases: the `release-publish`
+gate now accepts **both** a `release:`-subjected HEAD commit and a merge commit
+whose second parent is a `release:` commit — a UI merge of the release PR cuts the
+release with no hand-pushed trigger commit (fixed in PR #172).
 
 **Last updated:** 2026-12-17 (session: **#159 bench round attempted, on-glass check
 still open**; the console tooling it forced into existence is now permanent:
