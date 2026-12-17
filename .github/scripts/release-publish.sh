@@ -45,6 +45,8 @@ notes="$(awk -v v="$ver" '
 
 # --- 3. Build the release image exactly as documented ---------------------------------
 . "$HOME/export-esp.sh"
+# espflash is not part of espup's toolchain — install it before save-image.
+cargo install espflash --locked
 BITCHAT_UI=1 cargo +esp build --release --locked --bin "$BIN_NAME"
 elf="/tmp/target/xtensa-esp32-none-elf/release/$BIN_NAME"
 espflash save-image --chip esp32 --flash-size 4mb "$elf" "/tmp/$BIN_NAME-$tag.bin"
