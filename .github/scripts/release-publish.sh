@@ -21,10 +21,20 @@ BIN_NAME="${BIN_NAME:-bydchat}"
 : "${GH_TOKEN:?GH_TOKEN must be set (the workflow passes github.token)}"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 
-# --- 1. Only a release commit releases ------------------------------------------------
-case "$(git log -1 --format='%s' HEAD)" in
+# --- 1. Gate: fire when the pushed HEAD is a `release:` commit, or a merge whose
+# ---    second parent is the release branch (a release PR merged through the UI).
+head_subject="$(git log -1 --format='%s' HEAD)"
+case "$head_subject" in
   release:*) ;;
-  *) echo "HEAD is not a release commit; nothing to publish"; exit 0 ;;
+  *)
+    parents="$(git rev-list --parents -n 1 HEAD | wc -w)"
+    [ "$parents" -ge 3 ] || exit 0
+    second_parent="$(git rev-parse 'HEAD^2')"
+    case "$(git log -1 --format='%s' "$second_parent")" in
+      release:*) ;;
+      *) exit 0 ;;
+    esac
+    ;;
 esac
 
 ver="$(awk -F'"' '/^version = /{print $2; exit}' "$MANIFEST")"
