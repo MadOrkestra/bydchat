@@ -70,7 +70,11 @@ add_entry() { # $1 title  $2 kind  $3 pr-number-or-empty
     esac
   fi
   title="$(printf '%s' "$title" | sed -E 's/^(feat|fix|docs|chore|proto|mesh|ui|board|node|noise|p[0-9]+|firmware|release)(\([^)]*\))?: //')"
-  entries+="$kind"$'\t'"$(printf '%s' "$title" | tr -d '\n')$ref"$'\n'
+  # Every #N reference becomes a markdown link to the issue (issues and PRs share one
+  # numbering space; /issues/N redirects to /pull/N for PRs). The number stays the
+  # link text — no title preview, per the owner rule (2026-12-17).
+  line="$(printf '%s' "$title$ref" | sed -E "s@#([0-9]+)@[#\1](https://github.com/$repo/issues/\1)@g")"
+  entries+="$kind"$'\t'"$(printf '%s' "$line" | tr -d '\n')"$'\n'
   [ "$kind" = feat ] && minor="yes"
   return 0
 }
