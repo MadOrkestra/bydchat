@@ -1,5 +1,22 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-17 (session: **v0.3.0 cut and bench-verified**). The
+release was cut by the automated flow after two `release-publish.sh` fixes: the
+gate now reads a *dated* changelog heading (`## [X.Y.Z] - DATE` — prefix match;
+the old exact-line awk match broke the moment dates were added), and the script
+installs `espflash` itself (the ~1 GB esp toolchain it downloads does not include
+it — the first attempt failed `espflash: command not found` after the image had
+already built). Both boards were flashed with the released `bydchat-v0.3.0.bin`
+(`write-bin 0x10000` — the saved image carries its own partition headers;
+`espflash flash` refuses it with `Unknown file magic`) and verified: banner
+`firmware=v0.3.0`, correct per-board identity, radio up. **#152 is fully done**:
+repo renamed, binary renamed, changelog section cut by the automation, the stale
+`/work/bitchat-cyd.elf` deleted. Note for future releases: the `release-pr` merge
+commit's subject is `Merge pull request #N …`, which fails the `release:*` gate —
+the release fires on a follow-up HEAD commit whose subject starts with `release:`
+(this session pushed two: an empty one, then the espflash fix). Fixing the gate to
+recognise the release-PR merge is open work.
+
 **Last updated:** 2026-12-17 (session: **#159 bench round attempted, on-glass check
 still open**; the console tooling it forced into existence is now permanent:
 `./bench-mon.py`, AGENTS.md §2). Both boards were reflashed with current `main`
