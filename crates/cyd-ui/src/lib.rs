@@ -921,7 +921,15 @@ pub fn splash_rect(layout: &Layout) -> R {
 /// speech-bubble mark whose arcs pulse with the frame — the Boutique face carries no
 /// arrow/logo glyphs (measured in the glyph-probe test), so the mark is drawn, the same
 /// way the scroll hint's pyramid is. `frame` is taken modulo [`SPLASH_FRAMES`].
-pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, frame: usize) {
+/// `version` (e.g. `"v0.3.0"`) draws at the region's bottom line in the body face,
+/// DIM (#171): the splash is the one screen a freshly flashed board is guaranteed to
+/// show, so it carries the running version — the update story's anchor.
+pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
+    d: &mut D,
+    layout: &Layout,
+    frame: usize,
+    version: &str,
+) {
     let r = splash_rect(layout);
     Screen::fill_rect(d, r, BG);
     let cx = r.x + r.w / 2;
@@ -988,10 +996,10 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
         }
     }
 
-    // The wordmark: the title (bold) face, centred on the region's lower half. The face
+    // The wordmark: the title (bold) face, centred above the version line. The face
     // is a fixed 9 px bitmap set — no scaling exists — so the mark carries the visual
     // weight and the word the identity.
-    let wordmark_baseline = r.y + r.h - 12 + BODY_ASCENT;
+    let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
     title()
         .render_aligned(
             "bydchat",
@@ -999,6 +1007,22 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
             VerticalPosition::Baseline,
             HorizontalAlignment::Center,
             FontColor::Transparent(FG),
+            d,
+        )
+        .ok();
+
+    // The version: the body face, DIM, on the region's bottom line (#171) — the
+    // update story's anchor. The firmware passes the same string its banner prints,
+    // so what the splash shows is what a peer (or the OTA check) compares against.
+    let version_baseline = r.y + r.h - 3;
+    let (version_shown, _) = elide_with(&body(), version, r.w - 8);
+    body()
+        .render_aligned(
+            version_shown,
+            Point::new(cx, version_baseline),
+            VerticalPosition::Baseline,
+            HorizontalAlignment::Center,
+            FontColor::Transparent(DIM),
             d,
         )
         .ok();
@@ -2593,5 +2617,30 @@ mod tests {
             let _phase = frame % 6; // the phase map in draw_splash_frame is total
         }
         assert!(SPLASH_FRAMES >= 4, "too short to read as animation");
+    }
+
+    /// The version line (#171) sits inside the splash region, below the wordmark, and
+    /// any version string the firmware can pass fits the region's width — the splash
+    /// is the one screen a freshly flashed board always shows, so the version must
+    /// never elide to nothing or leave the repainted rect.
+    #[test]
+    fn the_splash_version_line_fits_the_region() {
+        for layout in [&CHAT, &TYPING] {
+            let r = splash_rect(layout);
+            // The version baseline: 3 px above the region's bottom edge.
+            let version_baseline = r.y + r.h - 3;
+            assert!(version_baseline < r.bottom(), "below the region: {r:?}");
+            // The wordmark must end above the version line's ascent top (7 px).
+            let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
+            assert!(
+                wordmark_baseline + 2 <= version_baseline - BODY_ASCENT,
+                "the wordmark and the version line collide: {r:?}"
+            );
+            // The longest plausible version ("v255.255.255" — 12 chars) fits the
+            // region's width with the 8 px margin, measured in the body face.
+            let (shown, elided) = elide_with(&body(), "v255.255.255", r.w - 8);
+            assert!(!elided, "a long version elides on the splash: {shown:?}");
+            assert!(measure_with(&body(), shown) <= r.w - 8);
+        }
     }
 }
