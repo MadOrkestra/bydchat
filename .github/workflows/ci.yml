@@ -191,11 +191,13 @@ jobs:
 
       # Cheap probe either way: a stale or partial cache fails here, loudly, instead
       # of three steps later inside the build. If this ever goes red on a cache hit,
-      # bump the cache key above to force a clean re-download.
+      # bump the cache key above to force a clean re-download. NOTE: the esp fork is
+      # a cross-compiler HOSTED on x86_64, so `rustc +esp -vV` never mentions xtensa
+      # — probe the target list instead (the -vV grep failed the first #177 run).
       - name: verify the esp toolchain
         run: |
           . "$HOME/export-esp.sh"
-          rustc +esp -vV | grep -q xtensa
+          rustc +esp --print target-list | grep -qx xtensa-esp32-none-elf
 
       - name: cargo build
         run: |
