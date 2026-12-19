@@ -48,6 +48,30 @@ DIM = rgb565(12, 26, 13)
 RECEIPT_SENT = rgb565(6, 13, 7)
 RECEIPT_READ = rgb565(9, 50, 14)
 
+PIXELS = {
+    # (baseline row from bitmap top, rows of '#'/'.') -- u8g2_font_boutique_bitmap_9x9_bold_tf
+    "bydchat": (6, [
+        "##.............##.......##...........##..",
+        "##.............##.......##...........##..",
+        "####..##.##..####..###..####...###..#####",
+        "##.##.##.##.##.##.##.##.##.##....##..##..",
+        "##.##.##.##.##.##.##....##.##..####..##..",
+        "##.##.##.##.##.##.##....##.##.##.##..##..",
+        "####...####..####..####.##.##..####...###",
+        ".........##..............................",
+        ".......###...............................",
+    ]),
+    # u8g2_font_boutique_bitmap_7x7_tf — the small version face (owner, 2026-12-19)
+    "v0.4.0": (6, [
+        ".....#......#....#.",
+        "....#.#....##...#.#",
+        "#.#.#.#...#.#...#.#",
+        "#.#.#.#...#.#...#.#",
+        "##..#.#...###...#.#",
+        "#....#..#...#.#..#.",
+    ]),
+}
+
 # ---- geometry: the firmware's constants ----------------------------------
 HEADER_H, COMPOSE_H = 22, 22
 BODY_H, BODY_ASCENT = 9, 7
@@ -92,6 +116,10 @@ class Shot:
     def text_width(self, s, bold=False):
         return measure(s, bold)
 
+    def pixels(self, x0, y0, rows, color):
+        """A bitmap-font glyph run: each '#' one device pixel, run-length merged."""
+        self.ops.append(("pixels", x0, y0, rows, color))
+
 
 # text measurement: Pillow's bundled font, at the 2x raster scale, halved back
 # to logical px so SVG (textLength) and PNG agree.
@@ -124,10 +152,11 @@ def _tw(s, bold=False):
 
 
 # ---------------------------------------------------------------- SVG backend
-def to_svg(shot, path, w=PANEL_W, h=PANEL_H):
+def to_svg(shot, path, w=PANEL_W, h=PANEL_H, display_scale=1):
     e = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
-        f'viewBox="0 0 {w} {h}" font-family="{FONT_SANS}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w * display_scale}" '
+        f'height="{h * display_scale}" viewBox="0 0 {w} {h}" '
+        f'shape-rendering="crispEdges" font-family="{FONT_SANS}">',
         f'<rect width="{w}" height="{h}" fill="{BG}"/>',
     ]
     for op in shot.ops:
@@ -151,6 +180,19 @@ def to_svg(shot, path, w=PANEL_W, h=PANEL_H):
                 f'<path d="M {cx + r},{cy} A {r},{r} 0 0 0 {cx},{cy - r}" '
                 f'fill="none" stroke="{c}" stroke-width="1"/>'
             )
+        elif k == "pixels":
+            _, x0, y0, rows, c = op
+            for ry, row in enumerate(rows):
+                run = None
+                for rx, ch in enumerate(row + "."):
+                    if ch == "#" and run is None:
+                        run = rx
+                    elif ch != "#" and run is not None:
+                        e.append(
+                            f'<rect x="{x0 + run}" y="{y0 + ry}" width="{rx - run}" '
+                            f'height="1" fill="{c}"/>'
+                        )
+                        run = None
         elif k == "text":
             _, x, yb, s, c, align, bold = op
             anchor = {"left": "start", "right": "end", "center": "middle"}[align]
@@ -195,6 +237,20 @@ def to_png(shot, path, w=PANEL_W, h=PANEL_H, scale=SCALE):
             _, cx, cy, r, c = op
             d.arc([(cx - r) * scale, (cy - r) * scale, (cx + r) * scale, (cy + r) * scale],
                   start=270, end=360, fill=_rgb(c), width=scale)
+        elif k == "pixels":
+            _, x0, y0, rows, c = op
+            for ry, row in enumerate(rows):
+                run = None
+                for rx, ch in enumerate(row + "."):
+                    if ch == "#" and run is None:
+                        run = rx
+                    elif ch != "#" and run is not None:
+                        d.rectangle(
+                            [(x0 + run) * scale, (y0 + ry) * scale,
+                             (x0 + rx) * scale - 1, (y0 + ry + 1) * scale - 1],
+                            fill=_rgb(c),
+                        )
+                        run = None
         elif k == "text":
             _, x, yb, s, c, align, bold = op
             f = _font(BODY_H * scale, False)
@@ -363,15 +419,61 @@ def splash_mark(s, cx, cy_top, lw=1, bw=30, bh=20, arcs=3):
 
 
 # ---------------------------------------------------------------- screens
+def draw_splash_exact(s, rx, ry, version, frame=2):
+    """The firmware's draw_splash_frame (fixed 2026-12-19), pixel for pixel: the
+    splash region (120x56), the 1 px-outline bubble with staircase corners closed
+    the same way on all four, the midpoint-circle arcs (radii 4/6/8 — smaller than
+    the bubble, and clearing the region top unclipped), and the real Boutique
+    bitmaps for the wordmark and the version."""
+    r = (rx, ry, 120, 56)
+    s.rect(*r, BG)
+    cx = rx + 60
+    bx, by, bw, bh = cx - 15, ry + 8, 30, 20
+    for (x, y, w, h) in [
+        (bx + 3, by, bw - 6, 1), (bx + 3, by + bh - 1, bw - 6, 1),
+        (bx, by + 3, 1, bh - 6), (bx + bw - 1, by + 3, 1, bh - 6),
+        (bx + 6, by + bh, 1, 1), (bx + 5, by + bh + 1, 1, 1),
+        (cx - 1, by + bh // 2 - 1, 3, 3),
+    ]:
+        s.rect(x, y, w, h, FG)
+    # the corners: the firmware's 2 px staircase (a little rounder), the same on all four
+    for (x, y, dx, dy) in [
+        (bx, by, 1, 1),
+        (bx + bw - 1, by, -1, 1),
+        (bx, by + bh - 1, 1, -1),
+        (bx + bw - 1, by + bh - 1, -1, -1),
+    ]:
+        s.rect(x + 2 * dx, y, 1, 1, FG)
+        s.rect(x + dx, y + dy, 1, 1, FG)
+        s.rect(x, y + 2 * dy, 1, 1, FG)
+    # the pulsing arcs: the firmware's midpoint-circle walk, verbatim
+    phase = {0: 1, 1: 2, 5: 1, 4: 2}.get(frame % 6, 3)
+    origin_x, origin_y = bx + bw, by
+    for i in range(phase):
+        radius = 4 + i * 2
+        px, py, err = radius, 0, 1 - radius
+        while px >= py:
+            for (x, y) in [(origin_x + px, origin_y - py), (origin_x + py, origin_y - px)]:
+                if rx <= x < rx + r[2] and ry <= y < ry + r[3]:
+                    s.rect(x, y, 1, 1, FG)
+            py += 1
+            if err < 0:
+                err += 2 * py + 1
+            else:
+                px -= 1
+                err += 2 * (py - px) + 1
+    # the wordmark: the real bitmap, centred as render_aligned does
+    base, rows = PIXELS["bydchat"]
+    s.pixels(cx - len(rows[0]) // 2, ry + 39 - base, rows, FG)
+    # the version line: the SCREEN's bottom edge, 8 px margin (owner, 2026-12-19)
+    base, rows = PIXELS[version]
+    s.pixels(PANEL_W // 2 - len(rows[0]) // 2, PANEL_H - 8 - base, rows, DIM)
+
+
 def screen_splash():
     s = Shot()
     draw_header(s, "bydchat")  # the first frame behind the splash region
-    r = (60, 132, 120, 56)     # splash_rect in the chat layout
-    s.rect(*r, BG)
-    cx = 120
-    splash_mark(s, cx, r[1] + 4, arcs=3)
-    s.text(cx, r[1] + r[3] - 24 + BODY_ASCENT, "bydchat", FG, align="center", bold=True)
-    s.text(cx, r[1] + r[3] - 3, "v0.4.0", DIM, align="center")
+    draw_splash_exact(s, 60, 132, "v0.4.0")
     return s
 
 
@@ -475,24 +577,61 @@ def screen_settings():
 
 
 def logo():
-    """The mark on a device-coloured badge: the splash's bubble + arcs, wordmark."""
+    """The mark as a logo: the fixed splash's drawing, unclipped — staircase
+    corners closed the same way on all four, the smaller arcs (radii 4/6/8, the
+    owner's pick) as full symmetric quarter circles, the real Boutique bitmaps
+    for the wordmark and version. 120x80 device pixels, shown at 4x.
+    """
     s = Shot()
-    W, H = 264, 176
-    s.rect(0, 0, W, H, BG)
-    s.rect(0, 0, W, 1, ACCENT); s.rect(0, H - 1, W, 1, ACCENT)
-    s.rect(0, 0, 1, H, ACCENT); s.rect(W - 1, 0, 1, H, ACCENT)
-    t = 2
-    bw, bh = 30 * 2, 20 * 2
+    W, H = 120, 80
     cx = W // 2
-    splash_mark(s, cx, 24, lw=t, bw=bw, bh=bh, arcs=3)
-    s.text(cx, 150, "bydchat", FG, align="center", bold=True)
-    return s, W, H
+    bw, bh = 30, 20
+    bx, by = cx - bw // 2, 16  # headroom for the largest arc (radius 8)
+    for (x, y, w, h) in [
+        (bx + 3, by, bw - 6, 1), (bx + 3, by + bh - 1, bw - 6, 1),
+        (bx, by + 3, 1, bh - 6), (bx + bw - 1, by + 3, 1, bh - 6),
+        (bx + 6, by + bh, 1, 1), (bx + 5, by + bh + 1, 1, 1),
+        (cx - 1, by + bh // 2 - 1, 3, 3),
+    ]:
+        s.rect(x, y, w, h, FG)
+    # closed corners: the 2 px staircase (a little rounder), the same on all four
+    for (x, y, dx, dy) in [
+        (bx, by, 1, 1),
+        (bx + bw - 1, by, -1, 1),
+        (bx, by + bh - 1, 1, -1),
+        (bx + bw - 1, by + bh - 1, -1, -1),
+    ]:
+        s.rect(x + 2 * dx, y, 1, 1, FG)
+        s.rect(x + dx, y + dy, 1, 1, FG)
+        s.rect(x, y + 2 * dy, 1, 1, FG)
+    # the arcs: the firmware's midpoint-circle walk, unclipped — symmetric quarters
+    origin_x, origin_y = bx + bw, by
+    for i in range(3):
+        radius = 4 + i * 2
+        px, py, err = radius, 0, 1 - radius
+        while px >= py:
+            for (x, y) in [(origin_x + px, origin_y - py), (origin_x + py, origin_y - px)]:
+                if 0 <= x < W and 0 <= y < H:
+                    s.rect(x, y, 1, 1, FG)
+            py += 1
+            if err < 0:
+                err += 2 * py + 1
+            else:
+                px -= 1
+                err += 2 * (py - px) + 1
+    # the wordmark: the real Boutique bitmap, centred, a step lower than the splash's
+    base, rows = PIXELS["bydchat"]
+    s.pixels(cx - len(rows[0]) // 2, by + 34 - base, rows, FG)
+    # the version: the canvas's bottom edge with the firmware's 8 px margin
+    base, rows = PIXELS["v0.4.0"]
+    s.pixels(cx - len(rows[0]) // 2, H - 8 - base, rows, DIM)
+    return s
 
 
 # ---------------------------------------------------------------- emit
-def emit(name, shot, w=PANEL_W, h=PANEL_H):
-    to_svg(shot, os.path.join(HERE, name + ".svg"), w, h)
-    to_png(shot, os.path.join(HERE, name + ".png"), w, h)
+def emit(name, shot, w=PANEL_W, h=PANEL_H, png_scale=SCALE, svg_scale=1):
+    to_svg(shot, os.path.join(HERE, name + ".svg"), w, h, svg_scale)
+    to_png(shot, os.path.join(HERE, name + ".png"), w, h, png_scale)
     print("wrote", name)
 
 
@@ -504,8 +643,7 @@ def main():
     emit("screen-dropdown", screen_dropdown())
     emit("screen-typing", screen_typing())
     emit("screen-settings", screen_settings())
-    s, w, h = logo()
-    emit("logo", s, w, h)
+    emit("logo", logo(), 120, 80, png_scale=4, svg_scale=4)
 
 
 if __name__ == "__main__":

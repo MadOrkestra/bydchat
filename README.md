@@ -1,7 +1,7 @@
 # bydchat — bitchat on a classic ESP32 touch terminal
 
 <p align="center">
-  <img src="docs/img/logo.svg" alt="bydchat — a speech-bubble mark with radio arcs" width="264">
+  <img src="docs/img/logo.svg" alt="bydchat — pixel speech-bubble mark with radio arcs, Boutique wordmark, version" width="480">
 </p>
 
 A from-scratch Rust implementation of [bitchat](https://github.com/permissionlesstech/bitchat)

@@ -29,3 +29,4 @@ sdkconfig.old
 
 # Console logs captured by flash-host.sh: local evidence, not repo content.
 logs/
+__pycache__/

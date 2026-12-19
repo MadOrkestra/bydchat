@@ -56,7 +56,10 @@ use embedded_graphics::primitives::{
     Circle, CornerRadii, Polyline, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle,
 };
 use u8g2_fonts::FontRenderer;
-use u8g2_fonts::fonts::{u8g2_font_boutique_bitmap_9x9_bold_tf, u8g2_font_boutique_bitmap_9x9_tf};
+use u8g2_fonts::fonts::{
+    u8g2_font_boutique_bitmap_7x7_tf, u8g2_font_boutique_bitmap_9x9_bold_tf,
+    u8g2_font_boutique_bitmap_9x9_tf,
+};
 use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 
 /// Panel size. Fixed by the hardware (bringup-log §2).
@@ -72,6 +75,9 @@ pub type KeyFont = u8g2_font_boutique_bitmap_9x9_bold_tf;
 /// Header title: same face, bold — this family has no display size, and mixing families in
 /// one 22 px band looks accidental.
 pub type TitleFont = u8g2_font_boutique_bitmap_9x9_bold_tf;
+/// The splash's version line: the same Boutique family one size down (7×7) — the
+/// version is a footnote at the screen's edge, not a headline (owner, 2026-12-19).
+pub type SmallFont = u8g2_font_boutique_bitmap_7x7_tf;
 
 // ---------------------------------------------------------------- palette
 // The first cut of these were written as "dark blue" by eye and came out as vivid
@@ -785,6 +791,10 @@ fn body() -> FontRenderer<&'static [u8]> {
     FontRenderer::new::<BodyFont>()
 }
 
+fn small() -> FontRenderer<&'static [u8]> {
+    FontRenderer::new::<SmallFont>()
+}
+
 fn cap() -> FontRenderer<&'static [u8]> {
     FontRenderer::new::<KeyFont>()
 }
@@ -917,34 +927,53 @@ pub fn splash_rect(layout: &Layout) -> R {
     )
 }
 
-/// One frame: the bydchat wordmark (title face, centred) under a hand-drawn
-/// speech-bubble mark whose arcs pulse with the frame — the Boutique face carries no
-/// arrow/logo glyphs (measured in the glyph-probe test), so the mark is drawn, the same
-/// way the scroll hint's pyramid is. `frame` is taken modulo [`SPLASH_FRAMES`].
-/// `version` (e.g. `"v0.3.0"`) draws at the region's bottom line in the body face,
-/// DIM (#171): the splash is the one screen a freshly flashed board is guaranteed to
-/// show, so it carries the running version — the update story's anchor.
-pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
-    d: &mut D,
-    layout: &Layout,
-    frame: usize,
-    version: &str,
-) {
+/// The splash mark's bubble: 30×20 outline, sitting 8 px below the region's top edge
+/// so the largest arc clears the region top exactly (the original +4 left the old
+/// 6/11/16 arcs 4 px of headroom and the region clip cut them to stubs).
+const SPLASH_BUBBLE_W: i32 = 30;
+const SPLASH_BUBBLE_H: i32 = 20;
+const SPLASH_MARK_DROP: i32 = 8;
+/// The arcs' radii, smallest first; a frame shows 1..=3 of them (the pulse).
+const SPLASH_ARC_RADII: [i32; 3] = [4, 6, 8];
+
+/// The bubble's top-left corner in panel coordinates.
+fn splash_bubble(layout: &Layout) -> (i32, i32) {
+    let r = splash_rect(layout);
+    (r.x + r.w / 2 - SPLASH_BUBBLE_W / 2, r.y + SPLASH_MARK_DROP)
+}
+
+/// The arcs' bounding box — the ONLY area an animation frame ever repaints
+/// (owner, 2026-12-19: the first version erased and redrew the whole splash region
+/// every frame, static mark included, which is what flickered on the glass). The
+/// quarter circles grow from the bubble's top-right corner up to the largest radius,
+/// so the box is a (max_radius+1)² square at that corner — disjoint from the bubble
+/// outline by construction, which is what makes a frame unable to touch the mark.
+pub fn splash_arc_rect(layout: &Layout) -> R {
+    let (bx, by) = splash_bubble(layout);
+    let max_r = *SPLASH_ARC_RADII.iter().max().unwrap();
+    R::new(bx + SPLASH_BUBBLE_W, by - max_r, max_r + 1, max_r + 1)
+}
+
+/// The splash's static mark, painted ONCE by the caller before the animation starts:
+/// the region's BG fill (the panel's RAM is unpainted noise at boot), the bubble
+/// outline with its staircase corners, the tail, the radio dot and the wordmark.
+/// No frame ever repaints any of it — only the arcs move ([`draw_splash_frame`]).
+/// The version line is separate again: [`draw_splash_version`] paints its own strip
+/// once, and no frame touches that either.
+pub fn draw_splash_mark<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout) {
     let r = splash_rect(layout);
     Screen::fill_rect(d, r, BG);
     let cx = r.x + r.w / 2;
 
-    // The mark: a 30×20 rounded-rect bubble outline with a 4 px tail, centred in the
-    // upper half of the region. Outline, not fill: a filled blob reads as a selection.
-    let bw = 30i32;
-    let bh = 20i32;
-    let bx = cx - bw / 2;
-    let by = r.y + 4;
+    // The mark: a rounded-rect bubble outline with a 2 px tail. Outline, not fill: a
+    // filled blob reads as a selection.
+    let (bw, bh) = (SPLASH_BUBBLE_W, SPLASH_BUBBLE_H);
+    let (bx, by) = splash_bubble(layout);
     for rect in [
-        R::new(bx + 2, by, bw - 4, 1),
-        R::new(bx + 2, by + bh - 1, bw - 4, 1),
-        R::new(bx, by + 2, 1, bh - 4),
-        R::new(bx + bw - 1, by + 2, 1, bh - 4),
+        R::new(bx + 3, by, bw - 6, 1),
+        R::new(bx + 3, by + bh - 1, bw - 6, 1),
+        R::new(bx, by + 3, 1, bh - 6),
+        R::new(bx + bw - 1, by + 3, 1, bh - 6),
         // the tail: two steps down-left from the bottom edge
         R::new(bx + 6, by + bh, 1, 1),
         R::new(bx + 5, by + bh + 1, 1, 1),
@@ -953,51 +982,22 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
     }
     // the "radio inside" dot, centred
     Screen::fill_rect(d, R::new(cx - 1, by + bh / 2 - 1, 3, 3), FG);
-    // The corners: 2×2 steps so the outline reads rounded at this size.
-    for (x, y) in [
-        (bx, by),
-        (bx + bw - 2, by),
-        (bx, by + bh - 2),
-        (bx + bw - 2, by + bh - 2),
+    // The corners: a 2 px staircase — a little rounder than the 1 px step
+    // (owner, 2026-12-19) — the same on all four. Each corner plots the two-step
+    // diagonal from the outer corner pixel inwards, closing the outline.
+    for (x, y, dx, dy) in [
+        (bx, by, 1, 1),
+        (bx + bw - 1, by, -1, 1),
+        (bx, by + bh - 1, 1, -1),
+        (bx + bw - 1, by + bh - 1, -1, -1),
     ] {
-        Screen::fill_rect(d, R::new(x, y, 2, 1), BG);
-        Screen::fill_rect(d, R::new(x, y, 1, 2), BG);
+        Screen::fill_rect(d, R::new(x + 2 * dx, y, 1, 1), FG);
+        Screen::fill_rect(d, R::new(x + dx, y + dy, 1, 1), FG);
+        Screen::fill_rect(d, R::new(x, y + 2 * dy, 1, 1), FG);
     }
 
-    // The arcs pulse out of the bubble's top-right corner and back, one per phase:
-    // quarter circles from the midpoint-circle recursion (integer-only — no floats on
-    // the boot path), drawn 1 px at a time, inside the region.
-    let phase = match frame % 6 {
-        0 | 5 => 1,
-        1 | 4 => 2,
-        _ => 3,
-    };
-    let origin_x = bx + bw;
-    let origin_y = by;
-    for i in 0..phase {
-        let radius: i32 = 6 + i * 5;
-        let (mut px, mut py, mut err) = (radius, 0i32, 1 - radius);
-        while px >= py {
-            for (x, y) in [
-                (origin_x + px, origin_y - py),
-                (origin_x + py, origin_y - px),
-            ] {
-                if r.contains(x, y) {
-                    Screen::fill_rect(d, R::new(x, y, 1, 1), FG);
-                }
-            }
-            py += 1;
-            if err < 0 {
-                err += 2 * py + 1;
-            } else {
-                px -= 1;
-                err += 2 * (py - px) + 1;
-            }
-        }
-    }
-
-    // The wordmark: the title (bold) face, centred above the version line. The face
-    // is a fixed 9 px bitmap set — no scaling exists — so the mark carries the visual
+    // The wordmark: the title (bold) face, centred under the mark. The face is a
+    // fixed 9 px bitmap set — no scaling exists — so the mark carries the visual
     // weight and the word the identity.
     let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
     title()
@@ -1010,16 +1010,67 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
             d,
         )
         .ok();
+}
 
-    // The version: the body face, DIM, on the region's bottom line (#171) — the
-    // update story's anchor. The firmware passes the same string its banner prints,
-    // so what the splash shows is what a peer (or the OTA check) compares against.
-    let version_baseline = r.y + r.h - 3;
-    let (version_shown, _) = elide_with(&body(), version, r.w - 8);
-    body()
+/// One animation frame: ONLY the arcs. The static mark ([`draw_splash_mark`]) and the
+/// version strip ([`draw_splash_version`]) are painted once before the loop; a frame
+/// repaints nothing but [`splash_arc_rect`] — the arcs' bounding box at the bubble's
+/// top-right corner — so the logo cannot flicker while it pulses (owner, 2026-12-19:
+/// the first version erased and redrew the whole splash region every frame). The arcs
+/// pulse out of the corner and back, one per phase: quarter circles from the
+/// midpoint-circle recursion (integer-only — no floats on the boot path), drawn 1 px
+/// at a time. `frame` is taken modulo the 6-frame pulse period.
+pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, frame: usize) {
+    let arc = splash_arc_rect(layout);
+    Screen::fill_rect(d, arc, BG);
+    let (bx, by) = splash_bubble(layout);
+    let phase = match frame % 6 {
+        0 | 5 => 1,
+        1 | 4 => 2,
+        _ => 3,
+    };
+    let origin_x = bx + SPLASH_BUBBLE_W;
+    let origin_y = by;
+    for &radius in SPLASH_ARC_RADII.iter().take(phase) {
+        let (mut px, mut py, mut err) = (radius, 0i32, 1 - radius);
+        while px >= py {
+            for (x, y) in [
+                (origin_x + px, origin_y - py),
+                (origin_x + py, origin_y - px),
+            ] {
+                if arc.contains(x, y) {
+                    Screen::fill_rect(d, R::new(x, y, 1, 1), FG);
+                }
+            }
+            py += 1;
+            if err < 0 {
+                err += 2 * py + 1;
+            } else {
+                px -= 1;
+                err += 2 * (py - px) + 1;
+            }
+        }
+    }
+}
+
+/// The splash's version line (#171), painted ONCE by the caller before the animation
+/// starts — the version never changes between frames, so refreshing it every frame
+/// would only spend bus time, and the frames' region repaints never come near this
+/// strip. Its own 16 px strip at the SCREEN's bottom edge (owner, 2026-12-19: 8 px
+/// above the panel's bottom edge — not inside the splash region, where it sat cramped
+/// directly under the wordmark) is filled BG first: at boot the panel's RAM is
+/// unpainted noise, and the text is drawn transparent. The firmware passes the same
+/// string its banner prints, so what the splash shows is what a peer (or the OTA
+/// check) compares against.
+pub fn draw_splash_version<D: DrawTarget<Color = Rgb565>>(d: &mut D, version: &str) {
+    let strip = R::new(0, PANEL_H - 16, PANEL_W, 16);
+    Screen::fill_rect(d, strip, BG);
+    // The version face is the small 7×7 cut of the Boutique family (owner, 2026-12-19).
+    let (version_shown, _) = elide_with(&small(), version, PANEL_W - 16);
+    small()
         .render_aligned(
             version_shown,
-            Point::new(cx, version_baseline),
+            Point::new(PANEL_W / 2, PANEL_H - 8),
             VerticalPosition::Baseline,
             HorizontalAlignment::Center,
             FontColor::Transparent(DIM),
@@ -2577,6 +2628,129 @@ mod tests {
 
     // ------------------------------------------------------------------ #160
 
+    /// Records the splash's FG ink pixel positions, so the mark's shape is testable
+    /// (the splash's artefacts — open corners, clipped arcs — were invisible to the
+    /// geometry-only tests; found in the docs pixel dump, 2026-12-19).
+    struct InkRecorder {
+        px: std::collections::HashSet<(i32, i32)>,
+    }
+
+    impl DrawTarget for InkRecorder {
+        type Color = Rgb565;
+        type Error = core::convert::Infallible;
+
+        fn draw_iter<I: IntoIterator<Item = Pixel<Self::Color>>>(
+            &mut self,
+            pixels: I,
+        ) -> Result<(), Self::Error> {
+            for Pixel(p, c) in pixels {
+                if c != BG {
+                    self.px.insert((p.x, p.y));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl OriginDimensions for InkRecorder {
+        fn size(&self) -> Size {
+            Size::new(PANEL_W as u32, PANEL_H as u32)
+        }
+    }
+
+    /// Every arc pixel of every frame lands inside the arcs' own bounding box — and
+    /// that box touches no mark pixel, so a frame physically cannot erase or redraw
+    /// any part of the static logo (the flicker the owner saw: frames used to repaint
+    /// the whole splash region). The box itself stays inside the splash region.
+    #[test]
+    fn the_splash_frames_repaint_only_the_arc_box() {
+        let arc = splash_arc_rect(&CHAT);
+        let region = splash_rect(&CHAT);
+        assert!(
+            arc.x >= region.x && arc.y >= region.y,
+            "arc box above/left of region"
+        );
+        assert!(
+            arc.right() <= region.right() && arc.bottom() <= region.bottom(),
+            "arc box outside the region: {arc:?} vs {region:?}"
+        );
+
+        // The mark's ink, painted once.
+        let mut mark = InkRecorder {
+            px: std::collections::HashSet::new(),
+        };
+        draw_splash_mark(&mut mark, &CHAT);
+        assert!(!mark.px.is_empty(), "the mark painted nothing");
+        for &(x, y) in &mark.px {
+            assert!(
+                !arc.contains(x, y),
+                "mark pixel ({x},{y}) sits inside the arc box — a frame would erase it"
+            );
+        }
+
+        // Every frame's ink stays inside the arc box.
+        for frame in 0..6 {
+            let mut ink = InkRecorder {
+                px: std::collections::HashSet::new(),
+            };
+            draw_splash_frame(&mut ink, &CHAT, frame);
+            assert!(!ink.px.is_empty(), "frame {frame} painted no arcs");
+            for &(x, y) in &ink.px {
+                assert!(
+                    arc.contains(x, y),
+                    "frame {frame}: arc ink at ({x},{y}) outside the arc box {arc:?}"
+                );
+            }
+        }
+    }
+
+    /// The bubble's four corners are rounded the same way and closed: a 2 px
+    /// staircase (owner, 2026-12-19 — a little rounder than the original 1 px step),
+    /// the same on all four, and the outermost corner pixel stays empty.
+    #[test]
+    fn the_splash_mark_corners_are_rounded_alike() {
+        let mut ink = InkRecorder {
+            px: std::collections::HashSet::new(),
+        };
+        draw_splash_mark(&mut ink, &CHAT);
+        let r = splash_rect(&CHAT);
+        let cx = r.x + r.w / 2;
+        let bw = 30;
+        let bh = 20;
+        let bx = cx - bw / 2;
+        let by = r.y + 8;
+        for (x, y, dx, dy) in [
+            (bx, by, 1, 1),
+            (bx + bw - 1, by, -1, 1),
+            (bx, by + bh - 1, 1, -1),
+            (bx + bw - 1, by + bh - 1, -1, -1),
+        ] {
+            // the 2 px staircase: two steps along each edge plus the diagonal
+            assert!(
+                ink.px.contains(&(x + 2 * dx, y)),
+                "missing staircase x-pixel at ({x},{y})"
+            );
+            assert!(
+                ink.px.contains(&(x + dx, y + dy)),
+                "missing corner diagonal at ({x},{y})"
+            );
+            assert!(
+                ink.px.contains(&(x, y + 2 * dy)),
+                "missing staircase y-pixel at ({x},{y})"
+            );
+            // rounder than before: neither the outer corner nor the old 1 px step
+            assert!(!ink.px.contains(&(x, y)), "corner ({x},{y}) is not rounded");
+            assert!(
+                !ink.px.contains(&(x + dx, y)),
+                "corner ({x},{y}) still has the old 1 px step"
+            );
+            assert!(
+                !ink.px.contains(&(x, y + dy)),
+                "corner ({x},{y}) still has the old 1 px step"
+            );
+        }
+    }
+
     /// The splash's animated region lives inside the log band in both layouts, leaves
     /// the band's margins clear, and is small enough to be a region repaint, not a
     /// panel repaint (§7).
@@ -2619,28 +2793,36 @@ mod tests {
         assert!(SPLASH_FRAMES >= 4, "too short to read as animation");
     }
 
-    /// The version line (#171) sits inside the splash region, below the wordmark, and
-    /// any version string the firmware can pass fits the region's width — the splash
-    /// is the one screen a freshly flashed board always shows, so the version must
-    /// never elide to nothing or leave the repainted rect.
+    /// The version line (#171) is a ONE-SHOT paint at the SCREEN's bottom edge with an
+    /// 8 px margin (owner, 2026-12-19 — not inside the splash region, where it crowded
+    /// the wordmark, and not part of any frame): its ink lands only in its own strip,
+    /// the strip sits below the splash region, and any version string the firmware can
+    /// pass fits the screen's width — the splash is the one screen a freshly flashed
+    /// board always shows, so the version must never elide to nothing or leave the
+    /// panel.
     #[test]
-    fn the_splash_version_line_fits_the_region() {
-        for layout in [&CHAT, &TYPING] {
-            let r = splash_rect(layout);
-            // The version baseline: 3 px above the region's bottom edge.
-            let version_baseline = r.y + r.h - 3;
-            assert!(version_baseline < r.bottom(), "below the region: {r:?}");
-            // The wordmark must end above the version line's ascent top (7 px).
-            let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
+    fn the_splash_version_line_is_a_one_shot_bottom_strip() {
+        let mut ink = InkRecorder {
+            px: std::collections::HashSet::new(),
+        };
+        draw_splash_version(&mut ink, "v0.4.0");
+        let strip = R::new(0, PANEL_H - 16, PANEL_W, 16);
+        let r = splash_rect(&CHAT);
+        assert!(
+            strip.y > r.bottom(),
+            "the strip overlaps the splash region: {r:?}"
+        );
+        for &(x, y) in &ink.px {
             assert!(
-                wordmark_baseline + 2 <= version_baseline - BODY_ASCENT,
-                "the wordmark and the version line collide: {r:?}"
+                strip.contains(x, y),
+                "version ink at ({x},{y}) outside its strip {strip:?}"
             );
-            // The longest plausible version ("v255.255.255" — 12 chars) fits the
-            // region's width with the 8 px margin, measured in the body face.
-            let (shown, elided) = elide_with(&body(), "v255.255.255", r.w - 8);
-            assert!(!elided, "a long version elides on the splash: {shown:?}");
-            assert!(measure_with(&body(), shown) <= r.w - 8);
         }
+        assert!(!ink.px.is_empty(), "the version painted nothing");
+        // The longest plausible version ("v255.255.255" — 12 chars) fits the screen's
+        // width with the 16 px margin, measured in the small face the line uses.
+        let (shown, elided) = elide_with(&small(), "v255.255.255", PANEL_W - 16);
+        assert!(!elided, "a long version elides on the splash: {shown:?}");
+        assert!(measure_with(&small(), shown) <= PANEL_W - 16);
     }
 }
