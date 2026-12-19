@@ -191,6 +191,10 @@ from a stale target directory. Do not repeat either.
   a red or unfinished backstop must be seen before the change lands on `main`. Only
   exception: documentation-only changes. (`gh pr checks <nr>` is the way to wait; if the
   token cannot read the check rollup, poll `gh run list --branch <branch>` instead.)
+  Since #173, `ci` runs on **pull_request only**: merges to `main` and docs-only PRs
+  run no ci job at all (the release workflows keep their own push gates), and a push
+  that lands mid-run cancels the superseded run. A direct push to `main` therefore
+  gets no CI — another reason the PR flow is the rule, not a suggestion.
 - **One change set per pull request.** Never push a commit into an open PR that the PR was not
   opened for; that hides the commit from the PR the reviewer expects and mixes change sets.
   If the checkout sits on an open PR's branch and new unrelated work starts, cut a fresh

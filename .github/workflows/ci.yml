@@ -1,5 +1,9 @@
 # Continuous integration.
 #
+# Trigger policy (#173, 2026-12-19): pull_request only, docs-only changes filtered
+# out, superseded runs cancelled. See the `on:` block for the reasoning and the
+# branch-protection caveat.
+#
 # Two jobs, because they need different toolchains:
 #
 #   host     — the pure crates (`bitchat-proto`, `cyd-board` without `hardware`,
@@ -23,9 +27,31 @@
 name: ci
 
 on:
-  push:
-    branches: [main]
+  # Pull requests only (#173, measured 2026-12-17: 10 ci runs for 4 merged PRs —
+  # six of them push-triggered runs on main that re-tested the exact tree the PR
+  # had just proved green, ~60 min of runner time that could not fail differently).
+  # Direct pushes to main skip CI by design: AGENTS.md §7a mandates the PR flow
+  # (the local §8.3 gate runs there), and the release workflows keep their own push
+  # triggers and gates, so a release merge is still built and gated by
+  # release-publish itself.
   pull_request:
+    # Docs-only changes skip CI entirely (#173): nothing here compiles markdown,
+    # the docs assets or .gitignore. A PR that touches code AND docs still runs
+    # everything — paths-ignore only skips when every changed path matches.
+    # Safe because main has no branch protection (owner, 2026-12-19); if required
+    # checks are ever turned on, path-filtered PRs would wait on them forever and
+    # this filter must come out.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE*'
+
+# A push that lands while the previous run is still going cancels it: the older
+# run tests a tree that no longer exists (#173).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -133,18 +159,45 @@ jobs:
         with:
           workspaces: ". -> /tmp/target"
 
+      # The Xtensa fork plus its gcc/LLVM tools (~1 GB, 2-3 min to download) are
+      # cached across runs (#173). The key pins the espup version (installed
+      # explicitly below, so "latest" can never silently move the cache) and the
+      # toolchain pin, so a bump re-downloads exactly once. settings.toml comes
+      # along in case espup registered the fork as a linked toolchain.
+      - name: cache the esp toolchain
+        id: esp-toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains/esp
+            ~/.rustup/settings.toml
+            ~/.espressif
+            ~/export-esp.sh
+          key: esp-${{ runner.os }}-espup-0.19.0-${{ hashFiles('rust-toolchain.toml') }}
+
       # The Xtensa fork (`channel = "esp"` in rust-toolchain.toml) plus `build-std`'s core
       # sources. `espup install` takes `-t/--targets` (default `all`, checked against 0.19.0)
       # but we keep the default: pinning it can only *skip* a toolchain esp-hal might want,
-      # and the fork itself is one toolchain either way.
+      # and the fork itself is one toolchain either way. Skipped entirely on a cache hit.
       - name: install the esp toolchain
+        if: steps.esp-toolchain.outputs.cache-hit != 'true'
         run: |
-          cargo +stable install espup --locked
+          cargo +stable install espup --locked --version 0.19.0
           espup install
           test -f "$HOME/export-esp.sh" || (echo "espup did not write export-esp.sh" && exit 1)
           # espup writes the environment variables (LIBCLANG_PATH and the gcc toolchain
           # paths) to a sourced script; sourcing it is how the docs say to use it.
           . "$HOME/export-esp.sh"
+
+      # Cheap probe either way: a stale or partial cache fails here, loudly, instead
+      # of three steps later inside the build. If this ever goes red on a cache hit,
+      # bump the cache key above to force a clean re-download. NOTE: the esp fork is
+      # a cross-compiler HOSTED on x86_64, so `rustc +esp -vV` never mentions xtensa
+      # — probe the target list instead (the -vV grep failed the first #177 run).
+      - name: verify the esp toolchain
+        run: |
+          . "$HOME/export-esp.sh"
+          rustc +esp --print target-list | grep -qx xtensa-esp32-none-elf
 
       - name: cargo build
         run: |
