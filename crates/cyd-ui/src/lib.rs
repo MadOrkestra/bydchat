@@ -936,10 +936,14 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
 
     // The mark: a 30×20 rounded-rect bubble outline with a 4 px tail, centred in the
     // upper half of the region. Outline, not fill: a filled blob reads as a selection.
+    // The mark sits 8 px below the region's top edge so the arcs' largest radius (8)
+    // fits above it unclipped — the original +4 left the 6/11/16 arcs only 4 px of
+    // headroom, and the region clip cut them to asymmetric stubs (pixel-dumped on the
+    // host, 2026-12-19).
     let bw = 30i32;
     let bh = 20i32;
     let bx = cx - bw / 2;
-    let by = r.y + 4;
+    let by = r.y + 8;
     for rect in [
         R::new(bx + 2, by, bw - 4, 1),
         R::new(bx + 2, by + bh - 1, bw - 4, 1),
@@ -953,20 +957,25 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
     }
     // the "radio inside" dot, centred
     Screen::fill_rect(d, R::new(cx - 1, by + bh / 2 - 1, 3, 3), FG);
-    // The corners: 2×2 steps so the outline reads rounded at this size.
-    for (x, y) in [
-        (bx, by),
-        (bx + bw - 2, by),
-        (bx, by + bh - 2),
-        (bx + bw - 2, by + bh - 2),
+    // The corners: a 1 px staircase, the same on all four — the pixel adjacent to
+    // each edge end closes the outline diagonally. (The first version cut a 2×2 BG
+    // block out of each corner instead, which left open notches: the edges already
+    // stop 2 px short, so there was nothing to cut.)
+    for (x, y, dx, dy) in [
+        (bx, by, 1, 1),
+        (bx + bw - 1, by, -1, 1),
+        (bx, by + bh - 1, 1, -1),
+        (bx + bw - 1, by + bh - 1, -1, -1),
     ] {
-        Screen::fill_rect(d, R::new(x, y, 2, 1), BG);
-        Screen::fill_rect(d, R::new(x, y, 1, 2), BG);
+        Screen::fill_rect(d, R::new(x + dx, y, 1, 1), FG);
+        Screen::fill_rect(d, R::new(x, y + dy, 1, 1), FG);
     }
 
     // The arcs pulse out of the bubble's top-right corner and back, one per phase:
     // quarter circles from the midpoint-circle recursion (integer-only — no floats on
-    // the boot path), drawn 1 px at a time, inside the region.
+    // the boot path), drawn 1 px at a time, inside the region. Radii 4/6/8: smaller
+    // than the bubble (30×20), so the pulse reads as a radio ping, not a halo, and
+    // the largest arc clears the region's top edge exactly (the mark sits at +8).
     let phase = match frame % 6 {
         0 | 5 => 1,
         1 | 4 => 2,
@@ -975,7 +984,7 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
     let origin_x = bx + bw;
     let origin_y = by;
     for i in 0..phase {
-        let radius: i32 = 6 + i * 5;
+        let radius: i32 = 4 + i * 2;
         let (mut px, mut py, mut err) = (radius, 0i32, 1 - radius);
         while px >= py {
             for (x, y) in [
@@ -2576,6 +2585,90 @@ mod tests {
     }
 
     // ------------------------------------------------------------------ #160
+
+    /// Records the splash's FG ink pixel positions, so the mark's shape is testable
+    /// (the splash's artefacts — open corners, clipped arcs — were invisible to the
+    /// geometry-only tests; found in the docs pixel dump, 2026-12-19).
+    struct InkRecorder {
+        px: std::collections::HashSet<(i32, i32)>,
+    }
+
+    impl DrawTarget for InkRecorder {
+        type Color = Rgb565;
+        type Error = core::convert::Infallible;
+
+        fn draw_iter<I: IntoIterator<Item = Pixel<Self::Color>>>(
+            &mut self,
+            pixels: I,
+        ) -> Result<(), Self::Error> {
+            for Pixel(p, c) in pixels {
+                if c == FG {
+                    self.px.insert((p.x, p.y));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl OriginDimensions for InkRecorder {
+        fn size(&self) -> Size {
+            Size::new(PANEL_W as u32, PANEL_H as u32)
+        }
+    }
+
+    /// Every arc pixel of every frame lands inside the splash region — the original
+    /// radii (6/11/16) had only 4 px of headroom above the mark and the region clip
+    /// cut them to stubs, which is why the arcs drew asymmetrically.
+    #[test]
+    fn the_splash_arcs_fit_the_region() {
+        for frame in 0..6 {
+            let mut ink = InkRecorder {
+                px: std::collections::HashSet::new(),
+            };
+            draw_splash_frame(&mut ink, &CHAT, frame, "v0.4.0");
+            let r = splash_rect(&CHAT);
+            for &(x, y) in &ink.px {
+                assert!(
+                    r.contains(x, y),
+                    "frame {frame}: ink at ({x},{y}) outside the splash region {r:?}"
+                );
+            }
+        }
+    }
+
+    /// The bubble's four corners are rounded the same way and closed: the staircase
+    /// pixel pair is present at each corner and the outermost corner pixel is not —
+    /// the first version cut 2×2 holes there instead (the edges stop 2 px short, so
+    /// there was nothing to cut).
+    #[test]
+    fn the_splash_mark_corners_are_rounded_alike() {
+        let mut ink = InkRecorder {
+            px: std::collections::HashSet::new(),
+        };
+        draw_splash_frame(&mut ink, &CHAT, 0, "v0.4.0");
+        let r = splash_rect(&CHAT);
+        let cx = r.x + r.w / 2;
+        let bw = 30;
+        let bh = 20;
+        let bx = cx - bw / 2;
+        let by = r.y + 8;
+        for (x, y, dx, dy) in [
+            (bx, by, 1, 1),
+            (bx + bw - 1, by, -1, 1),
+            (bx, by + bh - 1, 1, -1),
+            (bx + bw - 1, by + bh - 1, -1, -1),
+        ] {
+            assert!(
+                ink.px.contains(&(x + dx, y)),
+                "missing staircase x-pixel at ({x},{y})"
+            );
+            assert!(
+                ink.px.contains(&(x, y + dy)),
+                "missing staircase y-pixel at ({x},{y})"
+            );
+            assert!(!ink.px.contains(&(x, y)), "corner ({x},{y}) is not rounded");
+        }
+    }
 
     /// The splash's animated region lives inside the log band in both layouts, leaves
     /// the band's margins clear, and is small enough to be a region repaint, not a
