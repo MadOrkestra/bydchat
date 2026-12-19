@@ -921,9 +921,9 @@ pub fn splash_rect(layout: &Layout) -> R {
 /// speech-bubble mark whose arcs pulse with the frame — the Boutique face carries no
 /// arrow/logo glyphs (measured in the glyph-probe test), so the mark is drawn, the same
 /// way the scroll hint's pyramid is. `frame` is taken modulo [`SPLASH_FRAMES`].
-/// `version` (e.g. `"v0.3.0"`) draws at the region's bottom line in the body face,
-/// DIM (#171): the splash is the one screen a freshly flashed board is guaranteed to
-/// show, so it carries the running version — the update story's anchor.
+/// `version` (e.g. `"v0.3.0"`) draws at the SCREEN's bottom edge (8 px margin) in the
+/// body face, DIM (#171): the splash is the one screen a freshly flashed board is
+/// guaranteed to show, so it carries the running version — the update story's anchor.
 pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
     d: &mut D,
     layout: &Layout,
@@ -1020,15 +1020,18 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
         )
         .ok();
 
-    // The version: the body face, DIM, on the region's bottom line (#171) — the
-    // update story's anchor. The firmware passes the same string its banner prints,
-    // so what the splash shows is what a peer (or the OTA check) compares against.
-    let version_baseline = r.y + r.h - 3;
-    let (version_shown, _) = elide_with(&body(), version, r.w - 8);
+    // The version: the body face, DIM, on the SCREEN's bottom line (owner, 2026-12-19:
+    // 8 px above the panel's bottom edge — not inside the splash region, where it sat
+    // cramped directly under the wordmark). Centred on the panel; drawn every frame
+    // (idempotent — same pixels), so the splash's region repaint stays intact (#171).
+    // The firmware passes the same string its banner prints, so what the splash shows
+    // is what a peer (or the OTA check) compares against.
+    let version_baseline = PANEL_H - 8;
+    let (version_shown, _) = elide_with(&body(), version, PANEL_W - 16);
     body()
         .render_aligned(
             version_shown,
-            Point::new(cx, version_baseline),
+            Point::new(PANEL_W / 2, version_baseline),
             VerticalPosition::Baseline,
             HorizontalAlignment::Center,
             FontColor::Transparent(DIM),
@@ -2712,28 +2715,32 @@ mod tests {
         assert!(SPLASH_FRAMES >= 4, "too short to read as animation");
     }
 
-    /// The version line (#171) sits inside the splash region, below the wordmark, and
-    /// any version string the firmware can pass fits the region's width — the splash
-    /// is the one screen a freshly flashed board always shows, so the version must
-    /// never elide to nothing or leave the repainted rect.
+    /// The version line (#171) sits at the SCREEN's bottom edge with an 8 px margin
+    /// (owner, 2026-12-19 — not inside the splash region, where it crowded the
+    /// wordmark), centred on the panel, and any version string the firmware can pass
+    /// fits the screen's width — the splash is the one screen a freshly flashed board
+    /// always shows, so the version must never elide to nothing or leave the panel.
     #[test]
-    fn the_splash_version_line_fits_the_region() {
-        for layout in [&CHAT, &TYPING] {
-            let r = splash_rect(layout);
-            // The version baseline: 3 px above the region's bottom edge.
-            let version_baseline = r.y + r.h - 3;
-            assert!(version_baseline < r.bottom(), "below the region: {r:?}");
-            // The wordmark must end above the version line's ascent top (7 px).
-            let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
-            assert!(
-                wordmark_baseline + 2 <= version_baseline - BODY_ASCENT,
-                "the wordmark and the version line collide: {r:?}"
-            );
-            // The longest plausible version ("v255.255.255" — 12 chars) fits the
-            // region's width with the 8 px margin, measured in the body face.
-            let (shown, elided) = elide_with(&body(), "v255.255.255", r.w - 8);
-            assert!(!elided, "a long version elides on the splash: {shown:?}");
-            assert!(measure_with(&body(), shown) <= r.w - 8);
-        }
+    fn the_splash_version_line_fits_the_screen_bottom() {
+        let r = splash_rect(&CHAT);
+        // The version baseline: 8 px above the panel's bottom edge, below the
+        // splash region entirely.
+        let version_baseline = PANEL_H - 8;
+        assert!(
+            version_baseline > r.bottom(),
+            "above the splash region: {r:?}"
+        );
+        assert!(version_baseline < PANEL_H, "off the screen's bottom");
+        // The wordmark stays inside the region, clear of the version line.
+        let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
+        assert!(
+            wordmark_baseline + 2 <= r.bottom(),
+            "the wordmark leaves the splash region: {r:?}"
+        );
+        // The longest plausible version ("v255.255.255" — 12 chars) fits the
+        // screen's width with the 16 px margin, measured in the body face.
+        let (shown, elided) = elide_with(&body(), "v255.255.255", PANEL_W - 16);
+        assert!(!elided, "a long version elides on the splash: {shown:?}");
+        assert!(measure_with(&body(), shown) <= PANEL_W - 16);
     }
 }

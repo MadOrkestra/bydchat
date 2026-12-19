@@ -462,11 +462,12 @@ def draw_splash_exact(s, rx, ry, version, frame=2):
             else:
                 px -= 1
                 err += 2 * (py - px) + 1
-    # the wordmark and the version line: the real bitmaps, centred as render_aligned does
+    # the wordmark: the real bitmap, centred as render_aligned does
     base, rows = PIXELS["bydchat"]
     s.pixels(cx - len(rows[0]) // 2, ry + 39 - base, rows, FG)
+    # the version line: the SCREEN's bottom edge, 8 px margin (owner, 2026-12-19)
     base, rows = PIXELS[version]
-    s.pixels(cx - len(rows[0]) // 2, ry + 53 - base, rows, DIM)
+    s.pixels(PANEL_W // 2 - len(rows[0]) // 2, PANEL_H - 8 - base, rows, DIM)
 
 
 def screen_splash():
@@ -579,10 +580,10 @@ def logo():
     """The mark as a logo: the fixed splash's drawing, unclipped — staircase
     corners closed the same way on all four, the smaller arcs (radii 4/6/8, the
     owner's pick) as full symmetric quarter circles, the real Boutique bitmaps
-    for the wordmark and version. 120x64 device pixels, shown at 4x.
+    for the wordmark and version. 120x80 device pixels, shown at 4x.
     """
     s = Shot()
-    W, H = 120, 64
+    W, H = 120, 80
     cx = W // 2
     bw, bh = 30, 20
     bx, by = cx - bw // 2, 16  # headroom for the largest arc (radius 8)
@@ -617,11 +618,12 @@ def logo():
             else:
                 px -= 1
                 err += 2 * (py - px) + 1
-    # the wordmark and version: the real Boutique bitmaps, centred
+    # the wordmark: the real Boutique bitmap, centred, a step lower than the splash's
     base, rows = PIXELS["bydchat"]
-    s.pixels(cx - len(rows[0]) // 2, by + 31 - base, rows, FG)
+    s.pixels(cx - len(rows[0]) // 2, by + 34 - base, rows, FG)
+    # the version: the canvas's bottom edge with the firmware's 8 px margin
     base, rows = PIXELS["v0.4.0"]
-    s.pixels(cx - len(rows[0]) // 2, H - 3 - base, rows, DIM)
+    s.pixels(cx - len(rows[0]) // 2, H - 8 - base, rows, DIM)
     return s
 
 
@@ -640,7 +642,7 @@ def main():
     emit("screen-dropdown", screen_dropdown())
     emit("screen-typing", screen_typing())
     emit("screen-settings", screen_settings())
-    emit("logo", logo(), 120, 64, png_scale=4, svg_scale=4)
+    emit("logo", logo(), 120, 80, png_scale=4, svg_scale=4)
 
 
 if __name__ == "__main__":
