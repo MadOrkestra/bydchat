@@ -921,15 +921,13 @@ pub fn splash_rect(layout: &Layout) -> R {
 /// speech-bubble mark whose arcs pulse with the frame — the Boutique face carries no
 /// arrow/logo glyphs (measured in the glyph-probe test), so the mark is drawn, the same
 /// way the scroll hint's pyramid is. `frame` is taken modulo [`SPLASH_FRAMES`].
-/// `version` (e.g. `"v0.3.0"`) draws at the SCREEN's bottom edge (8 px margin) in the
-/// body face, DIM (#171): the splash is the one screen a freshly flashed board is
-/// guaranteed to show, so it carries the running version — the update story's anchor.
-pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
-    d: &mut D,
-    layout: &Layout,
-    frame: usize,
-    version: &str,
-) {
+///
+/// The frame's repaint is exactly the splash region ([`splash_rect`]) — the animation
+/// owns that one area and nothing else, so nothing outside it flickers while it runs.
+/// The version line is NOT part of the frame: it never changes between frames, so
+/// [`draw_splash_version`] paints it once before the animation starts (owner,
+/// 2026-12-19) and no frame touches it again.
+pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, frame: usize) {
     let r = splash_rect(layout);
     Screen::fill_rect(d, r, BG);
     let cx = r.x + r.w / 2;
@@ -1019,19 +1017,25 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(
             d,
         )
         .ok();
+}
 
-    // The version: the body face, DIM, on the SCREEN's bottom line (owner, 2026-12-19:
-    // 8 px above the panel's bottom edge — not inside the splash region, where it sat
-    // cramped directly under the wordmark). Centred on the panel; drawn every frame
-    // (idempotent — same pixels), so the splash's region repaint stays intact (#171).
-    // The firmware passes the same string its banner prints, so what the splash shows
-    // is what a peer (or the OTA check) compares against.
-    let version_baseline = PANEL_H - 8;
+/// The splash's version line (#171), painted ONCE by the caller before the animation
+/// starts — the version never changes between frames, so refreshing it every frame
+/// would only spend bus time, and the frames' region repaints never come near this
+/// strip. Its own 16 px strip at the SCREEN's bottom edge (owner, 2026-12-19: 8 px
+/// above the panel's bottom edge — not inside the splash region, where it sat cramped
+/// directly under the wordmark) is filled BG first: at boot the panel's RAM is
+/// unpainted noise, and the text is drawn transparent. The firmware passes the same
+/// string its banner prints, so what the splash shows is what a peer (or the OTA
+/// check) compares against.
+pub fn draw_splash_version<D: DrawTarget<Color = Rgb565>>(d: &mut D, version: &str) {
+    let strip = R::new(0, PANEL_H - 16, PANEL_W, 16);
+    Screen::fill_rect(d, strip, BG);
     let (version_shown, _) = elide_with(&body(), version, PANEL_W - 16);
     body()
         .render_aligned(
             version_shown,
-            Point::new(PANEL_W / 2, version_baseline),
+            Point::new(PANEL_W / 2, PANEL_H - 8),
             VerticalPosition::Baseline,
             HorizontalAlignment::Center,
             FontColor::Transparent(DIM),
@@ -2605,7 +2609,7 @@ mod tests {
             pixels: I,
         ) -> Result<(), Self::Error> {
             for Pixel(p, c) in pixels {
-                if c == FG {
+                if c != BG {
                     self.px.insert((p.x, p.y));
                 }
             }
@@ -2628,7 +2632,7 @@ mod tests {
             let mut ink = InkRecorder {
                 px: std::collections::HashSet::new(),
             };
-            draw_splash_frame(&mut ink, &CHAT, frame, "v0.4.0");
+            draw_splash_frame(&mut ink, &CHAT, frame);
             let r = splash_rect(&CHAT);
             for &(x, y) in &ink.px {
                 assert!(
@@ -2648,7 +2652,7 @@ mod tests {
         let mut ink = InkRecorder {
             px: std::collections::HashSet::new(),
         };
-        draw_splash_frame(&mut ink, &CHAT, 0, "v0.4.0");
+        draw_splash_frame(&mut ink, &CHAT, 0);
         let r = splash_rect(&CHAT);
         let cx = r.x + r.w / 2;
         let bw = 30;
@@ -2715,28 +2719,32 @@ mod tests {
         assert!(SPLASH_FRAMES >= 4, "too short to read as animation");
     }
 
-    /// The version line (#171) sits at the SCREEN's bottom edge with an 8 px margin
-    /// (owner, 2026-12-19 — not inside the splash region, where it crowded the
-    /// wordmark), centred on the panel, and any version string the firmware can pass
-    /// fits the screen's width — the splash is the one screen a freshly flashed board
-    /// always shows, so the version must never elide to nothing or leave the panel.
+    /// The version line (#171) is a ONE-SHOT paint at the SCREEN's bottom edge with an
+    /// 8 px margin (owner, 2026-12-19 — not inside the splash region, where it crowded
+    /// the wordmark, and not part of any frame): its ink lands only in its own strip,
+    /// the strip sits below the splash region, and any version string the firmware can
+    /// pass fits the screen's width — the splash is the one screen a freshly flashed
+    /// board always shows, so the version must never elide to nothing or leave the
+    /// panel.
     #[test]
-    fn the_splash_version_line_fits_the_screen_bottom() {
+    fn the_splash_version_line_is_a_one_shot_bottom_strip() {
+        let mut ink = InkRecorder {
+            px: std::collections::HashSet::new(),
+        };
+        draw_splash_version(&mut ink, "v0.4.0");
+        let strip = R::new(0, PANEL_H - 16, PANEL_W, 16);
         let r = splash_rect(&CHAT);
-        // The version baseline: 8 px above the panel's bottom edge, below the
-        // splash region entirely.
-        let version_baseline = PANEL_H - 8;
         assert!(
-            version_baseline > r.bottom(),
-            "above the splash region: {r:?}"
+            strip.y > r.bottom(),
+            "the strip overlaps the splash region: {r:?}"
         );
-        assert!(version_baseline < PANEL_H, "off the screen's bottom");
-        // The wordmark stays inside the region, clear of the version line.
-        let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
-        assert!(
-            wordmark_baseline + 2 <= r.bottom(),
-            "the wordmark leaves the splash region: {r:?}"
-        );
+        for &(x, y) in &ink.px {
+            assert!(
+                strip.contains(x, y),
+                "version ink at ({x},{y}) outside its strip {strip:?}"
+            );
+        }
+        assert!(!ink.px.is_empty(), "the version painted nothing");
         // The longest plausible version ("v255.255.255" — 12 chars) fits the
         // screen's width with the 16 px margin, measured in the body face.
         let (shown, elided) = elide_with(&body(), "v255.255.255", PANEL_W - 16);

@@ -7984,8 +7984,10 @@ async fn ui_loop(
     // repaints the whole panel over it. `BITCHAT_SPLASH=0` skips it for fast bench
     // boots; the dwell is the owner's choice: 25 frames × 200 ms = 5 s.
     if SPLASH {
+        // The version strip paints once; the frames own only the splash region.
+        cyd_ui::draw_splash_version(&mut display, SPLASH_VERSION);
         for frame in 0..cyd_ui::SPLASH_FRAMES {
-            cyd_ui::draw_splash_frame(&mut display, &layout, frame, SPLASH_VERSION);
+            cyd_ui::draw_splash_frame(&mut display, &layout, frame);
             if touch.pressed() {
                 break;
             }
