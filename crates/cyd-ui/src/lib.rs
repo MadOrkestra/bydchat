@@ -927,31 +927,48 @@ pub fn splash_rect(layout: &Layout) -> R {
     )
 }
 
-/// One frame: the bydchat wordmark (title face, centred) under a hand-drawn
-/// speech-bubble mark whose arcs pulse with the frame — the Boutique face carries no
-/// arrow/logo glyphs (measured in the glyph-probe test), so the mark is drawn, the same
-/// way the scroll hint's pyramid is. `frame` is taken modulo [`SPLASH_FRAMES`].
-///
-/// The frame's repaint is exactly the splash region ([`splash_rect`]) — the animation
-/// owns that one area and nothing else, so nothing outside it flickers while it runs.
-/// The version line is NOT part of the frame: it never changes between frames, so
-/// [`draw_splash_version`] paints it once before the animation starts (owner,
-/// 2026-12-19) and no frame touches it again.
-pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, frame: usize) {
+/// The splash mark's bubble: 30×20 outline, sitting 8 px below the region's top edge
+/// so the largest arc clears the region top exactly (the original +4 left the old
+/// 6/11/16 arcs 4 px of headroom and the region clip cut them to stubs).
+const SPLASH_BUBBLE_W: i32 = 30;
+const SPLASH_BUBBLE_H: i32 = 20;
+const SPLASH_MARK_DROP: i32 = 8;
+/// The arcs' radii, smallest first; a frame shows 1..=3 of them (the pulse).
+const SPLASH_ARC_RADII: [i32; 3] = [4, 6, 8];
+
+/// The bubble's top-left corner in panel coordinates.
+fn splash_bubble(layout: &Layout) -> (i32, i32) {
+    let r = splash_rect(layout);
+    (r.x + r.w / 2 - SPLASH_BUBBLE_W / 2, r.y + SPLASH_MARK_DROP)
+}
+
+/// The arcs' bounding box — the ONLY area an animation frame ever repaints
+/// (owner, 2026-12-19: the first version erased and redrew the whole splash region
+/// every frame, static mark included, which is what flickered on the glass). The
+/// quarter circles grow from the bubble's top-right corner up to the largest radius,
+/// so the box is a (max_radius+1)² square at that corner — disjoint from the bubble
+/// outline by construction, which is what makes a frame unable to touch the mark.
+pub fn splash_arc_rect(layout: &Layout) -> R {
+    let (bx, by) = splash_bubble(layout);
+    let max_r = *SPLASH_ARC_RADII.iter().max().unwrap();
+    R::new(bx + SPLASH_BUBBLE_W, by - max_r, max_r + 1, max_r + 1)
+}
+
+/// The splash's static mark, painted ONCE by the caller before the animation starts:
+/// the region's BG fill (the panel's RAM is unpainted noise at boot), the bubble
+/// outline with its staircase corners, the tail, the radio dot and the wordmark.
+/// No frame ever repaints any of it — only the arcs move ([`draw_splash_frame`]).
+/// The version line is separate again: [`draw_splash_version`] paints its own strip
+/// once, and no frame touches that either.
+pub fn draw_splash_mark<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout) {
     let r = splash_rect(layout);
     Screen::fill_rect(d, r, BG);
     let cx = r.x + r.w / 2;
 
-    // The mark: a 30×20 rounded-rect bubble outline with a 4 px tail, centred in the
-    // upper half of the region. Outline, not fill: a filled blob reads as a selection.
-    // The mark sits 8 px below the region's top edge so the arcs' largest radius (8)
-    // fits above it unclipped — the original +4 left the 6/11/16 arcs only 4 px of
-    // headroom, and the region clip cut them to asymmetric stubs (pixel-dumped on the
-    // host, 2026-12-19).
-    let bw = 30i32;
-    let bh = 20i32;
-    let bx = cx - bw / 2;
-    let by = r.y + 8;
+    // The mark: a rounded-rect bubble outline with a 2 px tail. Outline, not fill: a
+    // filled blob reads as a selection.
+    let (bw, bh) = (SPLASH_BUBBLE_W, SPLASH_BUBBLE_H);
+    let (bx, by) = splash_bubble(layout);
     for rect in [
         R::new(bx + 3, by, bw - 6, 1),
         R::new(bx + 3, by + bh - 1, bw - 6, 1),
@@ -979,42 +996,8 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
         Screen::fill_rect(d, R::new(x, y + 2 * dy, 1, 1), FG);
     }
 
-    // The arcs pulse out of the bubble's top-right corner and back, one per phase:
-    // quarter circles from the midpoint-circle recursion (integer-only — no floats on
-    // the boot path), drawn 1 px at a time, inside the region. Radii 4/6/8: smaller
-    // than the bubble (30×20), so the pulse reads as a radio ping, not a halo, and
-    // the largest arc clears the region's top edge exactly (the mark sits at +8).
-    let phase = match frame % 6 {
-        0 | 5 => 1,
-        1 | 4 => 2,
-        _ => 3,
-    };
-    let origin_x = bx + bw;
-    let origin_y = by;
-    for i in 0..phase {
-        let radius: i32 = 4 + i * 2;
-        let (mut px, mut py, mut err) = (radius, 0i32, 1 - radius);
-        while px >= py {
-            for (x, y) in [
-                (origin_x + px, origin_y - py),
-                (origin_x + py, origin_y - px),
-            ] {
-                if r.contains(x, y) {
-                    Screen::fill_rect(d, R::new(x, y, 1, 1), FG);
-                }
-            }
-            py += 1;
-            if err < 0 {
-                err += 2 * py + 1;
-            } else {
-                px -= 1;
-                err += 2 * (py - px) + 1;
-            }
-        }
-    }
-
-    // The wordmark: the title (bold) face, centred above the version line. The face
-    // is a fixed 9 px bitmap set — no scaling exists — so the mark carries the visual
+    // The wordmark: the title (bold) face, centred under the mark. The face is a
+    // fixed 9 px bitmap set — no scaling exists — so the mark carries the visual
     // weight and the word the identity.
     let wordmark_baseline = r.y + r.h - 24 + BODY_ASCENT;
     title()
@@ -1027,6 +1010,47 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
             d,
         )
         .ok();
+}
+
+/// One animation frame: ONLY the arcs. The static mark ([`draw_splash_mark`]) and the
+/// version strip ([`draw_splash_version`]) are painted once before the loop; a frame
+/// repaints nothing but [`splash_arc_rect`] — the arcs' bounding box at the bubble's
+/// top-right corner — so the logo cannot flicker while it pulses (owner, 2026-12-19:
+/// the first version erased and redrew the whole splash region every frame). The arcs
+/// pulse out of the corner and back, one per phase: quarter circles from the
+/// midpoint-circle recursion (integer-only — no floats on the boot path), drawn 1 px
+/// at a time. `frame` is taken modulo the 6-frame pulse period.
+pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layout, frame: usize) {
+    let arc = splash_arc_rect(layout);
+    Screen::fill_rect(d, arc, BG);
+    let (bx, by) = splash_bubble(layout);
+    let phase = match frame % 6 {
+        0 | 5 => 1,
+        1 | 4 => 2,
+        _ => 3,
+    };
+    let origin_x = bx + SPLASH_BUBBLE_W;
+    let origin_y = by;
+    for &radius in SPLASH_ARC_RADII.iter().take(phase) {
+        let (mut px, mut py, mut err) = (radius, 0i32, 1 - radius);
+        while px >= py {
+            for (x, y) in [
+                (origin_x + px, origin_y - py),
+                (origin_x + py, origin_y - px),
+            ] {
+                if arc.contains(x, y) {
+                    Screen::fill_rect(d, R::new(x, y, 1, 1), FG);
+                }
+            }
+            py += 1;
+            if err < 0 {
+                err += 2 * py + 1;
+            } else {
+                px -= 1;
+                err += 2 * (py - px) + 1;
+            }
+        }
+    }
 }
 
 /// The splash's version line (#171), painted ONCE by the caller before the animation
@@ -2634,21 +2658,47 @@ mod tests {
         }
     }
 
-    /// Every arc pixel of every frame lands inside the splash region — the original
-    /// radii (6/11/16) had only 4 px of headroom above the mark and the region clip
-    /// cut them to stubs, which is why the arcs drew asymmetrically.
+    /// Every arc pixel of every frame lands inside the arcs' own bounding box — and
+    /// that box touches no mark pixel, so a frame physically cannot erase or redraw
+    /// any part of the static logo (the flicker the owner saw: frames used to repaint
+    /// the whole splash region). The box itself stays inside the splash region.
     #[test]
-    fn the_splash_arcs_fit_the_region() {
+    fn the_splash_frames_repaint_only_the_arc_box() {
+        let arc = splash_arc_rect(&CHAT);
+        let region = splash_rect(&CHAT);
+        assert!(
+            arc.x >= region.x && arc.y >= region.y,
+            "arc box above/left of region"
+        );
+        assert!(
+            arc.right() <= region.right() && arc.bottom() <= region.bottom(),
+            "arc box outside the region: {arc:?} vs {region:?}"
+        );
+
+        // The mark's ink, painted once.
+        let mut mark = InkRecorder {
+            px: std::collections::HashSet::new(),
+        };
+        draw_splash_mark(&mut mark, &CHAT);
+        assert!(!mark.px.is_empty(), "the mark painted nothing");
+        for &(x, y) in &mark.px {
+            assert!(
+                !arc.contains(x, y),
+                "mark pixel ({x},{y}) sits inside the arc box — a frame would erase it"
+            );
+        }
+
+        // Every frame's ink stays inside the arc box.
         for frame in 0..6 {
             let mut ink = InkRecorder {
                 px: std::collections::HashSet::new(),
             };
             draw_splash_frame(&mut ink, &CHAT, frame);
-            let r = splash_rect(&CHAT);
+            assert!(!ink.px.is_empty(), "frame {frame} painted no arcs");
             for &(x, y) in &ink.px {
                 assert!(
-                    r.contains(x, y),
-                    "frame {frame}: ink at ({x},{y}) outside the splash region {r:?}"
+                    arc.contains(x, y),
+                    "frame {frame}: arc ink at ({x},{y}) outside the arc box {arc:?}"
                 );
             }
         }
@@ -2662,7 +2712,7 @@ mod tests {
         let mut ink = InkRecorder {
             px: std::collections::HashSet::new(),
         };
-        draw_splash_frame(&mut ink, &CHAT, 0);
+        draw_splash_mark(&mut ink, &CHAT);
         let r = splash_rect(&CHAT);
         let cx = r.x + r.w / 2;
         let bw = 30;
