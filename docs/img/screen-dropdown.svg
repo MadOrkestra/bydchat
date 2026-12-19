@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320" font-family="ui-sans-serif, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="240" height="320" fill="#080C10"/>
+<rect x="0" y="0" width="240" height="22" fill="#195942"/>
+<rect x="1" y="1" width="238" height="20" fill="#101829"/>
+<text x="8" y="13" fill="#D6D2DE" font-size="9" font-weight="bold" text-anchor="start" textLength="45.75">#bluetooth</text>
+<text x="210.5" y="13" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="20.5"> (3/4)</text>
+<text x="4" y="98" fill="#63696B" font-size="9" text-anchor="start" textLength="17.5">tess</text>
+<text x="236" y="98" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:12</text>
+<rect x="4" y="105" width="120.5" height="28" rx="4" fill="#191C31"/>
+<text x="8" y="116" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="70.5">the relay over the</text>
+<text x="8" y="127" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="112.5">river drops fragments again</text>
+<text x="4" y="145" fill="#63696B" font-size="9" text-anchor="start" textLength="19.0">mika</text>
+<text x="236" y="145" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:13</text>
+<rect x="4" y="152" width="105.0" height="28" rx="4" fill="#191C31"/>
+<text x="8" y="163" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="97.0">same here, c2 hears me,</text>
+<text x="8" y="174" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="74.5">the phone doesn't</text>
+<text x="4" y="192" fill="#63696B" font-size="9" text-anchor="start" textLength="40.5">anon3095</text>
+<text x="236" y="192" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:14</text>
+<rect x="4" y="199" width="87.5" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="210" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="79.5">mine had ttl 1. fixed</text>
+<rect x="107.0" y="220" width="129.0" height="17" rx="4" fill="#10393A"/>
+<text x="111.0" y="231" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="121.0">flashed v0.4.0 on both boards</text>
+<text x="4" y="231" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:15</text>
+<polyline points="29.0,228 31.0,230 34.0,225" fill="none" stroke="#D6D2DE" stroke-width="1"/>
+<text x="4" y="249" fill="#63696B" font-size="9" text-anchor="start" textLength="19.0">mika</text>
+<text x="236" y="249" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:16</text>
+<rect x="4" y="256" width="128.0" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="267" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="120.0">does the splash show it now?</text>
+<rect x="101.0" y="277" width="135.0" height="17" rx="4" fill="#10393A"/>
+<text x="105.0" y="288" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="127.0">yes: bottom of the boot screen</text>
+<text x="4" y="288" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:16</text>
+<polyline points="29.0,285 31.0,287 34.0,282" fill="none" stroke="#4ACA73" stroke-width="1"/>
+<rect x="0" y="298" width="240" height="22" fill="#195942"/>
+<rect x="1" y="299" width="238" height="20" fill="#101829"/>
+<text x="5" y="311" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="0.0"></text>
+<rect x="0" y="21" width="240" height="114" fill="#195942"/>
+<rect x="1" y="22" width="238" height="112" fill="#101829"/>
+<text x="6" y="38" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="37.0">#PUBLIC</text>
+<text x="234" y="38" fill="#63696B" font-size="9" text-anchor="end" textLength="28.0">pinned</text>
+<text x="6" y="60" fill="#195942" font-size="9" text-anchor="start" textLength="5.0">2</text>
+<text x="14.0" y="60" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="39.0">#bydchat</text>
+<text x="234" y="60" fill="#63696B" font-size="9" text-anchor="end" textLength="24.5">group</text>
+<text x="6" y="82" fill="#195942" font-size="9" text-anchor="start" textLength="5.0">1</text>
+<text x="14.0" y="82" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="19.0">mika</text>
+<text x="234" y="82" fill="#63696B" font-size="9" text-anchor="end" textLength="37.0">favourite</text>
+<rect x="2" y="90" width="236" height="20" fill="#195942"/>
+<text x="6" y="104" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="17.5">tess</text>
+<text x="234" y="104" fill="#63696B" font-size="9" text-anchor="end" textLength="26.5">recent</text>
+<text x="6" y="126" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="33.0">relayfox</text>
+<text x="234" y="126" fill="#63696B" font-size="9" text-anchor="end" textLength="26.5">offline</text>
+</svg>

@@ -46,7 +46,7 @@ An unknown board variant may need `BITCHAT_PANEL` (panel init) and `BITCHAT_CAL`
 ## 3. Flashing a release
 
 Releases are cut per [`docs/releases.md`](docs/releases.md) and published on the GitHub
-[Releases](https://github.com/MadOrkestra/bitchat-cyd/releases) page, with the changes in
+[Releases](https://github.com/MadOrkestra/bydchat/releases) page, with the changes in
 [`CHANGELOG.md`](CHANGELOG.md). A release carries two assets for the `bydchat` node: the
 flashable image (`bydchat-vX.Y.Z.bin`, for `esptool` or `espflash`) and the ELF
 (`bydchat-vX.Y.Z.elf`, which `espflash` converts on the fly). The firmware version is in the
@@ -61,7 +61,7 @@ espflash monitor --port /dev/ttyUSB0        # watch the boot log; the banner nam
 ## 4. Building from source
 
 ```bash
-git clone https://github.com/MadOrkestra/bitchat-cyd
+git clone https://github.com/MadOrkestra/bydchat
 cd bydchat
 
 # inside the provided container (Docker):
@@ -106,6 +106,16 @@ Build flags that matter for a flashed node:
 
 The screen has four bands: header (current room + unread dot + chevron), the message
 list, the compose line, and (when raised) the on-screen keyboard.
+
+| | |
+|---|---|
+| ![Boot splash with the version](docs/img/screen-splash.png) | ![A public channel](docs/img/screen-chat-public.png) |
+| ![The conversation list](docs/img/screen-dropdown.png) | ![The on-screen keyboard](docs/img/screen-typing.png) |
+
+*The boot splash, a public channel, the conversation list and the keyboard.
+More mock-ups — DMs with the checkmark states, group chats, the settings rows —
+live in [`docs/img/`](docs/img/) and are generated from the firmware's own layout
+constants by `docs/img/generate.py` (the conversations pictured are invented).*
 
 - **Conversations**: tap the chevron to drop the conversation list. Rooms sort
   newest-activity-first; each carries an unread count. New peers appear once their signed

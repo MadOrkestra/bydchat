@@ -1,5 +1,25 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-19 (session: **the bench moved to TRNG identities — the #23
+dev-seed gate is no longer in the way**). The user reported secure chat failing with
+both boards; root cause was not firmware currency (both run v0.3.0, latest release)
+but the parked owner decision from 2026-12-16: both boards still held **dev-seed
+identities** in NVS, and the v0.3.0 release build does not set `ALLOW_DEV_IDENTITY=1`,
+so every XX was refused (`noise: dev-seed identity — refusing XX … #23`). The owner
+chose the NVS erase: `uvx --from esptool esptool.py --port … erase_region 0x9000
+0x6000` on both boards (esptool 5.7.0, was not installed in the sandbox — uvx pulls
+it ephemeral; `espflash` has no region erase). Both boards rebooted into fresh TRNG
+identities, persisted on first boot and confirmed loaded on the second
+(`nvs: identity loaded from flash`, **no dev-seed warning**), nicknames `c1`/`c2` from
+the build-time defaults. Proof: XX `established=yes sessions=1` with the phone on
+**both** boards (`logs/trng-c1.log` line 168, `logs/trng-c2.log` line 173). Expected
+fallout, all benign: the boards have **new peer IDs** (the phone sees them as new
+contacts; old chat threads don't match), the phone's frames sent under the pre-erase
+session key were dropped by the #100 stale-session guard (`predates the fresh
+session`) until re-handshake, and stored group keys/favourites/peer names are gone
+with the NVS. c1↔c2 did not establish during the 75 s window (each board held only
+the phone session) — normal for the two-board dance, re-check next bench round.
+
 **Last updated:** 2026-12-17 (session: **v0.3.0 cut and bench-verified**). The
 release was cut by the automated flow after two `release-publish.sh` fixes: the
 gate now reads a *dated* changelog heading (`## [X.Y.Z] - DATE` — prefix match;

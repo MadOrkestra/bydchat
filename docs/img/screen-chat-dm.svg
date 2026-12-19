@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320" font-family="ui-sans-serif, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="240" height="320" fill="#080C10"/>
+<rect x="0" y="0" width="240" height="22" fill="#195942"/>
+<rect x="1" y="1" width="238" height="20" fill="#101829"/>
+<text x="8" y="13" fill="#D6D2DE" font-size="9" font-weight="bold" text-anchor="start" textLength="19.25">mika</text>
+<text x="210.5" y="13" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="20.5"> (1/1)</text>
+<rect x="4" y="150" width="103.5" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="161" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="95.5">did the nvs erase work?</text>
+<text x="236" y="161" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:02</text>
+<rect x="129.0" y="171" width="107.0" height="28" rx="4" fill="#10393A"/>
+<text x="133.0" y="182" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="99.0">yes, fresh keys, sessions</text>
+<text x="133.0" y="193" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="69.0">came straight up</text>
+<text x="4" y="182" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:03</text>
+<polyline points="29.0,179 31.0,181 34.0,176" fill="none" stroke="#D6D2DE" stroke-width="1"/>
+<rect x="4" y="203" width="140.5" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="214" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="132.5">first boot still said dev seed here</text>
+<text x="236" y="214" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:04</text>
+<rect x="106.0" y="224" width="130.0" height="28" rx="4" fill="#10393A"/>
+<text x="110.0" y="235" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="122.0">that frame predates the erase</text>
+<text x="110.0" y="246" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="55.5">so it ages out</text>
+<text x="4" y="235" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:04</text>
+<polyline points="29.0,232 31.0,234 34.0,229" fill="none" stroke="#4ACA73" stroke-width="1"/>
+<rect x="4" y="256" width="72.5" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="267" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="64.5">bench at 19:00?</text>
+<text x="236" y="267" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:05</text>
+<rect x="142.0" y="277" width="94.0" height="17" rx="4" fill="#10393A"/>
+<text x="146.0" y="288" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="86.0">bringing both boards</text>
+<text x="4" y="288" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:05</text>
+<polyline points="29.0,285 31.0,287 34.0,282" fill="none" stroke="#4ACA73" stroke-width="1"/>
+<rect x="0" y="298" width="240" height="22" fill="#195942"/>
+<rect x="1" y="299" width="238" height="20" fill="#101829"/>
+<text x="5" y="311" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="0.0"></text>
+</svg>

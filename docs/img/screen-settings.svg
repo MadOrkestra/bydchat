@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320" font-family="ui-sans-serif, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="240" height="320" fill="#080C10"/>
+<rect x="0" y="0" width="240" height="22" fill="#195942"/>
+<rect x="1" y="1" width="238" height="20" fill="#101829"/>
+<text x="4" y="13" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="50.0">&lt; SETTINGS</text>
+<rect x="0" y="22" width="240" height="276" fill="#080C10"/>
+<rect x="0" y="22" width="240" height="22" fill="#101829"/>
+<text x="6" y="37" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="21.0">NICK</text>
+<text x="234" y="37" fill="#63696B" font-size="9" text-anchor="end" textLength="10.0">c1</text>
+<rect x="0" y="44" width="240" height="22" fill="#101829"/>
+<text x="6" y="59" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="40.0">STEALTH</text>
+<text x="234" y="59" fill="#63696B" font-size="9" text-anchor="end" textLength="12.5">off</text>
+<rect x="0" y="66" width="240" height="22" fill="#101829"/>
+<text x="6" y="81" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="16.5">TTL</text>
+<text x="128" y="81" fill="#63696B" font-size="9" text-anchor="start" textLength="3.0">-</text>
+<text x="232" y="81" fill="#63696B" font-size="9" text-anchor="end" textLength="5.0">+</text>
+<text x="180" y="81" fill="#D6D2DE" font-size="9" text-anchor="middle" textLength="5.0">7</text>
+<rect x="0" y="298" width="240" height="22" fill="#195942"/>
+<rect x="1" y="299" width="238" height="20" fill="#101829"/>
+<text x="5" y="311" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="0.0"></text>
+<rect x="6.0" y="304" width="2" height="9" fill="#195942"/>
+</svg>
