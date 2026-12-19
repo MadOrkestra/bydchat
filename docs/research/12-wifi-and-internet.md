@@ -1,10 +1,11 @@
 # WiFi and bitchat over the internet: what the radio next door could do
 
-**Written 2026-12-16.** Status: **researched, not planned** — no phase is committed, no
-dependency is added. This document answers the question the mesh's biggest limitation
-raises: the BLE mesh ends at radio range (~10–30 m), and the board has a **WiFi radio
-sitting idle next to the BLE one** (`espflash board-info`: `Features: WiFi, BT`). What
-would it take to carry bitchat traffic over the internet, the way the stock app does?
+**Written 2026-12-16; addendum 2026-12-19 (§7).** Status: **tabled by owner decision
+2026-12-19** — no phase is committed, no dependency is added. This document answers the
+question the mesh's biggest limitation raises: the BLE mesh ends at radio range (~10–30 m),
+and the board has a **WiFi radio sitting idle next to the BLE one** (`espflash board-info`:
+`Features: WiFi, BT`). What would it take to carry bitchat traffic over the internet, the
+way the stock app does?
 
 Companion documents: `03-bitchat-protocol.md` (the wire formats, including the internet
 ones upstream already defines), `09-threat-model.md` (what a new transport does to the
@@ -163,3 +164,29 @@ interop endgame and the DRAM reckoning. Nothing here starts before the current
   https://github.com/esp-rs/esp-hal/issues/6698 — **UNVERIFIED for this board**; §2 says how to measure.
 - [S8] esp-hal-mbedtls — an esp-hal TLS integration option.
   https://github.com/iobewi/esp-hal-mbedtls (read 2026-12-16)
+
+---
+
+## 7. Addendum 2026-12-19 — owner decision: tabled, and the option-A reality check
+
+**Decision.** On 2026-12-19 the owner **tabled both WiFi features**: internet chatting
+(this document's subject, issue #163) and OTA firmware updates (issue #171, feasibility
+recorded in `13-ota-firmware-updates.md`). No P9 phase is committed; the P9a–P9c sketch in
+§5 is a parked proposal, not a plan. Resuming either feature is a fresh owner decision.
+
+**Option A (Nostr) reality check, from the same session.** Asked whether full Nostr is at
+all realistic on this board, the memory math says no for the concurrent shape:
+
+- The BLE build idles at **17.4 KB of a 24,576-byte heap — ~7 KB free** (§2, measured).
+- Option A adds WiFi stack + buffers (~8–32 KB, community ranges), TCP sockets (~1.5–4 KB
+  each), a **TLS session at ~23–30 KB** (ecosystem field reports, esp-rs/mbedtls-rs
+  discussion #82 — worse than §2's 8–16 KB estimate; **UNVERIFIED on our stack**), plus
+  secp256k1/BIP340 and a WebSocket client, none of which exist in the tree.
+- Conclusion: BLE mesh + Nostr + TLS concurrently on the classic ESP32 does not close.
+  The realistic shapes are a **WiFi-first separate binary** (no BLE — a different product),
+  **duty-cycled roles** (WiFi only when docked/powered), or **different hardware** — this
+  project's original ESP32-S3 target (`08`) has 512 KB SRAM where the classic part has
+  ~320 KB DRAM shared with everything else.
+- Option A is therefore not plannable as a phase on this board; at most it is a
+  "measure first" item that a P9a-style spike would settle with our own numbers instead of
+  community ranges.

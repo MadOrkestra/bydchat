@@ -1,5 +1,29 @@
 # STATUS — read this first
 
+**Last updated:** 2026-12-19 (session: **both WiFi features tabled by owner decision —
+internet chatting (#163) and OTA updates (#171); findings recorded, no code changed**).
+The owner asked whether OTA is possible and whether full Nostr (option A of `research/12`)
+is realistic; the session answered both from in-tree evidence and parked both features.
+**Findings, now in the research docs:** (1) `docs/research/13-ota-firmware-updates.md`
+(new, indexed in `docs/README.md`) — OTA **is feasible**: the `esp-bootloader-esp-idf`
+0.7.0 we already pin ships `ota.rs`/`ota_updater.rs` plus a working slot-switch example in
+`.research/esp-hal/examples/ota/update/`, and the release `.bin` (`espflash save-image`)
+is already the format that example writes into slots; the hard parts are the partition
+migration — the standard `otadata` offset 0xD000–0xEFFF **collides with our identity log
+(0xD000) and group store (0xE000)** per `bringup-log.md` §6zf, so a custom offset or log
+relocation is required and NVS survival is UNVERIFIED — plus WiFi DRAM (sidestepped for
+OTA by a dedicated update mode with BLE off, so `coex` does not apply), TLS (skippable:
+plain HTTP + Ed25519 verify-before-switch per #171's own security note), the rollback gap
+(the espflash-written bootloader lacks `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`), and the
+credentials-UX owner call. A de-risked 4-step order is recorded there.
+(2) `docs/research/12-wifi-and-internet.md` §7 (addendum) — option A (Nostr) **does not
+close on this board**: ~7 KB heap free vs tens of KB needed (TLS alone ~23–30 KB per
+session in ecosystem field reports, UNVERIFIED on our stack); realistic shapes are a
+WiFi-first separate bin, duty-cycled roles, or different hardware (the original S3 target
+has 512 KB SRAM). Both issues stay open and unclaimed; resuming either is a fresh owner
+decision. Work landed on branch `docs/wifi-features-tabled` (local commit, not pushed;
+CI unavailable this session — docs-only change, no gates to run).
+
 **Last updated:** 2026-12-19 (session: **the bench moved to TRNG identities — the #23
 dev-seed gate is no longer in the way**). The user reported secure chat failing with
 both boards; root cause was not firmware currency (both run v0.3.0, latest release)
