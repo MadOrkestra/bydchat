@@ -16,6 +16,20 @@ version is the version of the flashed image, recorded in the boot banner and in 
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- splash version line + a release gate that fires on merged release PRs ([#171](https://github.com/MadOrkestra/bydchat/issues/171)) ([#172](https://github.com/MadOrkestra/bydchat/issues/172))
+
+### Changed
+
+- STATUS for the v0.3.0 cut; fix release-publish's dated-heading gate
+- STATUS — the release gate fix landed in PR [#172](https://github.com/MadOrkestra/bydchat/issues/172)
+- UI screen mock-ups and the bydchat logo ([#175](https://github.com/MadOrkestra/bydchat/issues/175))
+- batch multiple issues per PR to conserve CI minutes
+- link every changelog issue reference to its issue
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
@@ -147,7 +161,8 @@ completes Noise XX, exchanges encrypted DMs with delivered receipts, relays anno
 public digests, group chats (0x25) board-to-board, and the P7 touch UI on the CYD2USB boards.
 Hardware-verified on `ec:64:c9:90:f9:28` (c1) and `c0:cd:d6:85:75:9c` (c2).
 
-[Unreleased]: https://github.com/MadOrkestra/bydchat/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/MadOrkestra/bydchat/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/MadOrkestra/bydchat/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/MadOrkestra/bydchat/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MadOrkestra/bitchat-cyd/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MadOrkestra/bitchat-cyd/releases/tag/v0.1.0
