@@ -1,5 +1,9 @@
 # bydchat — bitchat on a classic ESP32 touch terminal
 
+<p align="center">
+  <img src="docs/img/logo.svg" alt="bydchat — a speech-bubble mark with radio arcs" width="264">
+</p>
+
 A from-scratch Rust implementation of [bitchat](https://github.com/permissionlesstech/bitchat)
 — the serverless BLE mesh messenger — for a cheap **classic ESP32 board with a 240×320
 touchscreen** (a "Cheap Yellow Display"): a pocket terminal that finds nearby bitchat users,

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320" font-family="ui-sans-serif, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="240" height="320" fill="#080C10"/>
+<rect x="0" y="0" width="240" height="22" fill="#195942"/>
+<rect x="1" y="1" width="238" height="20" fill="#101829"/>
+<text x="8" y="13" fill="#D6D2DE" font-size="9" font-weight="bold" text-anchor="start" textLength="34.25">bydchat</text>
+<rect x="60" y="132" width="120" height="56" fill="#080C10"/>
+<rect x="107" y="136" width="26" height="1" fill="#D6D2DE"/>
+<rect x="107" y="155" width="26" height="1" fill="#D6D2DE"/>
+<rect x="105" y="138" width="1" height="16" fill="#D6D2DE"/>
+<rect x="134" y="138" width="1" height="16" fill="#D6D2DE"/>
+<rect x="111" y="156" width="1" height="1" fill="#D6D2DE"/>
+<rect x="110" y="157" width="1" height="1" fill="#D6D2DE"/>
+<rect x="119" y="145" width="3" height="3" fill="#D6D2DE"/>
+<path d="M 141,136 A 6,6 0 0 0 135,130" fill="none" stroke="#D6D2DE" stroke-width="1"/>
+<path d="M 146,136 A 11,11 0 0 0 135,125" fill="none" stroke="#D6D2DE" stroke-width="1"/>
+<path d="M 151,136 A 16,16 0 0 0 135,120" fill="none" stroke="#D6D2DE" stroke-width="1"/>
+<text x="120" y="171" fill="#D6D2DE" font-size="9" font-weight="bold" text-anchor="middle" textLength="34.25">bydchat</text>
+<text x="120" y="185" fill="#63696B" font-size="9" text-anchor="middle" textLength="23.5">v0.4.0</text>
+</svg>

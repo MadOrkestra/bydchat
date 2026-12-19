@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320" viewBox="0 0 240 320" font-family="ui-sans-serif, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="240" height="320" fill="#080C10"/>
+<rect x="0" y="0" width="240" height="22" fill="#195942"/>
+<rect x="1" y="1" width="238" height="20" fill="#101829"/>
+<text x="8" y="13" fill="#D6D2DE" font-size="9" font-weight="bold" text-anchor="start" textLength="39.25">#bydchat</text>
+<text x="210.5" y="13" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="20.5"> (2/3)</text>
+<text x="4" y="120" fill="#63696B" font-size="9" text-anchor="start" textLength="33.0">relayfox</text>
+<text x="236" y="120" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:21</text>
+<rect x="4" y="127" width="123.0" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="138" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="115.0">invite's pinned in #bluetooth</text>
+<text x="4" y="156" fill="#63696B" font-size="9" text-anchor="start" textLength="17.5">tess</text>
+<text x="236" y="156" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:22</text>
+<rect x="4" y="163" width="119.0" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="174" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="111.0">joined. key epoch is 11 now</text>
+<text x="4" y="192" fill="#63696B" font-size="9" text-anchor="start" textLength="33.0">relayfox</text>
+<text x="236" y="192" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:22</text>
+<rect x="4" y="199" width="113.5" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="210" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="105.5">roster caps at 6, heads up</text>
+<rect x="91.0" y="220" width="145.0" height="17" rx="4" fill="#10393A"/>
+<text x="95.0" y="231" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="137.0">got it, keeping the headcount low</text>
+<text x="4" y="231" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:23</text>
+<polyline points="29.0,228 31.0,230 34.0,225" fill="none" stroke="#31353A" stroke-width="1"/>
+<text x="4" y="249" fill="#63696B" font-size="9" text-anchor="start" textLength="17.5">tess</text>
+<text x="236" y="249" fill="#63696B" font-size="9" text-anchor="end" textLength="22.0">09:24</text>
+<rect x="4" y="256" width="111.0" height="17" rx="4" fill="#191C31"/>
+<text x="8" y="267" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="103.0">who's the creator signer?</text>
+<rect x="128.5" y="277" width="107.5" height="17" rx="4" fill="#10393A"/>
+<text x="132.5" y="288" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="99.5">relayfox, pinned at invite</text>
+<text x="4" y="288" fill="#63696B" font-size="9" text-anchor="start" textLength="22.0">09:24</text>
+<polyline points="29.0,285 31.0,287 34.0,282" fill="none" stroke="#D6D2DE" stroke-width="1"/>
+<rect x="0" y="298" width="240" height="22" fill="#195942"/>
+<rect x="1" y="299" width="238" height="20" fill="#101829"/>
+<text x="5" y="311" fill="#D6D2DE" font-size="9" text-anchor="start" textLength="0.0"></text>
+</svg>
