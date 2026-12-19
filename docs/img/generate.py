@@ -568,10 +568,50 @@ def screen_settings():
 
 
 def logo():
-    """The splash itself, pixel for pixel (120x56 device pixels, shown at 4x):
-    bubble mark, midpoint-circle arcs, the real Boutique wordmark and version."""
+    """The mark as a logo: pixel-drawn like the splash, but corrected where the
+    splash's own rendering artefacts read as defects at 4x — the corners are
+    closed with a 1 px staircase (the splash leaves 2x2 notches) and the radio
+    arcs are full, symmetric quarter circles (the splash's region clips them to
+    stubs: only 4 px of headroom against radii up to 16 — verified by running
+    cyd_ui::draw_splash_frame on the host). The wordmark and version are the
+    real Boutique bitmaps. 120x64 device pixels, shown at 4x.
+    """
     s = Shot()
-    draw_splash_exact(s, 0, 0, "v0.4.0", frame=2)
+    W, H = 120, 64
+    cx = W // 2
+    bw, bh = 30, 20
+    bx, by = cx - bw // 2, 16  # headroom for the arcs: radius 16 fits above
+    for (x, y, w, h) in [
+        (bx + 2, by, bw - 4, 1), (bx + 2, by + bh - 1, bw - 4, 1),
+        (bx, by + 2, 1, bh - 4), (bx + bw - 1, by + 2, 1, bh - 4),
+        (bx + 6, by + bh, 1, 1), (bx + 5, by + bh + 1, 1, 1),
+        (cx - 1, by + bh // 2 - 1, 3, 3),
+    ]:
+        s.rect(x, y, w, h, FG)
+    # closed corners: the diagonal staircase pixel pair, not the splash's 2x2 notch
+    for (x, y) in [(bx, by), (bx + bw - 2, by), (bx, by + bh - 2), (bx + bw - 2, by + bh - 2)]:
+        s.rect(x + 1, y, 1, 1, FG)
+        s.rect(x, y + 1, 1, 1, FG)
+    # the arcs: the firmware's midpoint-circle walk, unclipped — symmetric quarters
+    origin_x, origin_y = bx + bw, by
+    for i in range(3):
+        radius = 6 + i * 5
+        px, py, err = radius, 0, 1 - radius
+        while px >= py:
+            for (x, y) in [(origin_x + px, origin_y - py), (origin_x + py, origin_y - px)]:
+                if 0 <= x < W and 0 <= y < H:
+                    s.rect(x, y, 1, 1, FG)
+            py += 1
+            if err < 0:
+                err += 2 * py + 1
+            else:
+                px -= 1
+                err += 2 * (py - px) + 1
+    # the wordmark and version: the real Boutique bitmaps, centred
+    base, rows = PIXELS["bydchat"]
+    s.pixels(cx - len(rows[0]) // 2, by + 35 - base, rows, FG)
+    base, rows = PIXELS["v0.4.0"]
+    s.pixels(cx - len(rows[0]) // 2, H - 3 - base, rows, DIM)
     return s
 
 
@@ -590,7 +630,7 @@ def main():
     emit("screen-dropdown", screen_dropdown())
     emit("screen-typing", screen_typing())
     emit("screen-settings", screen_settings())
-    emit("logo", logo(), 120, 56, png_scale=4, svg_scale=4)
+    emit("logo", logo(), 120, 64, png_scale=4, svg_scale=4)
 
 
 if __name__ == "__main__":
