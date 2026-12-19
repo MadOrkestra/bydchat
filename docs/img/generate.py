@@ -61,15 +61,14 @@ PIXELS = {
         ".........##..............................",
         ".......###...............................",
     ]),
-    # u8g2_font_boutique_bitmap_9x9_tf
+    # u8g2_font_boutique_bitmap_7x7_tf — the small version face (owner, 2026-12-19)
     "v0.4.0": (6, [
-        ".......###..........##.........###.",
-        "......#...#........#.#........#...#",
-        "#...#.#...#.......#..#........#...#",
-        "#...#.#...#.......#..#........#...#",
-        ".#.#..#...#.......#####.......#...#",
-        ".#.#..#...#..........#........#...#",
-        "..#....###....#......#....#....###.",
+        ".....#......#....#.",
+        "....#.#....##...#.#",
+        "#.#.#.#...#.#...#.#",
+        "#.#.#.#...#.#...#.#",
+        "##..#.#...###...#.#",
+        "#....#..#...#.#..#.",
     ]),
 }
 
@@ -431,21 +430,22 @@ def draw_splash_exact(s, rx, ry, version, frame=2):
     cx = rx + 60
     bx, by, bw, bh = cx - 15, ry + 8, 30, 20
     for (x, y, w, h) in [
-        (bx + 2, by, bw - 4, 1), (bx + 2, by + bh - 1, bw - 4, 1),
-        (bx, by + 2, 1, bh - 4), (bx + bw - 1, by + 2, 1, bh - 4),
+        (bx + 3, by, bw - 6, 1), (bx + 3, by + bh - 1, bw - 6, 1),
+        (bx, by + 3, 1, bh - 6), (bx + bw - 1, by + 3, 1, bh - 6),
         (bx + 6, by + bh, 1, 1), (bx + 5, by + bh + 1, 1, 1),
         (cx - 1, by + bh // 2 - 1, 3, 3),
     ]:
         s.rect(x, y, w, h, FG)
-    # the corners: the firmware's 1 px staircase, the same on all four
+    # the corners: the firmware's 2 px staircase (a little rounder), the same on all four
     for (x, y, dx, dy) in [
         (bx, by, 1, 1),
         (bx + bw - 1, by, -1, 1),
         (bx, by + bh - 1, 1, -1),
         (bx + bw - 1, by + bh - 1, -1, -1),
     ]:
-        s.rect(x + dx, y, 1, 1, FG)
-        s.rect(x, y + dy, 1, 1, FG)
+        s.rect(x + 2 * dx, y, 1, 1, FG)
+        s.rect(x + dx, y + dy, 1, 1, FG)
+        s.rect(x, y + 2 * dy, 1, 1, FG)
     # the pulsing arcs: the firmware's midpoint-circle walk, verbatim
     phase = {0: 1, 1: 2, 5: 1, 4: 2}.get(frame % 6, 3)
     origin_x, origin_y = bx + bw, by
@@ -588,21 +588,22 @@ def logo():
     bw, bh = 30, 20
     bx, by = cx - bw // 2, 16  # headroom for the largest arc (radius 8)
     for (x, y, w, h) in [
-        (bx + 2, by, bw - 4, 1), (bx + 2, by + bh - 1, bw - 4, 1),
-        (bx, by + 2, 1, bh - 4), (bx + bw - 1, by + 2, 1, bh - 4),
+        (bx + 3, by, bw - 6, 1), (bx + 3, by + bh - 1, bw - 6, 1),
+        (bx, by + 3, 1, bh - 6), (bx + bw - 1, by + 3, 1, bh - 6),
         (bx + 6, by + bh, 1, 1), (bx + 5, by + bh + 1, 1, 1),
         (cx - 1, by + bh // 2 - 1, 3, 3),
     ]:
         s.rect(x, y, w, h, FG)
-    # closed corners: the 1 px staircase, the same on all four
+    # closed corners: the 2 px staircase (a little rounder), the same on all four
     for (x, y, dx, dy) in [
         (bx, by, 1, 1),
         (bx + bw - 1, by, -1, 1),
         (bx, by + bh - 1, 1, -1),
         (bx + bw - 1, by + bh - 1, -1, -1),
     ]:
-        s.rect(x + dx, y, 1, 1, FG)
-        s.rect(x, y + dy, 1, 1, FG)
+        s.rect(x + 2 * dx, y, 1, 1, FG)
+        s.rect(x + dx, y + dy, 1, 1, FG)
+        s.rect(x, y + 2 * dy, 1, 1, FG)
     # the arcs: the firmware's midpoint-circle walk, unclipped — symmetric quarters
     origin_x, origin_y = bx + bw, by
     for i in range(3):

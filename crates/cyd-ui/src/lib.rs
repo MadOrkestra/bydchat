@@ -56,7 +56,10 @@ use embedded_graphics::primitives::{
     Circle, CornerRadii, Polyline, PrimitiveStyle, Rectangle as EgRect, RoundedRectangle,
 };
 use u8g2_fonts::FontRenderer;
-use u8g2_fonts::fonts::{u8g2_font_boutique_bitmap_9x9_bold_tf, u8g2_font_boutique_bitmap_9x9_tf};
+use u8g2_fonts::fonts::{
+    u8g2_font_boutique_bitmap_7x7_tf, u8g2_font_boutique_bitmap_9x9_bold_tf,
+    u8g2_font_boutique_bitmap_9x9_tf,
+};
 use u8g2_fonts::types::{FontColor, HorizontalAlignment, VerticalPosition};
 
 /// Panel size. Fixed by the hardware (bringup-log §2).
@@ -72,6 +75,9 @@ pub type KeyFont = u8g2_font_boutique_bitmap_9x9_bold_tf;
 /// Header title: same face, bold — this family has no display size, and mixing families in
 /// one 22 px band looks accidental.
 pub type TitleFont = u8g2_font_boutique_bitmap_9x9_bold_tf;
+/// The splash's version line: the same Boutique family one size down (7×7) — the
+/// version is a footnote at the screen's edge, not a headline (owner, 2026-12-19).
+pub type SmallFont = u8g2_font_boutique_bitmap_7x7_tf;
 
 // ---------------------------------------------------------------- palette
 // The first cut of these were written as "dark blue" by eye and came out as vivid
@@ -785,6 +791,10 @@ fn body() -> FontRenderer<&'static [u8]> {
     FontRenderer::new::<BodyFont>()
 }
 
+fn small() -> FontRenderer<&'static [u8]> {
+    FontRenderer::new::<SmallFont>()
+}
+
 fn cap() -> FontRenderer<&'static [u8]> {
     FontRenderer::new::<KeyFont>()
 }
@@ -943,10 +953,10 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
     let bx = cx - bw / 2;
     let by = r.y + 8;
     for rect in [
-        R::new(bx + 2, by, bw - 4, 1),
-        R::new(bx + 2, by + bh - 1, bw - 4, 1),
-        R::new(bx, by + 2, 1, bh - 4),
-        R::new(bx + bw - 1, by + 2, 1, bh - 4),
+        R::new(bx + 3, by, bw - 6, 1),
+        R::new(bx + 3, by + bh - 1, bw - 6, 1),
+        R::new(bx, by + 3, 1, bh - 6),
+        R::new(bx + bw - 1, by + 3, 1, bh - 6),
         // the tail: two steps down-left from the bottom edge
         R::new(bx + 6, by + bh, 1, 1),
         R::new(bx + 5, by + bh + 1, 1, 1),
@@ -955,18 +965,18 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
     }
     // the "radio inside" dot, centred
     Screen::fill_rect(d, R::new(cx - 1, by + bh / 2 - 1, 3, 3), FG);
-    // The corners: a 1 px staircase, the same on all four — the pixel adjacent to
-    // each edge end closes the outline diagonally. (The first version cut a 2×2 BG
-    // block out of each corner instead, which left open notches: the edges already
-    // stop 2 px short, so there was nothing to cut.)
+    // The corners: a 2 px staircase — a little rounder than the 1 px step
+    // (owner, 2026-12-19) — the same on all four. Each corner plots the two-step
+    // diagonal from the outer corner pixel inwards, closing the outline.
     for (x, y, dx, dy) in [
         (bx, by, 1, 1),
         (bx + bw - 1, by, -1, 1),
         (bx, by + bh - 1, 1, -1),
         (bx + bw - 1, by + bh - 1, -1, -1),
     ] {
-        Screen::fill_rect(d, R::new(x + dx, y, 1, 1), FG);
-        Screen::fill_rect(d, R::new(x, y + dy, 1, 1), FG);
+        Screen::fill_rect(d, R::new(x + 2 * dx, y, 1, 1), FG);
+        Screen::fill_rect(d, R::new(x + dx, y + dy, 1, 1), FG);
+        Screen::fill_rect(d, R::new(x, y + 2 * dy, 1, 1), FG);
     }
 
     // The arcs pulse out of the bubble's top-right corner and back, one per phase:
@@ -1031,8 +1041,9 @@ pub fn draw_splash_frame<D: DrawTarget<Color = Rgb565>>(d: &mut D, layout: &Layo
 pub fn draw_splash_version<D: DrawTarget<Color = Rgb565>>(d: &mut D, version: &str) {
     let strip = R::new(0, PANEL_H - 16, PANEL_W, 16);
     Screen::fill_rect(d, strip, BG);
-    let (version_shown, _) = elide_with(&body(), version, PANEL_W - 16);
-    body()
+    // The version face is the small 7×7 cut of the Boutique family (owner, 2026-12-19).
+    let (version_shown, _) = elide_with(&small(), version, PANEL_W - 16);
+    small()
         .render_aligned(
             version_shown,
             Point::new(PANEL_W / 2, PANEL_H - 8),
@@ -2643,10 +2654,9 @@ mod tests {
         }
     }
 
-    /// The bubble's four corners are rounded the same way and closed: the staircase
-    /// pixel pair is present at each corner and the outermost corner pixel is not —
-    /// the first version cut 2×2 holes there instead (the edges stop 2 px short, so
-    /// there was nothing to cut).
+    /// The bubble's four corners are rounded the same way and closed: a 2 px
+    /// staircase (owner, 2026-12-19 — a little rounder than the original 1 px step),
+    /// the same on all four, and the outermost corner pixel stays empty.
     #[test]
     fn the_splash_mark_corners_are_rounded_alike() {
         let mut ink = InkRecorder {
@@ -2665,15 +2675,29 @@ mod tests {
             (bx, by + bh - 1, 1, -1),
             (bx + bw - 1, by + bh - 1, -1, -1),
         ] {
+            // the 2 px staircase: two steps along each edge plus the diagonal
             assert!(
-                ink.px.contains(&(x + dx, y)),
+                ink.px.contains(&(x + 2 * dx, y)),
                 "missing staircase x-pixel at ({x},{y})"
             );
             assert!(
-                ink.px.contains(&(x, y + dy)),
+                ink.px.contains(&(x + dx, y + dy)),
+                "missing corner diagonal at ({x},{y})"
+            );
+            assert!(
+                ink.px.contains(&(x, y + 2 * dy)),
                 "missing staircase y-pixel at ({x},{y})"
             );
+            // rounder than before: neither the outer corner nor the old 1 px step
             assert!(!ink.px.contains(&(x, y)), "corner ({x},{y}) is not rounded");
+            assert!(
+                !ink.px.contains(&(x + dx, y)),
+                "corner ({x},{y}) still has the old 1 px step"
+            );
+            assert!(
+                !ink.px.contains(&(x, y + dy)),
+                "corner ({x},{y}) still has the old 1 px step"
+            );
         }
     }
 
@@ -2745,10 +2769,10 @@ mod tests {
             );
         }
         assert!(!ink.px.is_empty(), "the version painted nothing");
-        // The longest plausible version ("v255.255.255" — 12 chars) fits the
-        // screen's width with the 16 px margin, measured in the body face.
-        let (shown, elided) = elide_with(&body(), "v255.255.255", PANEL_W - 16);
+        // The longest plausible version ("v255.255.255" — 12 chars) fits the screen's
+        // width with the 16 px margin, measured in the small face the line uses.
+        let (shown, elided) = elide_with(&small(), "v255.255.255", PANEL_W - 16);
         assert!(!elided, "a long version elides on the splash: {shown:?}");
-        assert!(measure_with(&body(), shown) <= PANEL_W - 16);
+        assert!(measure_with(&small(), shown) <= PANEL_W - 16);
     }
 }
